@@ -17,6 +17,59 @@ Android emulator and iOS simulator toolkit. simee downloads the release assets t
 packages `gfxstream-backend-<version>-<os>-<arch>.tar.gz` (`lib64/`, `LICENSE`, `BUILD-INFO.json`,
 `SHA256SUMS`). Linux x86_64 and arm64, macOS arm64.
 
+macOS needs Xcode, ninja and pkg-config. The Linux releases are built on Ubuntu 22.04, the oldest
+glibc and libstdc++ they run on, with:
+
+    apt-get install clang-15 lld-15 llvm-15 libstdc++-11-dev ninja-build pkg-config python3 curl \
+      libdrm-dev libxcb1-dev libx11-dev
+
+### Why ThinLTO on Linux
+
+gfxstream unpacks each Vulkan command through many small functions in different files. ThinLTO
+inlines across them, and exporting only the names simee looks up lets it drop the rest. Server CPU
+time against the GCC 11 build of `simee-2026.12.12`, without the host driver's work and with two
+processors for the server (`bench.py --placement two`):
+
+| processor (runners) | all workloads | draw calls only |
+|---|---|---|
+| arm64, Neoverse N2 (1) | -6.6% | -14.3% |
+| x86_64, AMD EPYC 7763 (2) | -5.3%, -3.4% | -13.1%, -8.3% |
+| x86_64, Intel Xeon 6973P-C (1) | -2.8% | -1.1% |
+| x86_64, Intel Xeon 6975P-C (2) | -1.9%, -1.8% | -1.1%, -1.5% |
+| x86_64, Intel Xeon Platinum 8573C (1) | -1.3% | +0.4%, not distinguishable from zero |
+
+With one of those two on the client's core (`--placement shared`) the runs scatter more: the medians
+agree, but only one of the EPYCs is distinguishable from zero.
+
+With lavapipe doing the work the average over the workloads is not distinguishable from zero on any
+of them (a later run had -0.8% on a Neoverse V3). The file is about a quarter smaller on x86_64 and
+a fifth on arm64, and loads in about half the time. The numbers come from GitHub's shared runners
+and from `kumquat` with Mesa's guest driver, not from simee: an app gains the share of its time that
+goes to decoding, and no more.
+
+One case is worse. With all of the server's threads confined to a single hardware thread of an Intel
+Xeon, small draws without the host driver's work took 24% to 206% more server CPU than with the GCC
+build, which itself takes two to four times as much there as with two hardware threads on three of
+the four runners. AMD and arm64 did not show it, nor did draws with lavapipe. The cause is not
+known; the server's context switches do not increase with it. Don't confine simee's renderer to one
+hardware thread.
+
+Tried and left out:
+
+- x86-64-v3: no gain over ThinLTO, and it needs AVX2.
+- Profile-guided optimization, on top of ThinLTO: -2.4% on arm64 (Neoverse V3) and -5.5% on x86_64
+  (EPYC 7763, the server on one hardware thread; Intel was not measured) without the host driver's
+  work. With lavapipe nothing measurable on average, though creating objects (-3.9% on x86_64, -1.4%
+  on arm64) and pipelines (-1.9% on x86_64) did gain. The profile has to be trained again as
+  upstream changes.
+- Hiding the exports alone (no gain) and GCC's LTO (-2.2% on arm64). These two come from an earlier
+  and shorter run of 12 rounds, whose arm64 machine was a Neoverse N2 and whose x86_64 machine, a Xeon
+  6975P-C, could not tell even ThinLTO from the release (-2.5% [-3.7, +0.9]).
+
+`.github/workflows/simee-bench.yml`, run by hand, compares this branch with the last release; do it
+at every sync with upstream. `bench/` holds what it runs. Which x86_64 processor a runner has is luck,
+so it takes several; judge AMD and Intel apart.
+
 ## Release
 
 Push a tag `simee-<yyyy>.<mm>.<dd>[.<n>]` on `simee`: `.github/workflows/simee-release.yml` builds

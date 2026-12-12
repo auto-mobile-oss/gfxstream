@@ -6,17 +6,19 @@
 #
 #   all      build, verify, then package (the default)
 #   build    configure and compile in DIR/build, stage DIR/out/lib64
-#   verify   the exports in exports.txt and symbols-<os>.txt, the library's install name or SONAME,
+#   verify   the symbols in exports.txt and symbols-<os>.txt, the library's install name or SONAME,
 #            and that it links nothing the SDK's lib64 layout lacks
 #   package  DIR/dist/gfxstream-backend-<V>-<os>-<arch>.tar.gz and its .sha256
 #
 # Linux (x86_64, arm64) and macOS (arm64). DIR defaults to ./out-simee. V defaults to
-# `git describe`. SOURCE_DATE_EPOCH and -ffile-prefix-map keep the build directory out of the
-# objects, so two builds of the same commit with the same compiler give the same bytes on Linux.
+# `git describe`. On Linux two builds of the same commit with the same compiler give the same bytes
+# if the sources are at the same path relative to DIR: -ffile-prefix-map keeps DIR's name out of the
+# objects, but ThinLTO names some local symbols after that path.
 #
-# Needs: git, python3, curl, a C++17 compiler, ninja and pkg-config; on Linux also the development
-# packages for libdrm, libxcb and libx11. Meson is the hash-pinned wheel in pins.env. The Vulkan
-# loader, ANGLE and the ICDs are opened at run time, not linked.
+# Needs: git, python3, curl, ninja and pkg-config; on macOS Xcode's compiler; on Linux clang-15,
+# lld-15, llvm-15 and the development packages for libstdc++, libdrm, libxcb and libx11. Meson is the
+# hash-pinned wheel in pins.env. The Vulkan loader, ANGLE and the ICDs are opened at run time, not
+# linked.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -94,23 +96,57 @@ build() {
     for mod in libdrm xcb x11; do
       pkg-config --exists "$mod" || die "pkg-config can't find $mod: install its development package"
     done
+    for tool in clang-15 clang++-15 ld.lld-15 llvm-ar-15; do
+      command -v "$tool" >/dev/null || die "$tool is not installed: apt-get install clang-15 lld-15 llvm-15"
+    done
   fi
 
   local prefix="-ffile-prefix-map=$src=. -ffile-prefix-map=$work=."
-  local link=
+  local options="buildtype=release decoders=auto log-level=error" cxx=clang++ platform=()
   if [[ $os == linux ]]; then
-    link=-Wl,--build-id=sha1
+    # ThinLTO over a library that exports only what simee needs; README.md has the reasons and numbers.
+    cxx=clang++-15
+    export CC=clang-15 CXX=$cxx AR=llvm-ar-15 CC_LD=lld-15 CXX_LD=lld-15
+    # The C API, by the patterns of upstream's own host/gfxstream_backend.lds, and simee's C++ names.
+    # Upstream links with that file after simee's first pin; lld adds the two up.
+    {
+      echo "{ global: gfxstream_backend_*; initLibrary; stream_renderer_*;"
+      sed -E '/^#|^$/d; s/$/;/' "$here/symbols-linux.txt"
+      echo "local: *; };"
+    } >"$work/exports.lds"
+    # Upstream also hides host/'s symbols when it compiles them, after simee's first pin, and no
+    # version script brings those back: this comes later on the command line and wins.
+    prefix+=" -fvisibility=default"
+    # Nothing replaces the exported names at run time, so calls to them inside the library may be
+    # direct, and inlined.
+    prefix+=" -fno-semantic-interposition"
+    local link="-Wl,--build-id=sha1 -Wl,--version-script=$work/exports.lds -Wl,-Bsymbolic"
+    # lld optimizes at -O2 whatever the objects were compiled with, which is -O3.
+    platform=("-Dcpp_link_args=$link -Wl,--lto-O3"
+      -Db_lto=true -Db_lto_mode=thin "-Db_lto_threads=$jobs")
+    options+=" b_lto=thin linker=lld-15 lto-O3 bsymbolic exports=symbols-linux.txt"
   else
     export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-$MACOS_MIN}
+    if [[ -f $src/host/gfxstream_backend_macos.exp ]]; then
+      # Upstream after simee's first pin hides host/'s symbols here too, and exports only the C API,
+      # with that file. The linker adds a second list to the first. The last letter is in brackets
+      # to make each name a pattern: a plain name must exist, also in the programs Meson links to
+      # try the compiler.
+      sed -nE '/^#|^$|^private /d; s/^(.*)(.)$/_\1[\2]/p' "$here/symbols-macos.txt" >"$work/exports.exp"
+      prefix+=" -fvisibility=default"
+      # Meson takes the arguments of the language it links with: Objective-C++ if any part is in it.
+      platform=("-Dcpp_link_args=-Wl,-exported_symbols_list,$work/exports.exp"
+        "-Dobjcpp_link_args=-Wl,-exported_symbols_list,$work/exports.exp")
+      options+=" exports=symbols-macos.txt"
+    fi
+    platform+=("-Dobjc_args=$prefix" "-Dobjcpp_args=$prefix")
   fi
   # Decoders: `auto` is GLES, Vulkan and the composer; `vulkan` alone doesn't compile at simee's
   # first pin (frame_buffer.h includes the GLES compat header).
   local setup=(setup "$work/build" "$src"
     -Dbuildtype=release -Db_ndebug=true -Ddefault_library=shared
     -Dgfxstream-build=host -Ddecoders=auto -Dlog-level=error
-    "-Dcpp_args=$prefix" "-Dc_args=$prefix")
-  [[ $os == macos ]] && setup+=("-Dobjc_args=$prefix" "-Dobjcpp_args=$prefix")
-  [[ -n $link ]] && setup+=("-Dcpp_link_args=$link")
+    "-Dcpp_args=$prefix" "-Dc_args=$prefix" "${platform[@]}")
   [[ -f $work/build/build.ninja ]] && setup+=(--wipe)
   (cd "$src" && meson "${setup[@]}")
   meson compile -C "$work/build" -j "$jobs"
@@ -127,7 +163,7 @@ build() {
   cp "$src/LICENSE" "$out/LICENSE"
   [[ -f $src/NOTICE ]] && cp "$src/NOTICE" "$out/NOTICE"
   local cc
-  if [[ $os == linux ]]; then cc=$(c++ --version | head -n 1); else cc=$(clang++ --version | head -n 1); fi
+  cc=$("$cxx" --version | head -n 1)
   python3 -I - "$out/BUILD-INFO.json" <<EOF
 import json, sys
 json.dump({
@@ -139,7 +175,7 @@ json.dump({
   "library": "lib64/$lib_name",
   "meson": "$MESON_VERSION",
   "compiler": "$cc",
-  "options": "buildtype=release decoders=auto log-level=error",
+  "options": "$options",
   "macos_min": "${MACOSX_DEPLOYMENT_TARGET:-}",
 }, open(sys.argv[1], "w"), indent=2)
 EOF
@@ -147,26 +183,44 @@ EOF
   say "built $lib ($(wc -c <"$lib" | tr -d ' ') bytes, sha256 $(sha256_of "$lib"))"
 }
 
-# Exported as text (T) or weak (W) symbols. nm on macOS prefixes each with `_`.
+# simee looks names up with dlsym, so they must be exported: functions (T, W) or data (a vtable is V
+# or D on Linux, S on macOS). It finds the ones marked `private` in the dylib's own symbol table. nm
+# on macOS prefixes each with `_`.
 verify() {
   [[ -f $lib ]] || die "no $lib: run the build stage first"
-  local defined us="" missing=0 s
+  local names exported all us="" missing=0 count=0 kind name
+  names=$(sed -E '/^#|^$/d' "$here/exports.txt" "$here/symbols-$os.txt")
   if [[ $os == linux ]]; then
-    defined=$(nm -D --defined-only "$lib")
+    exported=$(nm -D --defined-only "$lib")
+    all=$(nm --defined-only "$lib")
   else
-    defined=$(nm -gU "$lib")
+    exported=$(nm -gU "$lib")
+    all=$(nm -U "$lib")
     us=_
   fi
-  local names
-  names=$(grep -hv '^#' "$here/exports.txt" "$here/symbols-$os.txt")
-  for s in $names; do
-    grep -qE " [TW] $us$s\$" <<<"$defined" || {
-      echo "gfxstream: missing export $s" >&2
+  while read -r kind name; do
+    [[ -n $name ]] || { name=$kind && kind=exported; }
+    count=$((count + 1))
+    if [[ $kind == private ]]; then
+      grep -qE " [Tt] $us$name\$" <<<"$all"
+    else
+      grep -qE " [TWVDS] $us$name\$" <<<"$exported"
+    fi || {
+      echo "gfxstream: missing $kind symbol $name" >&2
       missing=1
     }
-  done
-  ((missing == 0)) || die "$lib lacks exports simee loads"
-  say "exports: all $(wc -w <<<"$names" | tr -d ' ') names simee loads are present"
+  done <<<"$names"
+  ((missing == 0)) || die "$lib lacks symbols simee loads"
+  say "symbols: all $count names simee loads are present"
+
+  if [[ $os == macos ]]; then
+    # simee reads the channel's size from createRenderChannel's first 24 instructions: the immediate
+    # of a `mov w0` right before a call (macho::first_allocation_size). Without one, guests on the
+    # GLES pipe get no channel.
+    { otool -tV -p __ZN9gfxstream4host12RendererImpl19createRenderChannelEPNS_6StreamEj "$lib" || true; } |
+      awk '/^[0-9a-f]+\t/ { if (++n > 24) exit; if (size && $2 == "bl") found = 1; size = /\tmov\t[wx]0, #0x/ } END { exit !found }' ||
+      die "createRenderChannel's allocation size isn't where simee reads it"
+  fi
 
   if [[ $os == linux ]]; then
     local dynamic needed

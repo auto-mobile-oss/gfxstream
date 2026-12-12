@@ -1,5 +1,7 @@
 # C++ symbols simee's Linux loader (crates/emu-gfxstream/src/lib.rs in auto-mobile-oss/simee) looks up in
-# libgfxstream_backend.so, beside the C names in exports.txt. `size_t` mangles as `m` on Linux.
+# libgfxstream_backend.so, beside the C names in exports.txt. `uint64_t` mangles as `m` on Linux.
+# The GLES stream channel's names are only in symbols-macos.txt: simee builds src/channel.rs for
+# macOS alone.
 _ZN9gfxstream4host11FrameBuffer5getFBEv
 _ZN9gfxstream4host11FrameBuffer15setPostCallbackEPFvPvjiiiiiPhES2_jb
 _ZN9gfxstream4host11FrameBuffer15readColorBufferEjiiiiNS0_15GfxstreamFormatEPvm

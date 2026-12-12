@@ -46,7 +46,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends \
-            build-essential ninja-build pkg-config python3 curl \
+            clang-15 lld-15 llvm-15 libstdc++-11-dev ninja-build pkg-config python3 curl \
             libdrm-dev libxcb1-dev libx11-dev
 
       - name: Install build dependencies (macOS)
