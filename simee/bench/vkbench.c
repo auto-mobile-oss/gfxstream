@@ -4,11 +4,13 @@
 //
 //   vkbench DRIVER.so SERVER_PID SECONDS
 //
-// A line per workload: name, then wall, server CPU and client CPU nanoseconds per unit. Server CPU
-// is the process CPU clock of SERVER_PID, all its threads included (0: none, for a local driver).
-// The last line is a hash of a rendered frame.
+// A line per workload: name, then wall, server CPU and client CPU nanoseconds per unit, then the
+// server's voluntary and involuntary context switches per 1000 units. Server CPU is the process CPU
+// clock of SERVER_PID, all its threads included (0: none, for a local driver). The last line is a
+// hash of a rendered frame.
 #define _GNU_SOURCE
 #define VK_NO_PROTOTYPES
+#include <dirent.h>
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -68,6 +70,31 @@ static uint64_t clock_ns(clockid_t id) {
         exit(1);
     }
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+// The context switches of all the threads PID has now: voluntary, then involuntary.
+static void count_switches(int pid, long long counts[2]) {
+    char path[300], line[128];
+    counts[0] = counts[1] = 0;
+    snprintf(path, sizeof path, "/proc/%d/task", pid);
+    DIR* tasks = opendir(path);
+    if (!tasks) {
+        perror("vkbench: the server's threads");
+        exit(1);
+    }
+    for (struct dirent* task; (task = readdir(tasks));) {
+        if (task->d_name[0] == '.') continue;
+        snprintf(path, sizeof path, "/proc/%d/task/%s/status", pid, task->d_name);
+        FILE* status = fopen(path, "r");
+        if (!status) continue;  // the thread has just ended
+        while (fgets(line, sizeof line, status)) {
+            long long n;
+            if (sscanf(line, "voluntary_ctxt_switches: %lld", &n) == 1) counts[0] += n;
+            if (sscanf(line, "nonvoluntary_ctxt_switches: %lld", &n) == 1) counts[1] += n;
+        }
+        fclose(status);
+    }
+    closedir(tasks);
 }
 
 static uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) {
@@ -293,9 +320,12 @@ static const struct {
                  {"pipeline", run_pipeline},
                  {"upload", run_upload}};
 
-static void measure(const char* name, uint32_t (*run)(void), double seconds, clockid_t server) {
+static void measure(const char* name, uint32_t (*run)(void), double seconds, int pid,
+                    clockid_t server) {
     for (int i = 0; i < 3; i++) run();  // first touches, shader compiles, buffer growth
     uint64_t units = 0, limit = (uint64_t)(seconds * 1e9);
+    long long before[2] = {0, 0}, after[2] = {0, 0};
+    if (pid) count_switches(pid, before);
     uint64_t server0 = server ? clock_ns(server) : 0, client0 = clock_ns(CLOCK_PROCESS_CPUTIME_ID);
     uint64_t wall0 = clock_ns(CLOCK_MONOTONIC), wall;
     do {
@@ -304,8 +334,11 @@ static void measure(const char* name, uint32_t (*run)(void), double seconds, clo
     } while (wall < limit);
     uint64_t client_cpu = clock_ns(CLOCK_PROCESS_CPUTIME_ID) - client0;
     uint64_t server_cpu = server ? clock_ns(server) - server0 : 0;
-    printf("%s %.1f %.1f %.1f\n", name, (double)wall / (double)units,
-           (double)server_cpu / (double)units, (double)client_cpu / (double)units);
+    if (pid) count_switches(pid, after);
+    printf("%s %.1f %.1f %.1f %.3f %.3f\n", name, (double)wall / (double)units,
+           (double)server_cpu / (double)units, (double)client_cpu / (double)units,
+           1e3 * (double)(after[0] - before[0]) / (double)units,
+           1e3 * (double)(after[1] - before[1]) / (double)units);
     fflush(stdout);
 }
 
@@ -466,8 +499,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     clockid_t server = 0;
+    int pid = atoi(argv[2]);
 #ifdef __linux__
-    pid_t pid = atoi(argv[2]);
     if (pid && clock_getcpuclockid(pid, &server)) {
         fprintf(stderr, "vkbench: no CPU clock for process %d\n", pid);
         return 1;
@@ -477,7 +510,7 @@ int main(int argc, char** argv) {
     const uint8_t* pixels = make_objects();
     run_descriptor();  // writes every set before anything draws with one
     for (size_t i = 0; i < sizeof workloads / sizeof *workloads; i++) {
-        measure(workloads[i].name, workloads[i].run, atof(argv[3]), server);
+        measure(workloads[i].name, workloads[i].run, atof(argv[3]), pid, server);
     }
     print_frame_hash(pixels);
     CHECK(vkDeviceWaitIdle(dev));

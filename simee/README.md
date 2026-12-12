@@ -40,10 +40,16 @@ The file is about a quarter smaller on x86_64 and a fifth on arm64, and loads in
 time. The numbers come from GitHub's shared runners and from `kumquat` with Mesa's guest driver,
 not from simee: an app gains the share of its time that goes to decoding, and no more.
 
-Tried and left out: hiding the exports alone (no gain), GCC's LTO (-2.2% on arm64), x86-64-v3 (no
-gain over ThinLTO, and it needs AVX2) and profile-guided optimization (on top of ThinLTO, -2.4% on
-arm64 and -5.5% on x86_64 without the host driver's work, nothing measurable with lavapipe, and a
-profile to train again as upstream changes).
+Tried and left out:
+
+- x86-64-v3: no gain over ThinLTO, and it needs AVX2.
+- Profile-guided optimization, on top of ThinLTO: -2.4% on arm64 and -5.5% on x86_64 without the host
+  driver's work. With lavapipe nothing measurable on average, though creating objects (-3.9% on
+  x86_64, -1.4% on arm64) and pipelines (-1.9% on x86_64) did gain. The profile has to be trained
+  again as upstream changes.
+- Hiding the exports alone (no gain) and GCC's LTO (-2.2% on arm64). These two come from an earlier
+  and shorter run of 12 rounds, whose arm64 machine was a Neoverse N2 and whose x86_64 machine, a Xeon
+  6975P-C, could not tell even ThinLTO from the release (-2.5% [-3.7, +0.9]).
 
 `.github/workflows/simee-bench.yml`, run by hand, compares this branch with the last release; do it
 at every sync with upstream. `bench/` holds what it runs.

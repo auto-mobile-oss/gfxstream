@@ -101,11 +101,11 @@ build() {
   fi
 
   local prefix="-ffile-prefix-map=$src=. -ffile-prefix-map=$work=."
-  local options="buildtype=release decoders=auto log-level=error" cxx=clang++ linux=()
+  local options="buildtype=release decoders=auto log-level=error" cxx=clang++ platform=()
   if [[ $os == linux ]]; then
     # ThinLTO over a library that exports only what simee needs; README.md has the reasons and numbers.
     cxx=clang++-15
-    export CC=clang-15 CXX=$cxx CC_LD=lld-15 CXX_LD=lld-15
+    export CC=clang-15 CXX=$cxx AR=llvm-ar-15 CC_LD=lld-15 CXX_LD=lld-15
     # The C API, by the patterns of upstream's own host/gfxstream_backend.lds, and simee's C++ names.
     # Upstream links with that file after simee's first pin; lld adds the two up.
     {
@@ -117,20 +117,31 @@ build() {
     # version script brings those back: this comes later on the command line and wins.
     prefix+=" -fvisibility=default"
     # lld optimizes at -O2 whatever the objects were compiled with, which is -O3.
-    linux=("-Dcpp_link_args=-Wl,--build-id=sha1 -Wl,--version-script=$work/exports.lds -Wl,--lto-O3"
+    platform=("-Dcpp_link_args=-Wl,--build-id=sha1 -Wl,--version-script=$work/exports.lds -Wl,--lto-O3"
       -Db_lto=true -Db_lto_mode=thin "-Db_lto_threads=$jobs")
     options+=" b_lto=thin linker=lld-15 lto-O3 exports=symbols-linux.txt"
   else
     export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-$MACOS_MIN}
+    if [[ -f $src/host/gfxstream_backend_macos.exp ]]; then
+      # Upstream after simee's first pin hides host/'s symbols here too, and exports only the C API,
+      # with that file. The linker adds a second list to the first. The last letter is in brackets
+      # to make each name a pattern: a plain name must exist, also in the programs Meson links to
+      # try the compiler.
+      sed -nE '/^#|^$|^private /d; s/^(.*)(.)$/_\1[\2]/p' "$here/symbols-macos.txt" >"$work/exports.exp"
+      prefix+=" -fvisibility=default"
+      # Meson takes the arguments of the language it links with: Objective-C++ if any part is in it.
+      platform=("-Dcpp_link_args=-Wl,-exported_symbols_list,$work/exports.exp"
+        "-Dobjcpp_link_args=-Wl,-exported_symbols_list,$work/exports.exp")
+      options+=" exports=symbols-macos.txt"
+    fi
+    platform+=("-Dobjc_args=$prefix" "-Dobjcpp_args=$prefix")
   fi
   # Decoders: `auto` is GLES, Vulkan and the composer; `vulkan` alone doesn't compile at simee's
   # first pin (frame_buffer.h includes the GLES compat header).
   local setup=(setup "$work/build" "$src"
     -Dbuildtype=release -Db_ndebug=true -Ddefault_library=shared
     -Dgfxstream-build=host -Ddecoders=auto -Dlog-level=error
-    "-Dcpp_args=$prefix" "-Dc_args=$prefix")
-  [[ $os == macos ]] && setup+=("-Dobjc_args=$prefix" "-Dobjcpp_args=$prefix")
-  [[ $os == linux ]] && setup+=("${linux[@]}")
+    "-Dcpp_args=$prefix" "-Dc_args=$prefix" "${platform[@]}")
   [[ -f $work/build/build.ninja ]] && setup+=(--wipe)
   (cd "$src" && meson "${setup[@]}")
   meson compile -C "$work/build" -j "$jobs"
@@ -172,7 +183,8 @@ EOF
 # on macOS prefixes each with `_`.
 verify() {
   [[ -f $lib ]] || die "no $lib: run the build stage first"
-  local exported all us="" missing=0 count=0 kind name
+  local names exported all us="" missing=0 count=0 kind name
+  names=$(sed -E '/^#|^$/d' "$here/exports.txt" "$here/symbols-$os.txt")
   if [[ $os == linux ]]; then
     exported=$(nm -D --defined-only "$lib")
     all=$(nm --defined-only "$lib")
@@ -192,7 +204,7 @@ verify() {
       echo "gfxstream: missing $kind symbol $name" >&2
       missing=1
     }
-  done < <(sed -E '/^#|^$/d' "$here/exports.txt" "$here/symbols-$os.txt")
+  done <<<"$names"
   ((missing == 0)) || die "$lib lacks symbols simee loads"
   say "symbols: all $count names simee loads are present"
 

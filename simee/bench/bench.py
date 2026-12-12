@@ -13,9 +13,22 @@ two identical libraries measure as here, so a difference no larger is no differe
 inside a round, in an order that changes each round. Results go to DIR/results.json and
 DIR/summary.md.
 
-The client has one processor core and the server's threads the cores after it, two at most, with
-every core's other hardware threads left idle: two busy threads of one core slow each other down by
-amounts that change from run to run.
+The client has one processor, the first. --placement says where the server's threads go, of which
+more than one can be busy: one decodes and, while it waits for the guest, polls with sched_yield.
+
+    one     one processor, on a core of its own. The threads take turns on it, so a thread that
+            polls takes time from one that has work, and a change in how long either runs also
+            changes who waits for whom.
+    two     two processors: both hardware threads of that core, or, where a core has one, two cores.
+    shared  two processors: the other hardware thread of the client's core and one of the next core.
+            Pinning to CPUs 2 and 3 does that where the cores are 0,2 and 1,3, as on GitHub's Intel
+            Xeon 6975P-C.
+
+A simee virtual machine does not pin its renderer, so a thread with work finds a processor while
+another is busy, and the guest's processor is usually on another core. `two` is the closest to that,
+and the default. It is kinder than `one` to polling, and harsher than simee on a machine with idle
+cores: two busy hardware threads of one core slow each other down, by amounts that change from run
+to run.
 """
 
 import argparse
@@ -31,7 +44,8 @@ import sys
 SOCKET = "/tmp/kumquat-gpu-0"  # where the guest driver looks
 HOSTS = ("null", "lavapipe")
 WORKLOADS = ("draw", "descriptor", "object", "pipeline", "upload")
-METRICS = ("wall", "server CPU", "client CPU")
+METRICS = ("wall", "server CPU", "client CPU", "server voluntary switches", "server involuntary switches")
+PLACEMENTS = ("one", "two", "shared")
 SAME = "A/A"
 
 
@@ -42,15 +56,21 @@ def lavapipe():
     return found[0]
 
 
+def cpu_model():
+    described = subprocess.check_output(["lscpu"], text=True, env=dict(os.environ, LC_ALL="C"))
+    names = (line.split(":", 1)[1].strip() for line in described.splitlines() if line.startswith("Model name:"))
+    return next(names, "unknown processor")
+
+
 def cores():
-    """The first processor of every core this process may use."""
+    """The processors of every core this process may use: [[0, 1], [2, 3]]."""
     usable, found = os.sched_getaffinity(0), {}
     for cpu in sorted(usable):
         with open(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list") as siblings:
-            found.setdefault(siblings.read().strip(), cpu)
+            found.setdefault(siblings.read().strip(), []).append(cpu)
     if len(found) < 2:
         sys.exit(f"bench: the client and the server need a core each, found {found}")
-    return found
+    return list(found.values())
 
 
 def pinned(cpus, command):
@@ -58,11 +78,18 @@ def pinned(cpus, command):
 
 
 def client_cpus():
-    return list(cores().values())[:1]
+    return cores()[0][:1]
 
 
-def server_cpus():
-    return list(cores().values())[1:3]
+def server_cpus(placement):
+    first, second, *rest = cores()
+    if placement == "one":
+        return second[:1]
+    if placement == "shared":
+        if len(first) < 2:
+            sys.exit("bench: --placement shared needs cores with two hardware threads")
+        return [first[1], second[0]]
+    return (second + [cpu for core in rest for cpu in core])[:2]
 
 
 def tail(path):
@@ -80,7 +107,7 @@ class Server:
         command = [os.path.join(args.stack, "kumquat"), "--capset-names=gfxstream-vulkan",
                    f"--gpu-socket-path={SOCKET}", f"--pipe-descriptor={wake}"]
         with open(log, "ab") as out:
-            self.process = subprocess.Popen(pinned(server_cpus(), command), env=env, stdout=out, stderr=out,
+            self.process = subprocess.Popen(pinned(server_cpus(args.placement), command), env=env, stdout=out, stderr=out,
                                             stdin=subprocess.DEVNULL, pass_fds=(wake,))
         os.close(wake)
         readable, _, _ = select.select([ready], [], [], 60)
@@ -101,7 +128,7 @@ class Server:
 
 
 def run(args, libdir, host, label):
-    """One fresh server and client. Returns {workload: [wall, server, client]}, the frame's hash."""
+    """One fresh server and client. Returns {workload: METRICS}, the frame's hash."""
     log = os.path.join(args.out, f"server-{host}.log")
     with open(log, "a") as out:
         out.write(f"== {label}\n")
@@ -197,14 +224,30 @@ def compare(samples, arms):
     return md, table
 
 
+def switches(samples, arms):
+    """Markdown for the server's context switches, per host driver and workload."""
+    md = ["### The server's context switches per 1000 units, voluntary / involuntary", "",
+          "Medians. A thread that waits switches voluntarily. One that is preempted, or that polls with sched_yield "
+          "and gives way to another, switches involuntarily; sched_yield with nobody to give way to is no switch.", "",
+          "| host driver | workload | " + " | ".join(f"`{a}`" for a in arms) + " |", "|---" * (len(arms) + 2) + "|"]
+    for host in HOSTS:
+        for workload in WORKLOADS:
+            cells = [" / ".join(f"{statistics.median(series(samples, host, arm, workload, m)):,.2f}" for m in (3, 4))
+                     for arm in arms]
+            md.append(f"| {host} | {workload} | " + " | ".join(cells) + " |")
+    return md + [""]
+
+
 def summarize(args, arms, samples, loads):
-    md = [f"## `{arms[-1]}` against `{arms[0]}` ({os.uname().machine})", "",
+    md = [f"## {cpu_model()} ({os.uname().machine}), server placement `{args.placement}`: "
+          f"{', '.join(f'`{a}`' for a in arms[2:])} against `{arms[0]}`", "",
           f"Interleaved rounds, {args.seconds} s a workload. Client on processor {client_cpus()}, server on "
-          f"{server_cpus()}; cores: {' / '.join(cores())}. Each cell is the median change from `{arms[0]}` "
+          f"{server_cpus(args.placement)}; cores: {cores()}. Each cell is the median change from `{arms[0]}` "
           f"(negative is faster), with its 95% interval. `{SAME}` is `{arms[0]}` against itself. **Bold**: the "
           "interval leaves zero out and the change is larger than anything the A/A interval reaches.", ""]
     lines, table = compare(samples, arms)
     md += lines
+    md += switches(samples, arms)
     md += ["### Loading the library", "", "| arm | dlopen ms (median) | min | max |", "|---|---|---|---|"]
     md += [f"| `{a}` | {statistics.median(v):.2f} | {min(v):.2f} | {max(v):.2f} |" for a, v in loads.items()]
     md.append("")
@@ -215,6 +258,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--stack", required=True, type=os.path.abspath, help="what stack.sh built")
     parser.add_argument("--out", required=True, type=os.path.abspath, help="where results go")
+    parser.add_argument("--placement", choices=PLACEMENTS, default="two", help="the server's processors")
     parser.add_argument("--null-rounds", type=int, default=40)
     parser.add_argument("--lavapipe-rounds", type=int, default=16)
     parser.add_argument("--seconds", type=float, default=0.6)
@@ -259,7 +303,8 @@ def main():
     with open(os.path.join(args.out, "summary.md"), "w") as out:
         out.write(summary)
     with open(os.path.join(args.out, "results.json"), "w") as out:
-        json.dump({"metrics": METRICS, "samples": samples, "dlopen_ms": loads, "comparison": table}, out, indent=1)
+        json.dump({"cpu": cpu_model(), "placement": args.placement, "server cpus": server_cpus(args.placement),
+                   "cores": cores(), "metrics": METRICS, "samples": samples, "dlopen_ms": loads, "comparison": table}, out, indent=1)
     print(summary)
 
 
