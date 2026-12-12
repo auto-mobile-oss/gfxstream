@@ -6,7 +6,7 @@
 #
 #   all      build, verify, then package (the default)
 #   build    configure and compile in DIR/build, stage DIR/out/lib64
-#   verify   the exports in exports.txt and symbols-<os>.txt, the library's install name or SONAME,
+#   verify   the symbols in exports.txt and symbols-<os>.txt, the library's install name or SONAME,
 #            and that it links nothing the SDK's lib64 layout lacks
 #   package  DIR/dist/gfxstream-backend-<V>-<os>-<arch>.tar.gz and its .sha256
 #
@@ -84,6 +84,34 @@ meson_ready() {
   fi
 }
 
+# EXPERIMENT for simee-bench.yml: GFX_ARM picks how the Linux library is built. The winner becomes
+# the only way and this goes.
+arm_options() {
+  local arm=${GFX_ARM:-base}
+  [[ $arm == base ]] && return
+  # Only the C API (the names upstream exports too) and the C++ names simee looks up leave the
+  # library; everything else binds inside it.
+  {
+    echo "{ global: gfxstream_backend_*; initLibrary; stream_renderer_*;"
+    sed -E '/^#|^$/d; s/$/;/' "$here/symbols-linux.txt"
+    echo "local: *; };"
+  } >"$work/exports.lds"
+  # Upstream after the pin compiles host/ with hidden visibility, which no version script undoes;
+  # these arguments come later on the command line and win.
+  prefix+=" -fvisibility=default -fno-semantic-interposition"
+  link+=" -Wl,-Bsymbolic -Wl,--version-script=$work/exports.lds"
+  case $arm in
+    hidden) ;;
+    gcclto) optimize=(-Db_lto=true "-Db_lto_threads=$jobs") ;;
+    thinlto)
+      export CC=clang-15 CXX=clang++-15 AR=llvm-ar-15 CC_LD=lld-15 CXX_LD=lld-15
+      link+=" -Wl,--lto-O3"
+      optimize=(-Db_lto=true -Db_lto_mode=thin "-Db_lto_threads=$jobs")
+      ;;
+    *) die "unknown GFX_ARM $arm" ;;
+  esac
+}
+
 build() {
   meson_ready
   export PYTHONPATH=$work/meson
@@ -97,9 +125,10 @@ build() {
   fi
 
   local prefix="-ffile-prefix-map=$src=. -ffile-prefix-map=$work=."
-  local link=
+  local link='' optimize=()
   if [[ $os == linux ]]; then
     link=-Wl,--build-id=sha1
+    arm_options
   else
     export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-$MACOS_MIN}
   fi
@@ -111,8 +140,14 @@ build() {
     "-Dcpp_args=$prefix" "-Dc_args=$prefix")
   [[ $os == macos ]] && setup+=("-Dobjc_args=$prefix" "-Dobjcpp_args=$prefix")
   [[ -n $link ]] && setup+=("-Dcpp_link_args=$link")
+  setup+=(${optimize[@]+"${optimize[@]}"})
   [[ -f $work/build/build.ninja ]] && setup+=(--wipe)
   (cd "$src" && meson "${setup[@]}")
+  # Upstream after simee's first pin links with a version script of its own (host/gfxstream_backend.lds)
+  # that hides the C++ names, and GNU ld takes only one: ours replaces it.
+  if [[ $link == *--version-script=* ]]; then
+    sed -i -E 's|[^ ]*--version-script=[^ ]*/host/gfxstream_backend\.lds[^ ]*||g' "$work/build/build.ninja"
+  fi
   meson compile -C "$work/build" -j "$jobs"
 
   rm -rf "$out"
@@ -127,7 +162,7 @@ build() {
   cp "$src/LICENSE" "$out/LICENSE"
   [[ -f $src/NOTICE ]] && cp "$src/NOTICE" "$out/NOTICE"
   local cc
-  if [[ $os == linux ]]; then cc=$(c++ --version | head -n 1); else cc=$(clang++ --version | head -n 1); fi
+  if [[ $os == linux ]]; then cc=$("${CXX:-c++}" --version | head -n 1); else cc=$(clang++ --version | head -n 1); fi
   python3 -I - "$out/BUILD-INFO.json" <<EOF
 import json, sys
 json.dump({
@@ -139,7 +174,7 @@ json.dump({
   "library": "lib64/$lib_name",
   "meson": "$MESON_VERSION",
   "compiler": "$cc",
-  "options": "buildtype=release decoders=auto log-level=error",
+  "options": "buildtype=release decoders=auto log-level=error${GFX_ARM:+ arm=$GFX_ARM}",
   "macos_min": "${MACOSX_DEPLOYMENT_TARGET:-}",
 }, open(sys.argv[1], "w"), indent=2)
 EOF
@@ -147,26 +182,43 @@ EOF
   say "built $lib ($(wc -c <"$lib" | tr -d ' ') bytes, sha256 $(sha256_of "$lib"))"
 }
 
-# Exported as text (T) or weak (W) symbols. nm on macOS prefixes each with `_`.
+# simee looks names up with dlsym, so they must be exported: functions (T, W) or data (a vtable is V
+# or D on Linux, S on macOS). It finds the ones marked `private` in the dylib's own symbol table. nm
+# on macOS prefixes each with `_`.
 verify() {
   [[ -f $lib ]] || die "no $lib: run the build stage first"
-  local defined us="" missing=0 s
+  local exported all us="" missing=0 count=0 kind name
   if [[ $os == linux ]]; then
-    defined=$(nm -D --defined-only "$lib")
+    exported=$(nm -D --defined-only "$lib")
+    all=$(nm --defined-only "$lib")
   else
-    defined=$(nm -gU "$lib")
+    exported=$(nm -gU "$lib")
+    all=$(nm -U "$lib")
     us=_
   fi
-  local names
-  names=$(grep -hv '^#' "$here/exports.txt" "$here/symbols-$os.txt")
-  for s in $names; do
-    grep -qE " [TW] $us$s\$" <<<"$defined" || {
-      echo "gfxstream: missing export $s" >&2
+  while read -r kind name; do
+    [[ -n $name ]] || { name=$kind && kind=exported; }
+    count=$((count + 1))
+    if [[ $kind == private ]]; then
+      grep -qE " [Tt] $us$name\$" <<<"$all"
+    else
+      grep -qE " [TWVDS] $us$name\$" <<<"$exported"
+    fi || {
+      echo "gfxstream: missing $kind symbol $name" >&2
       missing=1
     }
-  done
-  ((missing == 0)) || die "$lib lacks exports simee loads"
-  say "exports: all $(wc -w <<<"$names" | tr -d ' ') names simee loads are present"
+  done < <(sed -E '/^#|^$/d' "$here/exports.txt" "$here/symbols-$os.txt")
+  ((missing == 0)) || die "$lib lacks symbols simee loads"
+  say "symbols: all $count names simee loads are present"
+
+  if [[ $os == macos ]]; then
+    # simee reads the channel's size from createRenderChannel's first 24 instructions: the immediate
+    # of a `mov w0` right before a call (macho::first_allocation_size). Without one, guests on the
+    # GLES pipe get no channel.
+    { otool -tV -p __ZN9gfxstream4host12RendererImpl19createRenderChannelEPNS_6StreamEj "$lib" || true; } |
+      awk '/^[0-9a-f]+\t/ { if (++n > 24) exit; if (size && $2 == "bl") found = 1; size = /\tmov\t[wx]0, #0x/ } END { exit !found }' ||
+      die "createRenderChannel's allocation size isn't where simee reads it"
+  fi
 
   if [[ $os == linux ]]; then
     local dynamic needed
