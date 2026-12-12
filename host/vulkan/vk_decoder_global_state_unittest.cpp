@@ -1483,6 +1483,68 @@ TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
     EXPECT_EQ(baselineBeforeDevice, sBoxedHandleManager.getHandlesCount());
 }
 
+// simee #3878: a guest process killed between vkAllocateMemory with
+// VkMemoryDedicatedAllocateInfo and vkBindBufferMemory leaves an unbound dedicated buffer.
+// MoltenVK records the buffer in the memory at allocation, and an unbound buffer does not remove
+// itself when destroyed, so destroying the buffer before the memory left vkFreeMemory calling
+// through a freed object. Device cleanup must free memory before the buffers and images.
+TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest, DeviceCleanupFreesMemoryBeforeResources) {
+    createInstanceAndDevice();
+
+    const VkBufferCreateInfo bufCi = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 256,
+        .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer boxedBuffer = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkCreateBuffer(&mPool, kInvalidSnapshotApiCallHandle,
+                                                    mBoxedDevice, &bufCi, nullptr, &boxedBuffer));
+
+    const VkMemoryDedicatedAllocateInfo dedicatedInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .image = VK_NULL_HANDLE,
+        .buffer = unbox_VkBuffer(Boxed<VkBuffer>(boxedBuffer)),
+    };
+    const VkMemoryAllocateInfo memAllocInfo = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &dedicatedInfo,
+        .allocationSize = 256,
+        .memoryTypeIndex = 0,
+    };
+    VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      mBoxedDevice, &memAllocInfo, nullptr,
+                                                      &boxedMem));
+    // No vkBindBufferMemory: the process died here.
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(deviceVk, nullptr);
+    static PFN_vkDestroyBuffer sRealDestroyBuffer = nullptr;
+    static PFN_vkFreeMemory sRealFreeMemory = nullptr;
+    static std::vector<std::string> sCalls;
+    sRealDestroyBuffer = deviceVk->vkDestroyBuffer;
+    sRealFreeMemory = deviceVk->vkFreeMemory;
+    sCalls.clear();
+    deviceVk->vkDestroyBuffer = [](VkDevice device, VkBuffer buffer,
+                                   const VkAllocationCallbacks* allocator) {
+        sCalls.push_back("vkDestroyBuffer");
+        sRealDestroyBuffer(device, buffer, allocator);
+    };
+    deviceVk->vkFreeMemory = [](VkDevice device, VkDeviceMemory memory,
+                                const VkAllocationCallbacks* allocator) {
+        sCalls.push_back("vkFreeMemory");
+        sRealFreeMemory(device, memory, allocator);
+    };
+
+    mState->on_vkDestroyDevice(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, nullptr);
+    mBoxedDevice = VK_NULL_HANDLE;
+
+    EXPECT_THAT(sCalls, ::testing::ElementsAre("vkFreeMemory", "vkDestroyBuffer"));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkBuffer>(boxedBuffer)));
+    EXPECT_FALSE(sBoxedHandleManager.isLive(Boxed<VkDeviceMemory>(boxedMem)));
+}
+
 TEST_F(VkDecoderGlobalStateProcessCleanupLeakTest,
        EnumeratePhysicalDevicesReturnsInstanceOwnedHandlesUntilInstanceDestroyed) {
     const uint64_t baselineHandles = sBoxedHandleManager.getHandlesCount();

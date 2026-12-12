@@ -14635,6 +14635,19 @@ class VkDecoderGlobalState::Impl {
                 delete_VkEvent(eventInfo.boxed);
             }
 
+            // Free memory before the buffers and images that may be bound to it (Vulkan allows
+            // it). A guest process killed between vkAllocateMemory with
+            // VkMemoryDedicatedAllocateInfo and the vkBind*Memory leaves an unbound dedicated
+            // resource: MoltenVK records it in the memory at allocation, and only a bound resource
+            // removes itself when destroyed. Destroying it first left the memory a dangling pointer
+            // that vkFreeMemory then called through (a SIGSEGV in ~MVKDeviceMemory, simee #3878).
+            // Memory freed first unbinds live resources instead.
+            LOG_CALLS_VERBOSE("%s: %zu memories.", __func__, deviceObjects.memories.size());
+            for (auto& [memory, memoryInfo] : deviceObjects.memories) {
+                destroyMemoryWithExclusiveInfo(device, deviceDispatch, memory, memoryInfo);
+                delete_VkDeviceMemory(memoryInfo.boxed);
+            }
+
             LOG_CALLS_VERBOSE("%s: %zu buffers.", __func__, deviceObjects.buffers.size());
             for (auto& [buffer, bufferInfo] : deviceObjects.buffers) {
                 destroyBufferWithExclusiveInfo(device, deviceDispatch, buffer, bufferInfo);
@@ -14658,12 +14671,6 @@ class VkDecoderGlobalState::Impl {
             for (auto& [image, imageInfo] : deviceObjects.images) {
                 destroyImageWithExclusiveInfo(device, deviceDispatch, image, imageInfo);
                 delete_VkImage(imageInfo.boxed);
-            }
-
-            LOG_CALLS_VERBOSE("%s: %zu memories.", __func__, deviceObjects.memories.size());
-            for (auto& [memory, memoryInfo] : deviceObjects.memories) {
-                destroyMemoryWithExclusiveInfo(device, deviceDispatch, memory, memoryInfo);
-                delete_VkDeviceMemory(memoryInfo.boxed);
             }
 
             LOG_CALLS_VERBOSE("%s: %zu commandBuffers.", __func__, deviceObjects.commandBuffers.size());
