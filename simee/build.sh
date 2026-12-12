@@ -12,8 +12,8 @@
 #
 # Linux (x86_64, arm64) and macOS (arm64). DIR defaults to ./out-simee. V defaults to
 # `git describe`. On Linux two builds of the same commit with the same compiler give the same bytes
-# if DIR is equally deep: -ffile-prefix-map keeps its name out of the objects, but ThinLTO names
-# some local symbols after the sources' paths relative to the build directory.
+# if the sources are at the same path relative to DIR: -ffile-prefix-map keeps DIR's name out of the
+# objects, but ThinLTO names some local symbols after that path.
 #
 # Needs: git, python3, curl, ninja and pkg-config; on macOS Xcode's compiler; on Linux clang-15,
 # lld-15, llvm-15 and the development packages for libstdc++, libdrm, libxcb and libx11. Meson is the

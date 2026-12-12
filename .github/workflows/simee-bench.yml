@@ -4,8 +4,6 @@ name: simee bench
 # still as fast as the last release's, reproducible, and no more demanding of the system?
 on:
   workflow_dispatch:
-  push:  # THIS ROUND ONLY, like everything else marked so
-    branches: [work/renderer-perf]
 
 permissions:
   contents: read
@@ -93,7 +91,7 @@ jobs:
         run: |
           lscpu
           model=$(lscpu | sed -n 's/^Model name: *//p')
-          echo "::notice title=Processor of bench ($ARCH, ${{ matrix.replica }})::$model"
+          echo "::notice title=Processor of bench $ARCH ${{ matrix.replica }}::$model"
           echo "slug=$(tr -cs 'A-Za-z0-9\n' '-' <<<"$model")" >>"$GITHUB_OUTPUT"
           echo "# $model" >>"$GITHUB_STEP_SUMMARY"
 

@@ -89,7 +89,10 @@ def server_cpus(placement):
         if len(first) < 2:
             sys.exit("bench: --placement shared needs cores with two hardware threads")
         return [first[1], second[0]]
-    return (second + [cpu for core in rest for cpu in core])[:2]
+    two = (second + [cpu for core in rest for cpu in core])[:2]
+    if len(two) < 2:
+        sys.exit("bench: --placement two needs a third core, or cores with two hardware threads")
+    return two
 
 
 def tail(path):

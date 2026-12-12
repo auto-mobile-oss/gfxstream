@@ -27,7 +27,8 @@ glibc and libstdc++ they run on, with:
 
 gfxstream unpacks each Vulkan command through many small functions in different files. ThinLTO
 inlines across them, and exporting only the names simee looks up lets it drop the rest. Server CPU
-time against the GCC 11 build of `simee-2026.12.12`, without the host driver's work:
+time against the GCC 11 build of `simee-2026.12.12`, without the host driver's work and with two
+processors for the server (`bench.py --placement two`):
 
 | processor (runners) | all workloads | draw calls only |
 |---|---|---|
@@ -37,25 +38,30 @@ time against the GCC 11 build of `simee-2026.12.12`, without the host driver's w
 | x86_64, Intel Xeon 6975P-C (2) | -1.9%, -1.8% | -1.1%, -1.5% |
 | x86_64, Intel Xeon Platinum 8573C (1) | -1.3% | +0.4%, not distinguishable from zero |
 
+With one of those two on the client's core (`--placement shared`) the runs scatter more: the medians
+agree, but only one of the EPYCs is distinguishable from zero.
+
 With lavapipe doing the work the average over the workloads is not distinguishable from zero on any
-of them. The file is about a quarter smaller on x86_64 and a fifth on arm64, and loads in about half
-the time. The numbers come from GitHub's shared runners and from `kumquat` with Mesa's guest driver,
-not from simee: an app gains the share of its time that goes to decoding, and no more.
+of them (a later run had -0.8% on a Neoverse V3). The file is about a quarter smaller on x86_64 and
+a fifth on arm64, and loads in about half the time. The numbers come from GitHub's shared runners
+and from `kumquat` with Mesa's guest driver, not from simee: an app gains the share of its time that
+goes to decoding, and no more.
 
 One case is worse. With all of the server's threads confined to a single hardware thread of an Intel
 Xeon, small draws without the host driver's work took 24% to 206% more server CPU than with the GCC
-build, which itself takes two to four times as long there as with two hardware threads on three of
+build, which itself takes two to four times as much there as with two hardware threads on three of
 the four runners. AMD and arm64 did not show it, nor did draws with lavapipe. The cause is not
-established; the ring's reader polling with `sched_yield` on the processor another thread needs would
-explain it. Don't confine simee's renderer to one hardware thread.
+known; the server's context switches do not increase with it. Don't confine simee's renderer to one
+hardware thread.
 
 Tried and left out:
 
 - x86-64-v3: no gain over ThinLTO, and it needs AVX2.
-- Profile-guided optimization, on top of ThinLTO: -2.4% on arm64 and -5.5% on x86_64 without the host
-  driver's work. With lavapipe nothing measurable on average, though creating objects (-3.9% on
-  x86_64, -1.4% on arm64) and pipelines (-1.9% on x86_64) did gain. The profile has to be trained
-  again as upstream changes.
+- Profile-guided optimization, on top of ThinLTO: -2.4% on arm64 (Neoverse V3) and -5.5% on x86_64
+  (EPYC 7763, the server on one hardware thread; Intel was not measured) without the host driver's
+  work. With lavapipe nothing measurable on average, though creating objects (-3.9% on x86_64, -1.4%
+  on arm64) and pipelines (-1.9% on x86_64) did gain. The profile has to be trained again as
+  upstream changes.
 - Hiding the exports alone (no gain) and GCC's LTO (-2.2% on arm64). These two come from an earlier
   and shorter run of 12 rounds, whose arm64 machine was a Neoverse N2 and whose x86_64 machine, a Xeon
   6975P-C, could not tell even ThinLTO from the release (-2.5% [-3.7, +0.9]).
