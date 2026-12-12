@@ -2,22 +2,14 @@
 // gfxstream guest driver, whose host end is libgfxstream_backend), runs a few workloads and prints
 // what each cost per unit of work.
 //
-//   vkbench DRIVER.so SERVER_PID SECONDS WORKLOAD...
+//   vkbench DRIVER.so SERVER_PID SECONDS
 //
-// A line per workload: name, then wall, server CPU and client CPU nanoseconds per unit, then the
-// units done. Server CPU is the process CPU clock of SERVER_PID, all its threads included (0: none,
-// for a local driver). The last line is a hash of a rendered frame, unless only training ran.
-//
-// draw, descriptor, object, pipeline and upload are what is measured. compute, texture, indexed and
-// sync train a profile-guided build: they spend their time in other commands, so that a gain on the
-// measured ones is a gain the profile was not fitted to.
-//
-// With VKBENCH_CONTROL=DIR, "enable" goes to the pipe DIR/ctl before each timed part and "disable"
-// after it, and DIR/ack answers: perf record's --control protocol, which count.c speaks too.
+// A line per workload: name, then wall, server CPU and client CPU nanoseconds per unit. Server CPU
+// is the process CPU clock of SERVER_PID, all its threads included (0: none, for a local driver).
+// The last line is a hash of a rendered frame.
 #define _GNU_SOURCE
 #define VK_NO_PROTOTYPES
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +18,8 @@
 #include <unistd.h>
 #include <vulkan/vulkan_core.h>
 
-#include "shaders.h"  // draw_vert, draw_frag, train_comp
+#include "draw_frag.h"
+#include "draw_vert.h"
 
 #define DEVICE_FUNCTIONS(X)                                                                        \
     X(AllocateCommandBuffers) X(AllocateDescriptorSets) X(AllocateMemory) X(BeginCommandBuffer)    \
@@ -39,14 +32,7 @@
     X(DestroyBuffer) X(DestroyImage) X(DestroyImageView) X(DestroyPipeline) X(DestroyShaderModule) \
     X(DeviceWaitIdle) X(EndCommandBuffer) X(FreeMemory) X(GetBufferMemoryRequirements)             \
     X(GetDeviceQueue) X(GetImageMemoryRequirements) X(MapMemory) X(QueueSubmit) X(ResetFences)     \
-    X(UpdateDescriptorSets) X(WaitForFences)                                                       \
-    /* training only */                                                                            \
-    X(CmdBindIndexBuffer) X(CmdClearColorImage) X(CmdCopyBuffer) X(CmdCopyBufferToImage)           \
-    X(CmdDispatch) X(CmdDrawIndexed) X(CmdFillBuffer) X(CmdPipelineBarrier)                        \
-    X(CreateComputePipelines) X(CreateEvent) X(CreateQueryPool) X(CreateSampler)                   \
-    X(CreateSemaphore) X(DestroyDescriptorPool) X(DestroyEvent) X(DestroyFence)                    \
-    X(DestroyQueryPool) X(DestroySampler) X(DestroySemaphore) X(GetFenceStatus)                    \
-    X(ResetDescriptorPool)
+    X(UpdateDescriptorSets) X(WaitForFences)
 #define X(name) static PFN_vk##name vk##name;
 DEVICE_FUNCTIONS(X)
 #undef X
@@ -298,262 +284,17 @@ static uint32_t run_upload(void) {
     return N;
 }
 
-// What only the training workloads use.
-static struct {
-    VkBuffer storage[2], indices;
-    VkImage texture;
-    VkImageView texture_view;
-    VkSampler sampler;
-    VkDescriptorSetLayout set_layout;
-    VkDescriptorSet sets[8];
-    VkPipelineLayout layout;
-    VkPipeline pipeline;
-} train;
-
-static VkSampler make_sampler(uint32_t i) {
-    VkSamplerCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-                                .magFilter = i % 2 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
-                                .maxLod = (float)(i % 5)};
-    VkSampler sampler;
-    CHECK(vkCreateSampler(dev, &info, NULL, &sampler));
-    return sampler;
-}
-
-static VkDescriptorPool make_training_pool(uint32_t count, VkDescriptorSet* out) {
-    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count},
-                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count}};
-    VkDescriptorPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                                       .maxSets = count, .poolSizeCount = 2, .pPoolSizes = sizes};
-    VkDescriptorPool pool;
-    CHECK(vkCreateDescriptorPool(dev, &info, NULL, &pool));
-    VkDescriptorSetLayout layouts[8];
-    for (uint32_t i = 0; i < count; i++) layouts[i] = train.set_layout;
-    VkDescriptorSetAllocateInfo allocate_info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL,
-                                                 pool, count, layouts};
-    CHECK(vkAllocateDescriptorSets(dev, &allocate_info, out));
-    return pool;
-}
-
-static void write_training_set(VkDescriptorSet set, uint32_t i) {
-    VkDescriptorBufferInfo buffer = {train.storage[i % 2], 0, VK_WHOLE_SIZE};
-    VkDescriptorImageInfo image = {train.sampler, train.texture_view,
-                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet writes[2] = {
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0,
-         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-         .pBufferInfo = &buffer},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1,
-         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-         .pImageInfo = &image}};
-    vkUpdateDescriptorSets(dev, 2, writes, 0, NULL);
-}
-
-static void make_training_objects(void) {
-    VkDeviceMemory memory;
-    for (int i = 0; i < 2; i++) {
-        train.storage[i] = make_buffer(BLOB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                       0, &memory, NULL);
-    }
-    void* map;
-    train.indices = make_buffer(4096, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                &memory, &map);
-    static const uint16_t indices[6] = {0, 1, 2, 2, 1, 3};
-    memcpy(map, indices, sizeof indices);
-    train.texture = make_image(64, 64, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                               &memory, &train.texture_view);
-    train.sampler = make_sampler(0);
-
-    VkDescriptorSetLayoutBinding bindings[2] = {
-        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
-    VkDescriptorSetLayoutCreateInfo set_info = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2,
-        .pBindings = bindings};
-    CHECK(vkCreateDescriptorSetLayout(dev, &set_info, NULL, &train.set_layout));
-    make_training_pool(8, train.sets);
-    for (uint32_t i = 0; i < 8; i++) write_training_set(train.sets[i], i);
-
-    VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
-    VkPipelineLayoutCreateInfo layout_info = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
-        .pSetLayouts = &train.set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &range};
-    CHECK(vkCreatePipelineLayout(dev, &layout_info, NULL, &train.layout));
-    VkComputePipelineCreateInfo info = {
-        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                  .module = make_shader(train_comp, sizeof train_comp), .pName = "main"},
-        .layout = train.layout};
-    CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &info, NULL, &train.pipeline));
-
-    // indexed draws with the graphics pipelines, which need a written set.
-    VkDescriptorBufferInfo buffer = {uniforms, 0, 16};
-    VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[0],
-                                  .descriptorCount = 1,
-                                  .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-                                  .pBufferInfo = &buffer};
-    vkUpdateDescriptorSets(dev, 1, &write, 0, NULL);
-}
-
-static void image_barrier(VkImageLayout from, VkImageLayout to) {
-    VkImageMemoryBarrier barrier = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, .oldLayout = from,
-        .newLayout = to, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = train.texture,
-        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         0, 0, NULL, 0, NULL, 1, &barrier);
-}
-
-// Units: one dispatch with its bindings and barrier; some buffer fills and copies.
-static uint32_t run_compute(void) {
-    enum { N = 400 };
-    begin();
-    image_barrier(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    for (uint32_t i = 0; i < N; i++) {
-        uint32_t push[2] = {i, i * 7};
-        if (i % 4 == 0) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, train.pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, train.layout, 0, 1,
-                                &train.sets[i % 8], 0, NULL);
-        vkCmdPushConstants(cmd, train.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
-        vkCmdDispatch(cmd, 1, 1, 1);
-        VkMemoryBarrier barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT,
-                                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                             1, &barrier, 0, NULL, 0, NULL);
-        if (i % 10 == 0) {
-            VkBufferCopy region = {0, 4096, 1024};
-            vkCmdFillBuffer(cmd, train.storage[0], 0, 4096, i);
-            vkCmdCopyBuffer(cmd, train.storage[0], train.storage[1], 1, &region);
-        }
-    }
-    submit_and_wait();
-    return N;
-}
-
-// Units: one texture cleared, filled from a buffer and put in a descriptor set.
-static uint32_t run_texture(void) {
-    enum { N = 100 };
-    begin();
-    for (uint32_t i = 0; i < N; i++) {
-        VkClearColorValue clear = {.uint32 = {i, i, i, i}};
-        VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                    .imageExtent = {64, 64, 1}};
-        image_barrier(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        vkCmdClearColorImage(cmd, train.texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1, &range);
-        vkCmdCopyBufferToImage(cmd, train.storage[i % 2], train.texture,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        image_barrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        write_training_set(train.sets[i % 8], i);
-    }
-    submit_and_wait();
-    return N;
-}
-
-// Units: one indexed draw; the state around it changes rarely, unlike in run_draw.
-static uint32_t run_indexed(void) {
-    enum { N = 800 };
-    begin();
-    begin_pass();
-    VkRect2D scissor = {{0, 0}, {WIDTH, HEIGHT}};
-    vkCmdSetScissor(cmd, 0, 1, &scissor);
-    for (uint32_t i = 0; i < N; i++) {
-        float push[8] = {(float)(i % 50) / 25 - 1, (float)(i % 40) / 20 - 1, 0.02f, 0.02f, 1, 1, 0, 1};
-        uint32_t offset = i % SETS * UBO_STRIDE;
-        if (i % 32 == 0) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[i / 32 % 2]);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[0], 1,
-                                    &offset);
-            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof push, push);
-        }
-        vkCmdBindIndexBuffer(cmd, train.indices, 0, VK_INDEX_TYPE_UINT16);
-        vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
-    }
-    vkCmdEndRenderPass(cmd);
-    submit_and_wait();
-    return N;
-}
-
-// Units: one of each small object made and destroyed.
-static uint32_t run_sync(void) {
-    enum { N = 20 };
-    for (uint32_t i = 0; i < N; i++) {
-        VkSemaphoreCreateInfo semaphore_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        VkEventCreateInfo event_info = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
-        VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VkQueryPoolCreateInfo query_info = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-                                            .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 8};
-        VkSemaphore semaphore;
-        VkEvent event;
-        VkFence other;
-        VkQueryPool queries;
-        VkDescriptorSet some[4];
-        VkSampler sampler = make_sampler(i);
-        CHECK(vkCreateSemaphore(dev, &semaphore_info, NULL, &semaphore));
-        CHECK(vkCreateEvent(dev, &event_info, NULL, &event));
-        CHECK(vkCreateFence(dev, &fence_info, NULL, &other));
-        CHECK(vkCreateQueryPool(dev, &query_info, NULL, &queries));
-        VkDescriptorPool pool = make_training_pool(4, some);
-        vkGetFenceStatus(dev, other);
-        CHECK(vkResetDescriptorPool(dev, pool, 0));
-        vkDestroyDescriptorPool(dev, pool, NULL);
-        vkDestroyQueryPool(dev, queries, NULL);
-        vkDestroyFence(dev, other, NULL);
-        vkDestroyEvent(dev, event, NULL);
-        vkDestroySemaphore(dev, semaphore, NULL);
-        vkDestroySampler(dev, sampler, NULL);
-    }
-    return N;
-}
-
 static const struct {
     const char* name;
     uint32_t (*run)(void);
-    int training;
-} workloads[] = {{"draw", run_draw, 0},       {"descriptor", run_descriptor, 0},
-                 {"object", run_object, 0},   {"pipeline", run_pipeline, 0},
-                 {"upload", run_upload, 0},   {"compute", run_compute, 1},
-                 {"texture", run_texture, 1}, {"indexed", run_indexed, 1},
-                 {"sync", run_sync, 1}};
-enum { WORKLOADS = sizeof workloads / sizeof *workloads };
-
-static int control_fd = -1, ack_fd = -1;
-
-static void open_control(void) {
-    const char* dir = getenv("VKBENCH_CONTROL");
-    if (!dir) return;
-    char path[4096];
-    snprintf(path, sizeof path, "%s/ctl", dir);
-    control_fd = open(path, O_WRONLY);
-    snprintf(path, sizeof path, "%s/ack", dir);
-    ack_fd = open(path, O_RDONLY);
-    if (control_fd < 0 || ack_fd < 0) {
-        perror("vkbench: the control pipes");
-        exit(1);
-    }
-}
-
-static void control(const char* command) {
-    if (control_fd < 0) return;
-    char ack[16];
-    ssize_t size = (ssize_t)strlen(command);
-    if (write(control_fd, command, (size_t)size) != size || read(ack_fd, ack, sizeof ack) <= 0) {
-        perror("vkbench: control");
-        exit(1);
-    }
-}
+} workloads[] = {{"draw", run_draw},
+                 {"descriptor", run_descriptor},
+                 {"object", run_object},
+                 {"pipeline", run_pipeline},
+                 {"upload", run_upload}};
 
 static void measure(const char* name, uint32_t (*run)(void), double seconds, clockid_t server) {
     for (int i = 0; i < 3; i++) run();  // first touches, shader compiles, buffer growth
-    control("enable\n");
     uint64_t units = 0, limit = (uint64_t)(seconds * 1e9);
     uint64_t server0 = server ? clock_ns(server) : 0, client0 = clock_ns(CLOCK_PROCESS_CPUTIME_ID);
     uint64_t wall0 = clock_ns(CLOCK_MONOTONIC), wall;
@@ -563,10 +304,8 @@ static void measure(const char* name, uint32_t (*run)(void), double seconds, clo
     } while (wall < limit);
     uint64_t client_cpu = clock_ns(CLOCK_PROCESS_CPUTIME_ID) - client0;
     uint64_t server_cpu = server ? clock_ns(server) - server0 : 0;
-    control("disable\n");
-    printf("%s %.1f %.1f %.1f %llu\n", name, (double)wall / (double)units,
-           (double)server_cpu / (double)units, (double)client_cpu / (double)units,
-           (unsigned long long)units);
+    printf("%s %.1f %.1f %.1f\n", name, (double)wall / (double)units,
+           (double)server_cpu / (double)units, (double)client_cpu / (double)units);
     fflush(stdout);
 }
 
@@ -722,20 +461,9 @@ static void print_frame_hash(const uint8_t* pixels) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 5) {
-        fprintf(stderr, "usage: vkbench DRIVER.so SERVER_PID SECONDS WORKLOAD...\n");
+    if (argc != 4) {
+        fprintf(stderr, "usage: vkbench DRIVER.so SERVER_PID SECONDS\n");
         return 2;
-    }
-    int wanted[WORKLOADS] = {0}, measuring = 0, training = 0;
-    for (int a = 4; a < argc; a++) {
-        int i = 0;
-        while (i < WORKLOADS && strcmp(argv[a], workloads[i].name)) i++;
-        if (i == WORKLOADS) {
-            fprintf(stderr, "vkbench: no workload %s\n", argv[a]);
-            return 2;
-        }
-        wanted[i] = 1;
-        *(workloads[i].training ? &training : &measuring) = 1;
     }
     clockid_t server = 0;
 #ifdef __linux__
@@ -747,13 +475,11 @@ int main(int argc, char** argv) {
 #endif
     setup(argv[1]);
     const uint8_t* pixels = make_objects();
-    if (training) make_training_objects();
-    if (measuring) run_descriptor();  // writes every set before anything draws with one
-    open_control();
-    for (int i = 0; i < WORKLOADS; i++) {
-        if (wanted[i]) measure(workloads[i].name, workloads[i].run, atof(argv[3]), server);
+    run_descriptor();  // writes every set before anything draws with one
+    for (size_t i = 0; i < sizeof workloads / sizeof *workloads; i++) {
+        measure(workloads[i].name, workloads[i].run, atof(argv[3]), server);
     }
-    if (measuring) print_frame_hash(pixels);
+    print_frame_hash(pixels);
     CHECK(vkDeviceWaitIdle(dev));
     fflush(stdout);
     _exit(0);  // the kernel takes the rest back; driver teardown is not what is measured

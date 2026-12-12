@@ -17,6 +17,37 @@ Android emulator and iOS simulator toolkit. simee downloads the release assets t
 packages `gfxstream-backend-<version>-<os>-<arch>.tar.gz` (`lib64/`, `LICENSE`, `BUILD-INFO.json`,
 `SHA256SUMS`). Linux x86_64 and arm64, macOS arm64.
 
+macOS needs Xcode, ninja and pkg-config. The Linux releases are built on Ubuntu 22.04, the oldest
+glibc and libstdc++ they run on, with:
+
+    apt-get install clang-15 lld-15 llvm-15 libstdc++-11-dev ninja-build pkg-config python3 curl \
+      libdrm-dev libxcb1-dev libx11-dev
+
+### Why ThinLTO on Linux
+
+gfxstream unpacks each Vulkan command through many small functions in different files. ThinLTO
+inlines across them, and exporting only the names simee looks up lets it drop the rest. Against the
+GCC 11 build of `simee-2026.12.12`, server CPU time (95% interval; two runs of the same library
+differed by up to 1%):
+
+| | arm64, Neoverse V3 | x86_64, EPYC 7763 |
+|---|---|---|
+| host driver's work left out | -6.8% [-6.9, -6.5] | -5.4% [-5.7, -4.7] |
+| the same, draw calls only | -16.4% [-16.5, -16.3] | -12.8% [-13.1, -12.4] |
+| with lavapipe doing the work | -0.9% [-1.5, -0.5] | -1.4% [-1.9, +0.1] |
+
+The file is about a quarter smaller on x86_64 and a fifth on arm64, and loads in about half the
+time. The numbers come from GitHub's shared runners and from `kumquat` with Mesa's guest driver,
+not from simee: an app gains the share of its time that goes to decoding, and no more.
+
+Tried and left out: hiding the exports alone (no gain), GCC's LTO (-2.2% on arm64), x86-64-v3 (no
+gain over ThinLTO, and it needs AVX2) and profile-guided optimization (on top of ThinLTO, -2.4% on
+arm64 and -5.5% on x86_64 without the host driver's work, nothing measurable with lavapipe, and a
+profile to train again as upstream changes).
+
+`.github/workflows/simee-bench.yml`, run by hand, compares this branch with the last release; do it
+at every sync with upstream. `bench/` holds what it runs.
+
 ## Release
 
 Push a tag `simee-<yyyy>.<mm>.<dd>[.<n>]` on `simee`: `.github/workflows/simee-release.yml` builds

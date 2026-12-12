@@ -14,9 +14,10 @@
 # `git describe`. SOURCE_DATE_EPOCH and -ffile-prefix-map keep the build directory out of the
 # objects, so two builds of the same commit with the same compiler give the same bytes on Linux.
 #
-# Needs: git, python3, curl, a C++17 compiler, ninja and pkg-config; on Linux also the development
-# packages for libdrm, libxcb and libx11. Meson is the hash-pinned wheel in pins.env. The Vulkan
-# loader, ANGLE and the ICDs are opened at run time, not linked.
+# Needs: git, python3, curl, ninja and pkg-config; on macOS Xcode's compiler; on Linux clang-15,
+# lld-15, llvm-15 and the development packages for libstdc++, libdrm, libxcb and libx11. Meson is the
+# hash-pinned wheel in pins.env. The Vulkan loader, ANGLE and the ICDs are opened at run time, not
+# linked.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -84,46 +85,6 @@ meson_ready() {
   fi
 }
 
-# EXPERIMENT for simee-bench.yml: GFX_ARM picks how the Linux library is built. The winner becomes
-# the only way and this goes.
-#   base     as released: GCC, every symbol exported
-#   thinlto  clang, ThinLTO, only the names simee needs exported
-#   v3       thinlto for x86-64-v3 processors
-#   pgogen   thinlto, instrumented: SIGTERM writes LLVM_PROFILE_FILE
-#   pgo      thinlto, guided by the profile at GFX_PROFILE
-arm_options() {
-  local arm=${GFX_ARM:-base}
-  [[ $arm == base ]] && return
-  # Only the C API (the names upstream exports too) and the C++ names simee looks up leave the
-  # library; everything else binds inside it.
-  {
-    echo "{ global: gfxstream_backend_*; initLibrary; stream_renderer_*;"
-    sed -E '/^#|^$/d; s/$/;/' "$here/symbols-linux.txt"
-    echo "local: *; };"
-  } >"$work/exports.lds"
-  export CC=clang-15 CXX=clang++-15 AR=llvm-ar-15 CC_LD=lld-15 CXX_LD=lld-15
-  # Upstream after the pin compiles host/ with hidden visibility, which no version script undoes;
-  # these arguments come later on the command line and win.
-  prefix+=" -fvisibility=default -fno-semantic-interposition"
-  link+=" -Wl,-Bsymbolic -Wl,--version-script=$work/exports.lds -Wl,--lto-O3"
-  optimize=(-Db_lto=true -Db_lto_mode=thin "-Db_lto_threads=$jobs")
-  case $arm in
-    thinlto) ;;
-    v3) prefix+=" -march=x86-64-v3" ;;
-    pgogen)
-      "$CC" -O2 -fPIC -c "$here/bench/pgo_dump.c" -o "$work/pgo_dump.o"
-      prefix+=" -fprofile-generate"
-      link+=" -fprofile-generate $work/pgo_dump.o"
-      optimize+=(-Dc_link_args=-fprofile-generate)
-      ;;
-    pgo)
-      [[ -f ${GFX_PROFILE:-} ]] || die "GFX_PROFILE is not a file"
-      prefix+=" -fprofile-use=$GFX_PROFILE"
-      ;;
-    *) die "unknown GFX_ARM $arm" ;;
-  esac
-}
-
 build() {
   meson_ready
   export PYTHONPATH=$work/meson
@@ -134,13 +95,31 @@ build() {
     for mod in libdrm xcb x11; do
       pkg-config --exists "$mod" || die "pkg-config can't find $mod: install its development package"
     done
+    for tool in clang-15 clang++-15 ld.lld-15 llvm-ar-15; do
+      command -v "$tool" >/dev/null || die "$tool is not installed: apt-get install clang-15 lld-15 llvm-15"
+    done
   fi
 
   local prefix="-ffile-prefix-map=$src=. -ffile-prefix-map=$work=."
-  local link='' optimize=()
+  local options="buildtype=release decoders=auto log-level=error" cxx=clang++ linux=()
   if [[ $os == linux ]]; then
-    link=-Wl,--build-id=sha1
-    arm_options
+    # ThinLTO over a library that exports only what simee needs; README.md has the reasons and numbers.
+    cxx=clang++-15
+    export CC=clang-15 CXX=$cxx CC_LD=lld-15 CXX_LD=lld-15
+    # The C API, by the patterns of upstream's own host/gfxstream_backend.lds, and simee's C++ names.
+    # Upstream links with that file after simee's first pin; lld adds the two up.
+    {
+      echo "{ global: gfxstream_backend_*; initLibrary; stream_renderer_*;"
+      sed -E '/^#|^$/d; s/$/;/' "$here/symbols-linux.txt"
+      echo "local: *; };"
+    } >"$work/exports.lds"
+    # Upstream also hides host/'s symbols when it compiles them, after simee's first pin, and no
+    # version script brings those back: this comes later on the command line and wins.
+    prefix+=" -fvisibility=default"
+    # lld optimizes at -O2 whatever the objects were compiled with, which is -O3.
+    linux=("-Dcpp_link_args=-Wl,--build-id=sha1 -Wl,--version-script=$work/exports.lds -Wl,--lto-O3"
+      -Db_lto=true -Db_lto_mode=thin "-Db_lto_threads=$jobs")
+    options+=" b_lto=thin linker=lld-15 lto-O3 exports=symbols-linux.txt"
   else
     export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-$MACOS_MIN}
   fi
@@ -151,15 +130,9 @@ build() {
     -Dgfxstream-build=host -Ddecoders=auto -Dlog-level=error
     "-Dcpp_args=$prefix" "-Dc_args=$prefix")
   [[ $os == macos ]] && setup+=("-Dobjc_args=$prefix" "-Dobjcpp_args=$prefix")
-  [[ -n $link ]] && setup+=("-Dcpp_link_args=$link")
-  setup+=(${optimize[@]+"${optimize[@]}"})
+  [[ $os == linux ]] && setup+=("${linux[@]}")
   [[ -f $work/build/build.ninja ]] && setup+=(--wipe)
   (cd "$src" && meson "${setup[@]}")
-  # Upstream after simee's first pin links with a version script of its own (host/gfxstream_backend.lds)
-  # that hides the C++ names, and GNU ld takes only one: ours replaces it.
-  if [[ $link == *--version-script=* ]]; then
-    sed -i -E 's|[^ ]*--version-script=[^ ]*/host/gfxstream_backend\.lds[^ ]*||g' "$work/build/build.ninja"
-  fi
   meson compile -C "$work/build" -j "$jobs"
 
   rm -rf "$out"
@@ -174,7 +147,7 @@ build() {
   cp "$src/LICENSE" "$out/LICENSE"
   [[ -f $src/NOTICE ]] && cp "$src/NOTICE" "$out/NOTICE"
   local cc
-  if [[ $os == linux ]]; then cc=$("${CXX:-c++}" --version | head -n 1); else cc=$(clang++ --version | head -n 1); fi
+  cc=$("$cxx" --version | head -n 1)
   python3 -I - "$out/BUILD-INFO.json" <<EOF
 import json, sys
 json.dump({
@@ -186,7 +159,7 @@ json.dump({
   "library": "lib64/$lib_name",
   "meson": "$MESON_VERSION",
   "compiler": "$cc",
-  "options": "buildtype=release decoders=auto log-level=error${GFX_ARM:+ arm=$GFX_ARM}",
+  "options": "$options",
   "macos_min": "${MACOSX_DEPLOYMENT_TARGET:-}",
 }, open(sys.argv[1], "w"), indent=2)
 EOF

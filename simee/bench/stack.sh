@@ -7,7 +7,6 @@
 #   DIR/libvulkan_gfxstream.so   Mesa's gfxstream guest Vulkan driver, speaking to kumquat
 #   DIR/vkbench                  the workloads
 #   DIR/layer/                   the layer that takes the host driver's work out
-#   DIR/libcount.so              counts the server's calls into libc
 #
 # LIBDIR holds a libgfxstream_backend.so to link kumquat against; at run time LD_LIBRARY_PATH picks
 # the one to measure. The first two are built once and kept: delete DIR to rebuild them.
@@ -66,12 +65,8 @@ gen=$dir/gen
 mkdir -p "$gen" "$dir/layer"
 glslangValidator -V --quiet --vn draw_vert -o "$gen/draw_vert.h" "$here/draw.vert"
 glslangValidator -V --quiet --vn draw_frag -o "$gen/draw_frag.h" "$here/draw.frag"
-glslangValidator -V --quiet --vn train_comp -o "$gen/train_comp.h" "$here/train.comp"
-cat "$gen/draw_vert.h" "$gen/draw_frag.h" "$gen/train_comp.h" >"$gen/shaders.h"
 headers=$here/../../third_party/vulkan/include
 cc -std=gnu11 -O2 -Wall -Wextra -I"$gen" -I"$headers" "$here/vkbench.c" -o "$dir/vkbench" -ldl
 cc -std=gnu11 -O2 -Wall -Wextra -fvisibility=hidden -fPIC -shared -I"$headers" \
   "$here/null_layer.c" -o "$dir/layer/libnull_layer.so"
 cp "$here/null_layer.json" "$dir/layer/"
-cc -std=gnu11 -O2 -Wall -Wextra -fno-builtin -fvisibility=hidden -fPIC -shared \
-  "$here/count.c" -o "$dir/libcount.so" -ldl -lpthread

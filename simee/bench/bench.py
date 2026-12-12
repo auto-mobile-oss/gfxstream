@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare builds of libgfxstream_backend.so by what they cost a guest's Vulkan calls.
 
-    simee/bench/bench.py --stack DIR --out DIR [--against NAME] NAME=LIBDIR...
+    simee/bench/bench.py --stack DIR --out DIR NAME=LIBDIR...
 
 Each run starts a fresh kumquat server on one build and has vkbench drive it through Mesa's
 gfxstream guest driver: the guest encoder, the ring and the host decoder are the ones a virtual
@@ -10,8 +10,8 @@ layer that drops its work and leaves the renderer's.
 
 The first NAME is the baseline. It also runs a second time in every round, as `A/A`: that is what
 two identical libraries measure as here, so a difference no larger is no difference. Arms take turns
-inside a round, in an order that changes each round. --against repeats the comparison with another
-arm as the reference, for the arms after it. Results go to DIR/results.json and DIR/summary.md.
+inside a round, in an order that changes each round. Results go to DIR/results.json and
+DIR/summary.md.
 
 The client has one processor core and the server's threads the cores after it, two at most, with
 every core's other hardware threads left idle: two busy threads of one core slow each other down by
@@ -70,19 +70,18 @@ def tail(path):
 
 
 class Server:
-    """A kumquat server running one build, ready for a client. `wrap` is a command to start it under."""
+    """A kumquat server running one build, ready for a client."""
 
-    def __init__(self, args, libdir, host, log, extra_env=None, wrap=()):
+    def __init__(self, args, libdir, host, log):
         env = dict(os.environ, LD_LIBRARY_PATH=libdir, VK_DRIVER_FILES=lavapipe(), LP_NUM_THREADS="1")
         if host == "null":
             env.update(VK_LAYER_PATH=os.path.join(args.stack, "layer"), VK_INSTANCE_LAYERS="VK_LAYER_SIMEE_null")
-        env.update(extra_env or {})
         ready, wake = os.pipe()
         command = [os.path.join(args.stack, "kumquat"), "--capset-names=gfxstream-vulkan",
                    f"--gpu-socket-path={SOCKET}", f"--pipe-descriptor={wake}"]
         with open(log, "ab") as out:
-            self.process = subprocess.Popen([*wrap, *pinned(server_cpus(), command)], env=env, stdout=out,
-                                            stderr=out, stdin=subprocess.DEVNULL, pass_fds=(wake,))
+            self.process = subprocess.Popen(pinned(server_cpus(), command), env=env, stdout=out, stderr=out,
+                                            stdin=subprocess.DEVNULL, pass_fds=(wake,))
         os.close(wake)
         readable, _, _ = select.select([ready], [], [], 60)
         started = bool(readable) and len(os.read(ready, 8)) == 8
@@ -90,43 +89,33 @@ class Server:
         if not started:
             self.stop()
             raise RuntimeError(f"the server did not start on {libdir}\n{tail(log)}")
-        if not wrap:
-            with open(f"/proc/{self.process.pid}/maps") as maps:
-                loaded = os.path.realpath(os.path.join(libdir, "libgfxstream_backend.so")) in maps.read()
-            if not loaded:
-                self.stop()
-                raise RuntimeError(f"the server did not load the library in {libdir}")
+        with open(f"/proc/{self.process.pid}/maps") as maps:
+            loaded = os.path.realpath(os.path.join(libdir, "libgfxstream_backend.so")) in maps.read()
+        if not loaded:
+            self.stop()
+            raise RuntimeError(f"the server did not load the library in {libdir}")
 
     def stop(self):
-        """SIGTERM: perf ends its recording on it, and an instrumented library writes its profile."""
-        self.process.terminate()
-        try:
-            return self.process.wait(60)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
-            raise RuntimeError("the server did not stop") from None
+        self.process.kill()
+        self.process.wait()
 
 
-def run(args, libdir, host, label, seconds, workloads=WORKLOADS, control=None, **server_options):
-    """One fresh server and client. Returns {workload: [wall, server, client, units]}, the frame's hash."""
+def run(args, libdir, host, label):
+    """One fresh server and client. Returns {workload: [wall, server, client]}, the frame's hash."""
     log = os.path.join(args.out, f"server-{host}.log")
     with open(log, "a") as out:
         out.write(f"== {label}\n")
-    server = Server(args, libdir, host, log, **server_options)
+    server = Server(args, libdir, host, log)
     try:
         env = dict(os.environ, VIRTGPU_KUMQUAT="1", LP_NUM_THREADS="1")
         # The guest driver maps host memory through the host's own driver. It clears VK_DRIVER_FILES
         # first; the older name stays.
         env["VK_ICD_FILENAMES"] = lavapipe()
-        if control:
-            env["VKBENCH_CONTROL"] = control
-        pid = "0" if server_options.get("wrap") else str(server.process.pid)
         command = [os.path.join(args.stack, "vkbench"), os.path.join(args.stack, "libvulkan_gfxstream.so"),
-                   pid, str(seconds), *workloads]
+                   str(server.process.pid), str(args.seconds)]
         try:
             client = subprocess.run(pinned(client_cpus(), command), env=env, capture_output=True, text=True,
-                                    timeout=120 + 10 * seconds)
+                                    timeout=120 + 10 * args.seconds)
         except subprocess.TimeoutExpired as e:
             raise RuntimeError(f"{label}: the client hung after\n{e.stdout}\n{e.stderr}\n-- server\n{tail(log)}")
         if client.returncode or server.process.poll() is not None:
@@ -141,7 +130,7 @@ def run(args, libdir, host, label, seconds, workloads=WORKLOADS, control=None, *
             frame = values[0]
         else:
             results[name] = [float(v) for v in values]
-    if set(results) != set(workloads):
+    if set(results) != set(WORKLOADS):
         raise RuntimeError(f"{label}: unexpected output\n{client.stdout}")
     return results, frame
 
@@ -179,24 +168,22 @@ def series(samples, host, arm, workload, metric):
     return [r[workload][metric] for r in runs]
 
 
-def compare(samples, reference, arms):
-    """Markdown and data for `arms` against `reference`, per host driver, metric and workload."""
+def compare(samples, arms):
+    """Markdown and data for the arms against the first, per host driver, metric and workload."""
     md, table = [], {}
-    names = list(samples[HOSTS[0]])
+    first, others = arms[0], arms[1:]
     for host in HOSTS:
         for m, metric in enumerate(METRICS[:2]):
-            md += [f"#### {metric}, host driver: {host} ({len(samples[host][reference])} rounds)", "",
-                   f"| workload | `{reference}` (ns, median ± IQR/2) | " + " | ".join(f"`{a}`" for a in arms) + " |",
-                   "|---" * (len(arms) + 2) + "|"]
+            md += [f"### {metric}, host driver: {host} ({len(samples[host][first])} rounds)", "",
+                   f"| workload | `{first}` (ns, median ± IQR/2) | " + " | ".join(f"`{a}`" for a in others) + " |",
+                   "|---" * (len(others) + 2) + "|"]
             for workload in (*WORKLOADS, "all"):
-                base = series(samples, host, reference, workload, m)
+                base = series(samples, host, first, workload, m)
                 q = statistics.quantiles(base, n=4)
-                # The same for every comparison: what two runs of the first arm differ by.
-                _, low, high = ratio(series(samples, host, SAME, workload, m),
-                                     series(samples, host, names[0], workload, m))
+                _, low, high = ratio(series(samples, host, SAME, workload, m), base)
                 floor = max(abs(low - 1), abs(high - 1))
                 row = []
-                for arm in arms:
+                for arm in others:
                     mid, low, high = ratio(series(samples, host, arm, workload, m), base)
                     real = arm != SAME and (low > 1 or high < 1) and abs(mid - 1) > floor
                     text = f"{100 * (mid - 1):+.1f}% [{100 * (low - 1):+.1f}, {100 * (high - 1):+.1f}]"
@@ -211,37 +198,26 @@ def compare(samples, reference, arms):
 
 
 def summarize(args, arms, samples, loads):
-    md = [f"## Renderer benchmark ({os.uname().machine})", "",
+    md = [f"## `{arms[-1]}` against `{arms[0]}` ({os.uname().machine})", "",
           f"Interleaved rounds, {args.seconds} s a workload. Client on processor {client_cpus()}, server on "
-          f"{server_cpus()}; cores: {' / '.join(cores())}. Each cell is the median change from the reference "
+          f"{server_cpus()}; cores: {' / '.join(cores())}. Each cell is the median change from `{arms[0]}` "
           f"(negative is faster), with its 95% interval. `{SAME}` is `{arms[0]}` against itself. **Bold**: the "
           "interval leaves zero out and the change is larger than anything the A/A interval reaches.", ""]
-    tables = {}
-    references = [arms[0]] + ([args.against] if args.against else [])
-    for reference in references:
-        md += [f"### Against `{reference}`", ""]
-        lines, tables[reference] = compare(samples, reference, arms[arms.index(reference) + 1:])
-        md += lines
+    lines, table = compare(samples, arms)
+    md += lines
     md += ["### Loading the library", "", "| arm | dlopen ms (median) | min | max |", "|---|---|---|---|"]
     md += [f"| `{a}` | {statistics.median(v):.2f} | {min(v):.2f} | {max(v):.2f} |" for a, v in loads.items()]
     md.append("")
-    return "\n".join(md) + "\n", tables
-
-
-def arguments(description):
-    """What every script that runs the stack takes."""
-    parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--stack", required=True, type=os.path.abspath, help="what stack.sh built")
-    parser.add_argument("--out", required=True, type=os.path.abspath, help="where results go")
-    return parser
+    return "\n".join(md) + "\n", table
 
 
 def main():
-    parser = arguments(__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--stack", required=True, type=os.path.abspath, help="what stack.sh built")
+    parser.add_argument("--out", required=True, type=os.path.abspath, help="where results go")
     parser.add_argument("--null-rounds", type=int, default=40)
     parser.add_argument("--lavapipe-rounds", type=int, default=16)
     parser.add_argument("--seconds", type=float, default=0.6)
-    parser.add_argument("--against", metavar="NAME")
     parser.add_argument("arms", nargs="+", metavar="NAME=LIBDIR")
     args = parser.parse_args()
     rounds = {"null": args.null_rounds, "lavapipe": args.lavapipe_rounds}
@@ -251,8 +227,6 @@ def main():
     libs = {given[0][0]: os.path.abspath(given[0][1]), SAME: os.path.abspath(given[0][1])}
     libs.update((name, os.path.abspath(path)) for name, path in given[1:])
     arms = list(libs)
-    if args.against and args.against not in arms[:-1]:
-        sys.exit(f"bench: no arm after {args.against}")
     os.makedirs(args.out, exist_ok=True)
 
     samples = {host: {arm: [] for arm in arms} for host in HOSTS}
@@ -267,7 +241,7 @@ def main():
             if index // len(arms) % 2:
                 order.reverse()
             for arm in order:
-                results, frame = run(args, libs[arm], host, f"round {index} {host} {arm}", args.seconds)
+                results, frame = run(args, libs[arm], host, f"round {index} {host} {arm}")
                 samples[host][arm].append(results)
                 if host == "lavapipe":
                     frames.setdefault(frame, set()).add(arm)
@@ -280,12 +254,12 @@ def main():
         for arm in arms if index % 2 else reversed(arms):
             loads[arm].append(load_time(libs[arm]))
 
-    summary, tables = summarize(args, arms, samples, loads)
+    summary, table = summarize(args, arms, samples, loads)
     summary += f"Every arm rendered the same lavapipe frame ({next(iter(frames))}).\n"
     with open(os.path.join(args.out, "summary.md"), "w") as out:
         out.write(summary)
     with open(os.path.join(args.out, "results.json"), "w") as out:
-        json.dump({"metrics": METRICS, "samples": samples, "dlopen_ms": loads, "comparison": tables}, out, indent=1)
+        json.dump({"metrics": METRICS, "samples": samples, "dlopen_ms": loads, "comparison": table}, out, indent=1)
     print(summary)
 
 
