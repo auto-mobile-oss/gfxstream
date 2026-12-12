@@ -20,14 +20,11 @@ defaults:
 
 jobs:
   build:
-    name: build (${{ matrix.arch }}, ${{ matrix.arm }})
+    name: build (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
         arch: [x86_64, arm64]
-        arm: [branch, bsymbolic]  # bsymbolic: THIS ROUND ONLY
-        include:
-          - {arch: x86_64, arm: upstream}  # THIS ROUND ONLY
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
     timeout-minutes: 60
     steps:
@@ -44,51 +41,19 @@ jobs:
             clang-15 lld-15 llvm-15 libstdc++-11-dev ninja-build pkg-config python3 curl \
             libdrm-dev libxcb1-dev libx11-dev
 
-      # THIS ROUND ONLY: the two flags the ThinLTO library had when it was first measured, and the
-      # one this branch builds does not.
-      - name: Bind names inside the library
-        if: matrix.arm == 'bsymbolic'
+      - name: Build twice, verify and compare
         run: |
-          git apply -v <<'EOF'
-          --- a/simee/build.sh
-          +++ b/simee/build.sh
-          @@ -117,7 +117,7 @@ build() {
-               # version script brings those back: this comes later on the command line and wins.
-          -    prefix+=" -fvisibility=default"
-          +    prefix+=" -fvisibility=default -fno-semantic-interposition"
-               # lld optimizes at -O2 whatever the objects were compiled with, which is -O3.
-          -    platform=("-Dcpp_link_args=-Wl,--build-id=sha1 -Wl,--version-script=$work/exports.lds -Wl,--lto-O3"
-          +    platform=("-Dcpp_link_args=-Wl,--build-id=sha1 -Wl,--version-script=$work/exports.lds -Wl,--lto-O3 -Wl,-Bsymbolic"
-                 -Db_lto=true -Db_lto_mode=thin "-Db_lto_threads=$jobs")
-          -    options+=" b_lto=thin linker=lld-15 lto-O3 exports=symbols-linux.txt"
-          +    options+=" b_lto=thin linker=lld-15 lto-O3 exports=symbols-linux.txt bsymbolic"
-             else
-          EOF
-          git diff
-
-      # THIS ROUND ONLY: google/gfxstream's main, which hides symbols and has a version script of its own.
-      - name: Switch to upstream main
-        if: matrix.arm == 'upstream'
-        run: |
-          cp -R simee "$RUNNER_TEMP/simee"
-          git fetch -q https://github.com/google/gfxstream f88db696baccd22ecf9eec61b0669b2f20108007
-          git checkout -q FETCH_HEAD
-          cp -R "$RUNNER_TEMP/simee" simee
-          grep -n version-script host/meson.build
-
-      - name: Build twice and verify
-        run: |
-          # At different depths: the compiler gets the sources' paths relative to the build directory.
-          for dir in build-1 deeper/down/build-2; do
-            simee/build.sh --work "$RUNNER_TEMP/$dir" --version bench build 2>&1 | tee "${dir##*/}.log"
-            simee/build.sh --work "$RUNNER_TEMP/$dir" --version bench verify
+          for n in 1 2; do
+            simee/build.sh --work "$RUNNER_TEMP/build-$n" --version bench build 2>&1 | tee "build-$n.log"
+            simee/build.sh --work "$RUNNER_TEMP/build-$n" --version bench verify
           done
           cat "$RUNNER_TEMP/build-1/out/BUILD-INFO.json"
+          cmp "$RUNNER_TEMP"/build-{1,2}/out/lib64/libgfxstream_backend.so
 
       - name: Upload the library
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: lib-${{ matrix.arch }}-${{ matrix.arm }}
+          name: lib-${{ matrix.arch }}-branch
           path: ${{ runner.temp }}/build-1/out
           if-no-files-found: error
           retention-days: 14
@@ -97,87 +62,19 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: build-log-${{ matrix.arch }}-${{ matrix.arm }}
+          name: build-log-${{ matrix.arch }}
           path: build-*.log
           if-no-files-found: warn
           retention-days: 14
 
-      # Last, so that a difference doesn't keep the library from the benchmark.
-      - name: Compare the two builds
-        run: |
-          first=$RUNNER_TEMP/build-1/out/lib64/libgfxstream_backend.so
-          second=$RUNNER_TEMP/deeper/down/build-2/out/lib64/libgfxstream_backend.so
-          cmp "$first" "$second" || {
-            diff <(nm "$first" | cut -d' ' -f2- | sort) <(nm "$second" | cut -d' ' -f2- | sort) | head -n 40
-            exit 1
-          }
-
-  # THIS ROUND ONLY: the macOS library keeps its interface, and build.sh also works on upstream's main.
-  macos:
-    name: macOS (arm64)
-    runs-on: macos-15
-    timeout-minutes: 60
-    steps:
-      - name: Checkout
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install build dependencies
-        run: brew install ninja pkg-config
-
-      - name: Build and verify this branch
-        run: |
-          simee/build.sh --work "$RUNNER_TEMP/branch" --version bench build
-          simee/build.sh --work "$RUNNER_TEMP/branch" --version bench verify
-
-      - name: Compare it with the last release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download --repo "$GITHUB_REPOSITORY" --pattern "*-macos-arm64.tar.gz" --output release.tar.gz
-          mkdir release
-          tar -xzf release.tar.gz --strip-components=1 -C release
-          rm release.tar.gz
-          describe() { # DIR
-            local lib=$1/lib64/libgfxstream_backend.dylib size
-            nm -gU "$lib" | cut -d' ' -f2- | sort
-            # What simee reads: the immediate of the first `mov w0` right before a call.
-            size=$(otool -tV -p __ZN9gfxstream4host12RendererImpl19createRenderChannelEPNS_6StreamEj "$lib" |
-              awk -F'\t' '/^[0-9a-f]+\t/ && n++ < 24 && !done {
-                if (size && $2 == "bl") { print size; done = 1 }
-                size = $2 == "mov" && $3 ~ /^[wx]0, #0x/ ? substr($3, 6) : ""
-              } END { exit !done }')
-            echo "channel size: $size"
-          }
-          describe release >release.txt
-          describe "$RUNNER_TEMP/branch/out" >branch.txt
-          wc -l release.txt branch.txt
-          tail -n 1 release.txt branch.txt
-          diff release.txt branch.txt
-
-      - name: Build and verify upstream main
-        if: ${{ !cancelled() }}
-        run: |
-          cp -R simee "$RUNNER_TEMP/simee"
-          git fetch -q https://github.com/google/gfxstream f88db696baccd22ecf9eec61b0669b2f20108007
-          git checkout -q FETCH_HEAD
-          cp -R "$RUNNER_TEMP/simee" simee
-          simee/build.sh --work "$RUNNER_TEMP/upstream" --version bench build
-          nm -gU "$RUNNER_TEMP/upstream/out/lib64/libgfxstream_backend.dylib"
-          simee/build.sh --work "$RUNNER_TEMP/upstream" --version bench verify
-
   bench:
     name: bench (${{ matrix.arch }}, ${{ matrix.replica }})
     needs: build
-    # THIS ROUND ONLY: measure even if the two builds differ. A missing library still fails the job.
-    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
         arch: [x86_64]
-        replica: [1, 2, 3, 4, 5, 6]  # THIS ROUND ONLY: which processor a runner has is luck
+        replica: [1, 2, 3, 4]  # which processor a runner has is luck
         include:
           - {arch: arm64, replica: 1}
     # Newer than the build's Ubuntu for its lavapipe; the libraries are the ones built on 22.04.
@@ -259,17 +156,9 @@ jobs:
 
       - name: Run
         run: |
-          # THIS ROUND ONLY: the placements and the third library. After it, `two` alone.
-          run() { # PLACEMENT NULL_ROUNDS LAVAPIPE_ROUNDS
-            simee/bench/bench.py --stack "$RUNNER_TEMP/stack" --out "results/$1" --placement "$1" \
-              --null-rounds "$2" --lavapipe-rounds "$3" "release=libs/lib-$ARCH-release/lib64" \
-              "branch=libs/lib-$ARCH-branch/lib64" "bsymbolic=libs/lib-$ARCH-bsymbolic/lib64"
-            cat "results/$1/summary.md" >>"$GITHUB_STEP_SUMMARY"
-          }
-          run two 30 12
-          run one 30 12
-          # Where the server was when ThinLTO first did no harm on the Intel runner.
-          if [[ $ARCH == x86_64 ]]; then run shared 30 5; fi
+          simee/bench/bench.py --stack "$RUNNER_TEMP/stack" --out results \
+            "release=libs/lib-$ARCH-release/lib64" "branch=libs/lib-$ARCH-branch/lib64"
+          cat results/summary.md >>"$GITHUB_STEP_SUMMARY"
 
       - name: Upload the results
         if: always()

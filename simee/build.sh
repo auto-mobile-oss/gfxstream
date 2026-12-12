@@ -11,8 +11,9 @@
 #   package  DIR/dist/gfxstream-backend-<V>-<os>-<arch>.tar.gz and its .sha256
 #
 # Linux (x86_64, arm64) and macOS (arm64). DIR defaults to ./out-simee. V defaults to
-# `git describe`. SOURCE_DATE_EPOCH and -ffile-prefix-map keep the build directory out of the
-# objects, so two builds of the same commit with the same compiler give the same bytes on Linux.
+# `git describe`. On Linux two builds of the same commit with the same compiler give the same bytes
+# if DIR is equally deep: -ffile-prefix-map keeps its name out of the objects, but ThinLTO names
+# some local symbols after the sources' paths relative to the build directory.
 #
 # Needs: git, python3, curl, ninja and pkg-config; on macOS Xcode's compiler; on Linux clang-15,
 # lld-15, llvm-15 and the development packages for libstdc++, libdrm, libxcb and libx11. Meson is the
@@ -116,10 +117,14 @@ build() {
     # Upstream also hides host/'s symbols when it compiles them, after simee's first pin, and no
     # version script brings those back: this comes later on the command line and wins.
     prefix+=" -fvisibility=default"
+    # Nothing replaces the exported names at run time, so calls to them inside the library may be
+    # direct, and inlined.
+    prefix+=" -fno-semantic-interposition"
+    local link="-Wl,--build-id=sha1 -Wl,--version-script=$work/exports.lds -Wl,-Bsymbolic"
     # lld optimizes at -O2 whatever the objects were compiled with, which is -O3.
-    platform=("-Dcpp_link_args=-Wl,--build-id=sha1 -Wl,--version-script=$work/exports.lds -Wl,--lto-O3"
+    platform=("-Dcpp_link_args=$link -Wl,--lto-O3"
       -Db_lto=true -Db_lto_mode=thin "-Db_lto_threads=$jobs")
-    options+=" b_lto=thin linker=lld-15 lto-O3 exports=symbols-linux.txt"
+    options+=" b_lto=thin linker=lld-15 lto-O3 bsymbolic exports=symbols-linux.txt"
   else
     export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-$MACOS_MIN}
     if [[ -f $src/host/gfxstream_backend_macos.exp ]]; then

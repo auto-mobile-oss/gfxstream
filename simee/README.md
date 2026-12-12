@@ -26,19 +26,28 @@ glibc and libstdc++ they run on, with:
 ### Why ThinLTO on Linux
 
 gfxstream unpacks each Vulkan command through many small functions in different files. ThinLTO
-inlines across them, and exporting only the names simee looks up lets it drop the rest. Against the
-GCC 11 build of `simee-2026.12.12`, server CPU time (95% interval; two runs of the same library
-differed by up to 1%):
+inlines across them, and exporting only the names simee looks up lets it drop the rest. Server CPU
+time against the GCC 11 build of `simee-2026.12.12`, without the host driver's work:
 
-| | arm64, Neoverse V3 | x86_64, EPYC 7763 |
+| processor (runners) | all workloads | draw calls only |
 |---|---|---|
-| host driver's work left out | -6.8% [-6.9, -6.5] | -5.4% [-5.7, -4.7] |
-| the same, draw calls only | -16.4% [-16.5, -16.3] | -12.8% [-13.1, -12.4] |
-| with lavapipe doing the work | -0.9% [-1.5, -0.5] | -1.4% [-1.9, +0.1] |
+| arm64, Neoverse N2 (1) | -6.6% | -14.3% |
+| x86_64, AMD EPYC 7763 (2) | -5.3%, -3.4% | -13.1%, -8.3% |
+| x86_64, Intel Xeon 6973P-C (1) | -2.8% | -1.1% |
+| x86_64, Intel Xeon 6975P-C (2) | -1.9%, -1.8% | -1.1%, -1.5% |
+| x86_64, Intel Xeon Platinum 8573C (1) | -1.3% | +0.4%, not distinguishable from zero |
 
-The file is about a quarter smaller on x86_64 and a fifth on arm64, and loads in about half the
-time. The numbers come from GitHub's shared runners and from `kumquat` with Mesa's guest driver,
+With lavapipe doing the work the average over the workloads is not distinguishable from zero on any
+of them. The file is about a quarter smaller on x86_64 and a fifth on arm64, and loads in about half
+the time. The numbers come from GitHub's shared runners and from `kumquat` with Mesa's guest driver,
 not from simee: an app gains the share of its time that goes to decoding, and no more.
+
+One case is worse. With all of the server's threads confined to a single hardware thread of an Intel
+Xeon, small draws without the host driver's work took 24% to 206% more server CPU than with the GCC
+build, which itself takes two to four times as long there as with two hardware threads on three of
+the four runners. AMD and arm64 did not show it, nor did draws with lavapipe. The cause is not
+established; the ring's reader polling with `sched_yield` on the processor another thread needs would
+explain it. Don't confine simee's renderer to one hardware thread.
 
 Tried and left out:
 
@@ -52,7 +61,8 @@ Tried and left out:
   6975P-C, could not tell even ThinLTO from the release (-2.5% [-3.7, +0.9]).
 
 `.github/workflows/simee-bench.yml`, run by hand, compares this branch with the last release; do it
-at every sync with upstream. `bench/` holds what it runs.
+at every sync with upstream. `bench/` holds what it runs. Which x86_64 processor a runner has is luck,
+so it takes several; judge AMD and Intel apart.
 
 ## Release
 
