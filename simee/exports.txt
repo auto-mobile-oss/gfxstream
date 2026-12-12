@@ -1,0 +1,26 @@
+# C exports simee's loader looks up (crates/emu-gfxstream/src/lib.rs in auto-mobile-oss/simee).
+# simee's CI checks this list against its source; keep the two equal.
+stream_renderer_context_create
+stream_renderer_context_destroy
+stream_renderer_create_blob
+stream_renderer_create_fence
+stream_renderer_ctx_attach_resource
+stream_renderer_ctx_detach_resource
+stream_renderer_export_blob
+stream_renderer_fill_caps
+stream_renderer_get_cap_set
+stream_renderer_init
+stream_renderer_resource_attach_iov
+stream_renderer_resource_create
+stream_renderer_resource_detach_iov
+stream_renderer_resource_map
+stream_renderer_resource_map_info
+stream_renderer_resource_unmap
+stream_renderer_resource_unref
+stream_renderer_restore
+stream_renderer_resume
+stream_renderer_snapshot
+stream_renderer_submit_cmd
+stream_renderer_suspend
+stream_renderer_transfer_read_iov
+stream_renderer_transfer_write_iov

@@ -1,0 +1,12 @@
+# C++ symbols simee's Linux loader (crates/emu-gfxstream/src/lib.rs in auto-mobile-oss/simee) looks up in
+# libgfxstream_backend.so, beside the C names in exports.txt. `size_t` mangles as `m` on Linux.
+_ZN9gfxstream4host11FrameBuffer5getFBEv
+_ZN9gfxstream4host11FrameBuffer15setPostCallbackEPFvPvjiiiiiPhES2_jb
+_ZN9gfxstream4host11FrameBuffer15readColorBufferEjiiiiNS0_15GfxstreamFormatEPvm
+_ZN9gfxstream4host11FrameBuffer24getLastPostedColorBufferEv
+_ZN9gfxstream4host11FrameBuffer22flushColorBufferFromVkEj
+_ZN9gfxstream4host11FrameBuffer20onLastColorBufferRefEj
+_ZN9gfxstream4host31get_gfxstream_window_operationsEv
+_ZN9gfxstream4host31set_gfxstream_window_operationsERK20gfxstream_window_ops
+_ZN9gfxstream4host31set_gfxstream_dma_get_host_addrEPFPvmE
+_ZN9gfxstream4host24set_gfxstream_dma_unlockEPFvmE

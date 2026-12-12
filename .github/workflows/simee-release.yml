@@ -1,0 +1,111 @@
+name: simee release
+
+# Builds libgfxstream_backend for simee (auto-mobile-oss/simee consumes the release assets through
+# its emu-sdk; auto-mobile-oss/simee#3098). A push to `simee` builds and uploads workflow
+# artifacts; a `simee-*` tag also publishes a GitHub release with the tarballs and their SHA-256s.
+on:
+  push:
+    branches: [simee]
+    tags: ['simee-*']
+  pull_request:
+    branches: [simee]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu runners: the glibc and libstdc++ the library needs are what they ship.
+          - name: linux-x86_64
+            runner: ubuntu-22.04
+          - name: linux-arm64
+            runner: ubuntu-22.04-arm
+          - name: macos-arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ninja-build pkg-config python3 curl \
+            libdrm-dev libxcb1-dev libx11-dev
+
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja pkg-config
+
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          if [[ $GITHUB_REF == refs/tags/* ]]; then v=${GITHUB_REF#refs/tags/}; else v=$(git describe --tags --always)-ci; fi
+          echo "version=$v" >>"$GITHUB_OUTPUT"
+
+      - name: Build, verify and package
+        shell: bash
+        run: simee/build.sh --work "$RUNNER_TEMP/gfx" --version "${{ steps.version.outputs.version }}" all
+
+      - name: Show build info
+        shell: bash
+        run: cat "$RUNNER_TEMP"/gfx/out/BUILD-INFO.json
+
+      - name: Upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: gfxstream-backend-${{ matrix.name }}
+          path: ${{ runner.temp }}/gfx/dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/simee-')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          cat ./*.sha256 >SHA256SUMS
+          cat SHA256SUMS
+          {
+            echo "libgfxstream_backend for simee, built from \`$GITHUB_SHA\` (branch \`simee\` of auto-mobile-oss/gfxstream)."
+            echo
+            echo "Each tarball holds \`lib64/\`, \`LICENSE\` and \`BUILD-INFO.json\` (commit, upstream base, compiler, options)."
+            echo "Only the renderer library: ANGLE, SwiftShader, the Vulkan loader and MoltenVK still come from the SDK's \`emulator\` package."
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md \
+            ./*.tar.gz SHA256SUMS
