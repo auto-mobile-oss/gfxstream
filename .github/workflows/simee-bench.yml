@@ -1,7 +1,10 @@
 name: simee bench
 
-# Builds libgfxstream_backend for Linux in several ways (GFX_ARM in simee/build.sh) and measures
-# each against today's build with simee/bench.
+# Builds libgfxstream_backend for Linux in several ways (GFX_ARM in simee/build.sh), measures each
+# against today's build with simee/bench, and says where the renderer's CPU time goes.
+#
+#   build -> stack -> train -> guided -> bench
+#                  -> attribute        -> upstream
 on:
   push:
     branches: [work/renderer-perf]
@@ -15,9 +18,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # google/gfxstream: main, whose link step has a version script of its own, and pull request 259.
+  # google/gfxstream's main, whose link step has a version script of its own.
   UPSTREAM_MAIN: f88db696baccd22ecf9eec61b0669b2f20108007
-  UPSTREAM_PR259: cf8cbf45b7d163ba28118223f0d110e7e53aedc1
 
 defaults:
   run:
@@ -30,12 +32,14 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86_64, arm64]
-        # ring: the base build of pull request 259's ring polling. Measured, never shipped.
-        arm: [base, hidden, gcclto, thinlto, ring]
+        arm: [base, thinlto, pgogen]
+        include:
+          # For the report only: it doesn't start on a processor without AVX2.
+          - {arch: x86_64, arm: v3}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
     timeout-minutes: 60
     env:
-      GFX_ARM: ${{ matrix.arm == 'ring' && 'base' || matrix.arm }}
+      GFX_ARM: ${{ matrix.arm }}
     steps:
       - name: Checkout
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
@@ -44,56 +48,10 @@ jobs:
           persist-credentials: false
 
       - name: Install build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends \
-            build-essential ninja-build pkg-config python3 curl \
-            libdrm-dev libxcb1-dev libx11-dev
-          if [[ $GFX_ARM == thinlto ]]; then
-            # The newest in Ubuntu 22.04's own archive.
-            sudo apt-get install -y --no-install-recommends clang-15 lld-15 llvm-15
-          fi
+        run: simee/bench/ci.sh deps
 
-      - name: Apply pull request 259
-        if: matrix.arm == 'ring'
-        run: |
-          git fetch -q https://github.com/google/gfxstream "$UPSTREAM_PR259"
-          git checkout -q "$UPSTREAM_PR259" -- host/ring_stream.cpp
-          if git diff --cached --quiet; then
-            echo "pull request 259 changes nothing here" >&2
-            exit 1
-          fi
-          git diff --cached --stat
-
-      - name: Build and verify, twice
-        run: |
-          for n in 1 2; do
-            simee/build.sh --work "$RUNNER_TEMP/build-$n" --version bench build 2>&1 | tee "build-$n.log"
-            simee/build.sh --work "$RUNNER_TEMP/build-$n" --version bench verify
-          done
-          cmp "$RUNNER_TEMP"/build-{1,2}/out/lib64/libgfxstream_backend.so
-          cat "$RUNNER_TEMP/build-1/out/BUILD-INFO.json"
-
-      - name: Describe
-        env:
-          ARCH: ${{ matrix.arch }}
-          ARM: ${{ matrix.arm }}
-        run: |
-          lib=$RUNNER_TEMP/build-1/out/lib64/libgfxstream_backend.so
-          versions=$(objdump -T "$lib")
-          newest() { grep -o "$1_[0-9.]*" <<<"$versions" | sort -uV | tail -n 1; }
-          {
-            echo "### $ARCH, $ARM"
-            echo
-            echo "| file bytes | exported | relocations | newest glibc | newest libstdc++ | needs |"
-            echo "|---|---|---|---|---|---|"
-            echo "| $(stat -c %s "$lib") | $(nm -D --defined-only "$lib" | wc -l)" \
-              "| $(readelf -rW "$lib" | grep -c R_) | $(newest GLIBC) | $(newest GLIBCXX)" \
-              "| $(readelf -d "$lib" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | paste -sd' ') |"
-            echo
-            size -A "$lib" | awk '/^\.(text|rela\.dyn|dynsym|dynstr|eh_frame|data\.rel\.ro|bss) / { print "    " $1, $2 }'
-            echo
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build, verify and describe
+        run: simee/bench/ci.sh build "${{ matrix.arch }}, ${{ matrix.arm }}"
 
       - name: Upload the library
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
@@ -108,74 +66,210 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: build-log-${{ matrix.arch }}-${{ matrix.arm }}
-          path: |
-            build-*.log
-            ${{ runner.temp }}/build-*/build/meson-logs/meson-log.txt
+          path: build-*.log
           if-no-files-found: warn
           retention-days: 14
 
-  # The same build files on google/gfxstream's main: the next sync must not undo the exports.
-  upstream:
-    name: upstream main (${{ matrix.arm }})
-    strategy:
-      fail-fast: false
-      matrix:
-        arm: [hidden, gcclto, thinlto]
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    env:
-      GFX_ARM: ${{ matrix.arm }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends \
-            build-essential ninja-build pkg-config python3 curl \
-            libdrm-dev libxcb1-dev libx11-dev clang-15 lld-15 llvm-15
-
-      - name: Build and verify
-        run: |
-          cp -R simee "$RUNNER_TEMP/simee"
-          git fetch -q https://github.com/google/gfxstream "$UPSTREAM_MAIN"
-          git checkout -q "$UPSTREAM_MAIN"
-          cp -R "$RUNNER_TEMP/simee" simee
-          grep -n version-script host/meson.build
-          simee/build.sh --work "$RUNNER_TEMP/gfx" --version bench build
-          simee/build.sh --work "$RUNNER_TEMP/gfx" --version bench verify
-          echo "upstream main, $GFX_ARM: $(nm -D --defined-only "$RUNNER_TEMP/gfx/out/lib64/libgfxstream_backend.so" | wc -l) exported" |
-            tee -a "$GITHUB_STEP_SUMMARY"
-
-  # macOS is built as before; this checks its longer symbol list.
-  macos:
-    name: macOS symbols
-    runs-on: macos-15
-    timeout-minutes: 60
-    steps:
-      - name: Checkout
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Build and verify
-        run: |
-          brew install ninja pkg-config
-          simee/build.sh --work "$RUNNER_TEMP/gfx" --version bench all
-
-  bench:
-    name: bench (${{ matrix.arch }})
+  stack:
+    name: guest stack (${{ matrix.arch }})
     needs: build
     strategy:
       fail-fast: false
       matrix:
         arch: [x86_64, arm64]
     # Newer than the build's Ubuntu for its lavapipe; the libraries are the ones built on 22.04.
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the library to link with
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: lib-${{ matrix.arch }}-base
+          path: lib
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ninja-build pkg-config python3-venv bison flex clang libclang-dev \
+            libdrm-dev libvulkan-dev glslang-tools
+
+      - name: Restore the server and the guest driver
+        id: cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
+        with:
+          path: ${{ runner.temp }}/stack
+          key: simee-bench-stack-${{ matrix.arch }}-${{ hashFiles('simee/bench/stack.sh') }}
+
+      - name: Build the stack
+        run: |
+          simee/bench/stack.sh "$RUNNER_TEMP/stack" lib/lib64
+          tar -cf stack.tar -C "$RUNNER_TEMP" stack
+
+      - name: Save the server and the guest driver
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
+        with:
+          path: ${{ runner.temp }}/stack
+          key: simee-bench-stack-${{ matrix.arch }}-${{ hashFiles('simee/bench/stack.sh') }}
+
+      - name: Upload the stack
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: stack-${{ matrix.arch }}
+          path: stack.tar
+          if-no-files-found: error
+          retention-days: 14
+
+  train:
+    name: train (${{ matrix.arch }})
+    needs: stack
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the instrumented library and the stack
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: '{lib-${{ matrix.arch }}-pgogen,stack-${{ matrix.arch }}}'
+          path: libs
+
+      - name: Install dependencies
+        run: simee/bench/ci.sh runtime "libs/stack-${{ matrix.arch }}/stack.tar"
+
+      - name: Train
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          simee/bench/train.py --stack "$RUNNER_TEMP/stack" --out profile "libs/lib-$ARCH-pgogen/lib64" |
+            tee profile.log
+          { echo "### $ARCH, profiles"; echo '```'; cat profile.log; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the profiles
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: profile-${{ matrix.arch }}
+          path: profile
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Profile-guided: pgo is trained on commands the benchmark doesn't measure, pgoall on those too,
+  # and pgoother is pgo with the other architecture's profile.
+  guided:
+    name: build (${{ matrix.arch }}, ${{ matrix.arm }})
+    needs: train
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, arm: pgo, from: x86_64, profile: train}
+          - {arch: x86_64, arm: pgoall, from: x86_64, profile: all}
+          - {arch: arm64, arm: pgo, from: arm64, profile: train}
+          - {arch: arm64, arm: pgoall, from: arm64, profile: all}
+          - {arch: arm64, arm: pgoother, from: x86_64, profile: train}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04' }}
+    timeout-minutes: 60
+    env:
+      GFX_ARM: pgo
+      GFX_PROFILE: ${{ github.workspace }}/profile/${{ matrix.profile }}.profdata
+    steps:
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download the profiles
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: profile-${{ matrix.from }}
+          path: profile
+
+      - name: Install build dependencies
+        run: simee/bench/ci.sh deps
+
+      - name: Build, verify and describe
+        run: simee/bench/ci.sh build "${{ matrix.arch }}, ${{ matrix.arm }}"
+
+      - name: Upload the library
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: lib-${{ matrix.arch }}-${{ matrix.arm }}
+          path: ${{ runner.temp }}/build-1/out
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: build-log-${{ matrix.arch }}-${{ matrix.arm }}
+          path: build-*.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  # The same build files on google/gfxstream's main: the next sync must not undo the exports, and a
+  # profile from before it should still apply.
+  upstream:
+    name: upstream main (${{ matrix.arm }})
+    needs: train
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [thinlto, pgo]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      GFX_ARM: ${{ matrix.arm }}
+      GFX_PROFILE: ${{ github.workspace }}/profile/train.profdata
+    steps:
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download the profiles
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: profile-x86_64
+          path: profile
+
+      - name: Install build dependencies
+        run: simee/bench/ci.sh deps
+
+      - name: Build, verify and describe
+        run: |
+          cp -R simee "$RUNNER_TEMP/simee"
+          git fetch -q https://github.com/google/gfxstream "$UPSTREAM_MAIN"
+          git checkout -q "$UPSTREAM_MAIN"
+          cp -R "$RUNNER_TEMP/simee" simee
+          grep -n version-script host/meson.build
+          simee/bench/ci.sh build "upstream main, x86_64, $GFX_ARM"
+
+  bench:
+    name: bench (${{ matrix.arch }})
+    needs: guided
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, arms: base thinlto pgo pgoall v3}
+          - {arch: arm64, arms: base thinlto pgo pgoall pgoother}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
@@ -184,50 +278,23 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download the libraries
+      - name: Download the libraries and the stack
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
-          pattern: lib-${{ matrix.arch }}-*
+          pattern: '{lib-${{ matrix.arch }}-*,stack-${{ matrix.arch }}}'
           path: libs
 
       - name: Install dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends \
-            build-essential ninja-build pkg-config python3-venv bison flex clang libclang-dev \
-            libdrm-dev libvulkan-dev libegl1 mesa-vulkan-drivers glslang-tools
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" || echo "no perf for this kernel"
-          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          # The server looks for the library by its SONAME.
-          for dir in libs/*/lib64; do ln -s libgfxstream_backend.so "$dir/libgfxstream_backend.so.0"; done
-          lscpu
-          dpkg-query -W mesa-vulkan-drivers libvulkan1
-
-      - name: Restore the guest stack
-        id: stack
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
-        with:
-          path: ${{ runner.temp }}/stack
-          key: simee-bench-stack-${{ matrix.arch }}-${{ hashFiles('simee/bench/stack.sh') }}
-
-      - name: Build the guest stack
-        run: simee/bench/stack.sh "$RUNNER_TEMP/stack" "libs/lib-${{ matrix.arch }}-base/lib64"
-
-      - name: Save the guest stack
-        if: steps.stack.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
-        with:
-          path: ${{ runner.temp }}/stack
-          key: simee-bench-stack-${{ matrix.arch }}-${{ hashFiles('simee/bench/stack.sh') }}
+        run: simee/bench/ci.sh runtime "libs/stack-${{ matrix.arch }}/stack.tar"
 
       - name: Run
         env:
           ARCH: ${{ matrix.arch }}
+          ARMS: ${{ matrix.arms }}
         run: |
           arms=()
-          for arm in base hidden gcclto thinlto ring; do arms+=("$arm=libs/lib-$ARCH-$arm/lib64"); done
-          simee/bench/bench.py --stack "$RUNNER_TEMP/stack" --out results --rounds 12 --seconds 0.6 \
-            --client-cpus 0 --server-cpus 2,3 "${arms[@]}"
+          for arm in $ARMS; do arms+=("$arm=libs/lib-$ARCH-$arm/lib64"); done
+          simee/bench/bench.py --stack "$RUNNER_TEMP/stack" --out results --against thinlto "${arms[@]}"
           cat results/summary.md >>"$GITHUB_STEP_SUMMARY"
 
       - name: Upload the results
@@ -235,6 +302,46 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: bench-${{ matrix.arch }}
+          path: results
+          if-no-files-found: warn
+          retention-days: 30
+
+  attribute:
+    name: attribute (${{ matrix.arch }})
+    needs: stack
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the library and the stack
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: '{lib-${{ matrix.arch }}-base,stack-${{ matrix.arch }}}'
+          path: libs
+
+      - name: Install dependencies
+        run: |
+          simee/bench/ci.sh runtime "libs/stack-${{ matrix.arch }}/stack.tar"
+          perf version --build-options
+
+      - name: Attribute
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: simee/bench/attribute.py --stack "$RUNNER_TEMP/stack" --out results "libs/lib-$ARCH-base/lib64"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: attribution-${{ matrix.arch }}
           path: results
           if-no-files-found: warn
           retention-days: 30

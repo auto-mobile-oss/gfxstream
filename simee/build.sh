@@ -86,6 +86,11 @@ meson_ready() {
 
 # EXPERIMENT for simee-bench.yml: GFX_ARM picks how the Linux library is built. The winner becomes
 # the only way and this goes.
+#   base     as released: GCC, every symbol exported
+#   thinlto  clang, ThinLTO, only the names simee needs exported
+#   v3       thinlto for x86-64-v3 processors
+#   pgogen   thinlto, instrumented: SIGTERM writes LLVM_PROFILE_FILE
+#   pgo      thinlto, guided by the profile at GFX_PROFILE
 arm_options() {
   local arm=${GFX_ARM:-base}
   [[ $arm == base ]] && return
@@ -96,17 +101,24 @@ arm_options() {
     sed -E '/^#|^$/d; s/$/;/' "$here/symbols-linux.txt"
     echo "local: *; };"
   } >"$work/exports.lds"
+  export CC=clang-15 CXX=clang++-15 AR=llvm-ar-15 CC_LD=lld-15 CXX_LD=lld-15
   # Upstream after the pin compiles host/ with hidden visibility, which no version script undoes;
   # these arguments come later on the command line and win.
   prefix+=" -fvisibility=default -fno-semantic-interposition"
-  link+=" -Wl,-Bsymbolic -Wl,--version-script=$work/exports.lds"
+  link+=" -Wl,-Bsymbolic -Wl,--version-script=$work/exports.lds -Wl,--lto-O3"
+  optimize=(-Db_lto=true -Db_lto_mode=thin "-Db_lto_threads=$jobs")
   case $arm in
-    hidden) ;;
-    gcclto) optimize=(-Db_lto=true "-Db_lto_threads=$jobs") ;;
-    thinlto)
-      export CC=clang-15 CXX=clang++-15 AR=llvm-ar-15 CC_LD=lld-15 CXX_LD=lld-15
-      link+=" -Wl,--lto-O3"
-      optimize=(-Db_lto=true -Db_lto_mode=thin "-Db_lto_threads=$jobs")
+    thinlto) ;;
+    v3) prefix+=" -march=x86-64-v3" ;;
+    pgogen)
+      "$CC" -O2 -fPIC -c "$here/bench/pgo_dump.c" -o "$work/pgo_dump.o"
+      prefix+=" -fprofile-generate"
+      link+=" -fprofile-generate $work/pgo_dump.o"
+      optimize+=(-Dc_link_args=-fprofile-generate)
+      ;;
+    pgo)
+      [[ -f ${GFX_PROFILE:-} ]] || die "GFX_PROFILE is not a file"
+      prefix+=" -fprofile-use=$GFX_PROFILE"
       ;;
     *) die "unknown GFX_ARM $arm" ;;
   esac
