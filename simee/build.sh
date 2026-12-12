@@ -59,7 +59,7 @@ sha256_of() {
 
 case "$(uname -s)" in
   Linux) os=linux lib_name=libgfxstream_backend.so built=host/libgfxstream_backend.so.0.1.2 ;;
-  Darwin) os=macos lib_name=libgfxstream_backend.dylib built=host/libgfxstream_backend.0.1.2.dylib ;;
+  Darwin) os=macos lib_name=libgfxstream_backend.dylib built=host/libgfxstream_backend.0.dylib ;;
   *) die "Linux and macOS only (Windows: not yet)" ;;
 esac
 case "$(uname -m)" in
