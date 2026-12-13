@@ -56,7 +56,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: ${{ runner.temp }}/lavapipe/llvm
-          key: lavapipe-llvm-v1-${{ matrix.arch }}-${{ hashFiles('simee/lavapipe/pins.env') }}
+          key: lavapipe-llvm-v1-${{ matrix.arch }}-${{ hashFiles('simee/lavapipe/pins.env', 'simee/lavapipe/build.sh') }}
 
       - name: Build LLVM
         run: PATH=/usr/bin:$PATH simee/lavapipe/build.sh --work "$RUNNER_TEMP/lavapipe" llvm
@@ -116,5 +116,9 @@ jobs:
             cat SHA256SUMS
             echo '```'
           } >notes.md
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --latest=false --title "$TAG" --notes-file notes.md \
-            ./*.tar.gz SHA256SUMS
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*.tar.gz SHA256SUMS
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --latest=false --title "$TAG" --notes-file notes.md \
+              ./*.tar.gz SHA256SUMS
+          fi

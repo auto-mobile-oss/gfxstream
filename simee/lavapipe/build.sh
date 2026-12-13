@@ -44,6 +44,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+suffix=${version#"$MESA_VERSION"-}
+if [[ $version != "$MESA_VERSION-$suffix" || ! $suffix =~ ^([0-9]+|dev)$ ]]; then
+  echo "lavapipe: version $version must be $MESA_VERSION-<number> or $MESA_VERSION-dev" >&2
+  exit 2
+fi
 mkdir -p "$work/src"
 work=$(cd "$work" && pwd)
 out=$work/out
@@ -140,9 +145,10 @@ glslangValidator = '$work/glslang/bin/glslangValidator'
 EOF
   # libdrm turns dma-bufs on (the SDK's lavapipe is built without it) and zlib the shader cache. Both
   # come from Mesa's own pins and are linked in. No window system: simee reads the frames back.
+  # Mesa only lets libdrm fall back to its wrap when its own allow-fallback-for names it.
   local link="-Wl,--version-script=$work/exports.lds -Wl,--exclude-libs,ALL"
   PYTHONPATH=$work/meson python3 -m mesonbuild.mesonmain setup "$work/build" "$work/src/mesa" \
-    --native-file "$work/native.ini" --force-fallback-for=libdrm,zlib \
+    --native-file "$work/native.ini" --force-fallback-for=libdrm,zlib -Dallow-fallback-for=libdrm \
     -Dbuildtype=release -Db_ndebug=true -Dlibdrm:default_library=static -Dzlib:default_library=static \
     "-Dc_args=$prefix_map" "-Dcpp_args=$prefix_map" "-Dc_link_args=$link" "-Dcpp_link_args=$link" \
     -Dvulkan-drivers=swrast -Dgallium-drivers=llvmpipe -Dvulkan-manifest-per-architecture=false -Dplatforms= -Dvulkan-layers= -Dvideo-codecs= \
@@ -170,10 +176,10 @@ EOF
   cp "$work"/src/mesa/subprojects/zlib-*/LICENSE "$out/licenses/zlib.txt"
   # libdrm has no license file: the notice is at the top of its sources.
   sed -n '1,/\*\//p' "$work"/src/mesa/subprojects/libdrm-*/xf86drm.c >"$out/licenses/libdrm.txt"
-  python3 -I - "$out/BUILD-INFO.json" <<EOF
-import json, sys
+  VERSION=$version python3 -I - "$out/BUILD-INFO.json" <<EOF
+import json, os, sys
 json.dump({
-  "version": "$version",
+  "version": os.environ["VERSION"],
   "source": "https://github.com/auto-mobile-oss/gfxstream",
   "commit": "$(git -C "$src" rev-parse HEAD)",
   "mesa": {"version": "$MESA_VERSION", "url": "$MESA_URL", "sha256": "$MESA_SHA256"},
@@ -204,6 +210,14 @@ verify() {
   say "needs: $(tr '\n' ' ' <<<"$needed")"
   needed=$(grep -Ev '^(libstdc\+\+\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libc\.so\.6|ld-linux-.*\.so\.[0-9]+|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1)$' <<<"$needed" || true)
   [[ -z $needed ]] || die "needs libraries a host may lack: $needed"
+  # Ubuntu 22.04's floor: glibc 2.35, libstdc++ 3.4.30 (GCC 12).
+  local prefix max too_new
+  for prefix in GLIBC:2.35 GLIBCXX:3.4.30 CXXABI:1.3.13; do
+    max=${prefix#*:}
+    too_new=$(readelf --dyn-syms -W "$lib" | grep -o "${prefix%:*}_[0-9][0-9.]*" | sort -u | sed "s/^[A-Z]*_//" |
+      while read -r v; do [[ $(printf '%s\n%s\n' "$v" "$max" | sort -V | tail -n 1) == "$max" ]] || echo "${prefix%:*}_$v"; done || true)
+    [[ -z $too_new ]] || die "needs symbol versions above Ubuntu 22.04's (max ${prefix%:*}_$max): $(tr '\n' ' ' <<<"$too_new")"
+  done
 
   local info
   info=$(VK_DRIVER_FILES=$out/lib64/vulkan/lvp_icd.json VK_ICD_FILENAMES=$out/lib64/vulkan/lvp_icd.json vulkaninfo 2>&1) ||
