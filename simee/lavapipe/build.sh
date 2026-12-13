@@ -157,7 +157,8 @@ EOF
     -Dshader-cache=enabled -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled -Dspirv-tools=disabled \
     -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dbuild-tests=false
   grep -q '#define HAVE_LIBDRM\|-DHAVE_LIBDRM' "$work/build/build.ninja" || die "Mesa was configured without libdrm"
-  ninja -C "$work/build" -j "$jobs" src/gallium/targets/lavapipe/libvulkan_lvp.so \
+  # The build calls `python3 -m mesonbuild` again for its generated files, so it needs the path too.
+  PYTHONPATH=$work/meson ninja -C "$work/build" -j "$jobs" src/gallium/targets/lavapipe/libvulkan_lvp.so \
     src/gallium/targets/lavapipe/lvp_icd.json
 
   rm -rf "$out" "$work/symbols"
