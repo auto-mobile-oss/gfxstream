@@ -1,0 +1,120 @@
+name: simee lavapipe
+
+# Builds the CPU Vulkan driver simee renders with on a Linux host without a GPU
+# (auto-mobile-oss/simee#4157). It changes only with its pins, so it has its own releases: a
+# `lavapipe-*` tag publishes one. Everything else uploads workflow artifacts.
+on:
+  push:
+    branches: [simee]
+    tags: ['lavapipe-*']
+    paths: ['simee/lavapipe/**', '.github/workflows/simee-lavapipe.yml']
+  pull_request:
+    branches: [simee]
+    paths: ['simee/lavapipe/**', '.github/workflows/simee-lavapipe.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: build (linux-${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu runners, for their glibc and libstdc++.
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            clang-15 lld-15 llvm-15 libstdc++-11-dev cmake ninja-build pkg-config bison flex curl \
+            python3 python3-mako python3-yaml python3-packaging libvulkan-dev vulkan-tools
+          if [ -e /dev/udmabuf ]; then sudo chmod 666 /dev/udmabuf; fi
+
+      # LLVM takes most of the time. A release builds it again instead of trusting the cache.
+      # Change v1 when build.sh configures LLVM differently.
+      - name: LLVM from the cache
+        id: llvm
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/lavapipe/llvm
+          key: lavapipe-llvm-v1-${{ matrix.arch }}-${{ hashFiles('simee/lavapipe/pins.env') }}
+
+      - name: Build LLVM
+        run: PATH=/usr/bin:$PATH simee/lavapipe/build.sh --work "$RUNNER_TEMP/lavapipe" llvm
+
+      - name: LLVM to the cache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') && steps.llvm.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/lavapipe/llvm
+          key: ${{ steps.llvm.outputs.cache-primary-key }}
+
+      - name: Build, verify and package
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+        run: |
+          version=${TAG#lavapipe-}
+          PATH=/usr/bin:$PATH simee/lavapipe/build.sh --work "$RUNNER_TEMP/lavapipe" ${version:+--version "$version"} all
+
+      - name: Show build info
+        run: cat "$RUNNER_TEMP"/lavapipe/out/BUILD-INFO.json
+
+      - name: Upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: lavapipe-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/lavapipe/dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/lavapipe-')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          cat ./*.sha256 >SHA256SUMS
+          {
+            echo "Mesa's lavapipe (Vulkan on the CPU) for simee on Linux, built from \`$GITHUB_SHA\` (branch \`simee\` of auto-mobile-oss/gfxstream)."
+            echo
+            echo "Each tarball holds \`lib64/vulkan/\` (the driver and its manifest), \`licenses/\` and \`BUILD-INFO.json\` (the Mesa and LLVM versions)."
+            echo "The \`-symbols\` tarballs hold the same driver with its symbol table, to read crash dumps with."
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --latest=false --title "$TAG" --notes-file notes.md \
+            ./*.tar.gz SHA256SUMS
