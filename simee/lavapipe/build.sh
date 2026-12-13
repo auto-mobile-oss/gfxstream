@@ -146,7 +146,9 @@ EOF
   # libdrm turns dma-bufs on (the SDK's lavapipe is built without it) and zlib the shader cache. Both
   # come from Mesa's own pins and are linked in. No window system: simee reads the frames back.
   # Mesa only lets libdrm fall back to its wrap when its own allow-fallback-for names it.
-  local link="-Wl,--version-script=$work/exports.lds -Wl,--exclude-libs,ALL"
+  # No --exclude-libs: the entry points come from an archive (liblavapipe_st), and the version
+  # script's `local: *` already hides LLVM's symbols.
+  local link="-Wl,--version-script=$work/exports.lds"
   PYTHONPATH=$work/meson python3 -m mesonbuild.mesonmain setup "$work/build" "$work/src/mesa" \
     --native-file "$work/native.ini" --force-fallback-for=libdrm,zlib -Dallow-fallback-for=libdrm \
     -Dbuildtype=release -Db_ndebug=true -Dlibdrm:default_library=static -Dzlib:default_library=static \
