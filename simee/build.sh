@@ -63,7 +63,7 @@ case "$(uname -s)" in
   Linux) os=linux lib_name=libgfxstream_backend.so built=host/libgfxstream_backend.so.0.1.2 ;;
   Darwin) os=macos lib_name=libgfxstream_backend.dylib built=host/libgfxstream_backend.0.dylib ;;
   # MSYS2's shell (UCRT64 on x86_64, CLANGARM64 on arm64): MinGW names the DLL like simee's loader does.
-  MINGW* | MSYS* | CYGWIN*) os=windows lib_name=libgfxstream_backend.dll built=host/libgfxstream_backend.dll ;;
+  MINGW* | MSYS* | CYGWIN*) os=windows lib_name=libgfxstream_backend.dll built=host/libgfxstream_backend-0.dll ;;
   *) die "Linux, macOS and Windows (MSYS2) only" ;;
 esac
 case "$(uname -m)" in
