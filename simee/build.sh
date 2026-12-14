@@ -10,7 +10,7 @@
 #            and that it links nothing the SDK's lib64 layout lacks
 #   package  DIR/dist/gfxstream-backend-<V>-<os>-<arch>.tar.gz and its .sha256
 #
-# Linux (x86_64, arm64) and macOS (arm64). DIR defaults to ./out-simee. V defaults to
+# Linux (x86_64, arm64), macOS (arm64, x86_64) and Windows (x86_64, arm64; MSYS2's shell). DIR defaults to ./out-simee. V defaults to
 # `git describe`. On Linux two builds of the same commit with the same compiler give the same bytes
 # if the sources are at the same path relative to DIR: -ffile-prefix-map keeps DIR's name out of the
 # objects, but ThinLTO names some local symbols after that path.
@@ -62,15 +62,26 @@ sha256_of() {
 case "$(uname -s)" in
   Linux) os=linux lib_name=libgfxstream_backend.so built=host/libgfxstream_backend.so.0.1.2 ;;
   Darwin) os=macos lib_name=libgfxstream_backend.dylib built=host/libgfxstream_backend.0.dylib ;;
-  *) die "Linux and macOS only (Windows: not yet)" ;;
+  # MSYS2's shell (UCRT64 on x86_64, CLANGARM64 on arm64): MinGW names the DLL like simee's loader does.
+  MINGW* | MSYS* | CYGWIN*) os=windows lib_name=libgfxstream_backend.dll built=host/libgfxstream_backend-0.dll ;;
+  *) die "Linux, macOS and Windows (MSYS2) only" ;;
 esac
 case "$(uname -m)" in
   x86_64 | amd64) arch=x86_64 ;;
   aarch64 | arm64) arch=arm64 ;;
   *) die "unsupported machine $(uname -m)" ;;
 esac
-[[ $os == macos && $arch != arm64 ]] && die "macOS builds are arm64 only"
+if [[ $os == windows ]]; then
+  # MSYS2's arm64 shell can report x86_64 for uname (its runtime runs emulated): ask the compiler.
+  case "$( (g++ -dumpmachine || clang++ -dumpmachine) 2>/dev/null)" in
+    x86_64-*) arch=x86_64 ;;
+    aarch64-* | arm64-*) arch=arm64 ;;
+    *) die "can't tell the compiler's target" ;;
+  esac
+fi
 lib=$out/lib64/$lib_name
+py=python3
+command -v python3 >/dev/null || py=python
 export SOURCE_DATE_EPOCH
 SOURCE_DATE_EPOCH=$(git -C "$src" log -1 --format=%ct)
 [[ -n $jobs ]] || jobs=$( (nproc || sysctl -n hw.ncpu) 2>/dev/null || echo 2)
@@ -82,16 +93,16 @@ meson_ready() {
     curl --fail --silent --show-error --location --retry 3 --output "$wheel" "$MESON_WHEEL_URL"
     [[ $(sha256_of "$wheel") == "$MESON_WHEEL_SHA256" ]] || die "meson wheel does not match its pinned SHA-256"
     rm -rf "$work/meson"
-    python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$wheel" "$work/meson"
+    "$py" -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$wheel" "$work/meson"
   fi
 }
 
 build() {
   meson_ready
   export PYTHONPATH=$work/meson
-  meson() { python3 -m mesonbuild.mesonmain "$@"; }
+  meson() { "$py" -m mesonbuild.mesonmain "$@"; }
   command -v ninja >/dev/null || die "ninja is not installed"
-  command -v pkg-config >/dev/null || die "pkg-config is not installed"
+  [[ $os == windows ]] || command -v pkg-config >/dev/null || die "pkg-config is not installed"
   if [[ $os == linux ]]; then
     for mod in libdrm xcb x11; do
       pkg-config --exists "$mod" || die "pkg-config can't find $mod: install its development package"
@@ -125,6 +136,13 @@ build() {
     platform=("-Dcpp_link_args=$link -Wl,--lto-O3"
       -Db_lto=true -Db_lto_mode=thin "-Db_lto_threads=$jobs")
     options+=" b_lto=thin linker=lld-15 lto-O3 bsymbolic exports=symbols-linux.txt"
+  elif [[ $os == windows ]]; then
+    # Upstream's own Windows build is MSYS2 GCC (presubmit_meson.yaml); arm64 has only MSYS2's clang.
+    # Static, so the DLL needs nothing beside it but Windows: no libstdc++, libgcc or winpthread DLLs.
+    cxx=g++
+    command -v g++ >/dev/null || cxx=clang++
+    platform=("-Dcpp_link_args=-static" "-Dc_link_args=-static")
+    options+=" link=-static"
   else
     export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-$MACOS_MIN}
     if [[ -f $src/host/gfxstream_backend_macos.exp ]]; then
@@ -163,8 +181,8 @@ build() {
   cp "$src/LICENSE" "$out/LICENSE"
   [[ -f $src/NOTICE ]] && cp "$src/NOTICE" "$out/NOTICE"
   local cc
-  cc=$("$cxx" --version | head -n 1)
-  python3 -I - "$out/BUILD-INFO.json" <<EOF
+  cc=$("$cxx" --version | head -n 1 | tr -d '\r')
+  "$py" -I - "$out/BUILD-INFO.json" <<EOF
 import json, sys
 json.dump({
   "version": "$version",
@@ -188,9 +206,17 @@ EOF
 # on macOS prefixes each with `_`.
 verify() {
   [[ -f $lib ]] || die "no $lib: run the build stage first"
-  local names exported all us="" missing=0 count=0 kind name
-  names=$(sed -E '/^#|^$/d' "$here/exports.txt" "$here/symbols-$os.txt")
-  if [[ $os == linux ]]; then
+  local names exported all us="" missing=0 count=0 kind name objdump=objdump
+  command -v objdump >/dev/null || objdump=llvm-objdump
+  # The C++ names are Linux's and macOS's: simee's Windows loader looks up only the C API.
+  names=$(sed -E '/^#|^$/d' "$here/exports.txt")
+  [[ $os == windows ]] || names=$(sed -E '/^#|^$/d' "$here/exports.txt" "$here/symbols-$os.txt")
+  names=$(tr -d '\r' <<<"$names")
+  if [[ $os == windows ]]; then
+    # objdump -p prints the export table: "[ ordinal] +base[ ordinal] rva name" (GNU, LLVM alike).
+    exported=$($objdump -p "$lib" | tr -d '\r' | awk '/Export Table|\[Ordinal\/Name Pointer\]/ { on = 1 } on' | awk '{ print "0 T " $NF }')
+    all=$exported
+  elif [[ $os == linux ]]; then
     exported=$(nm -D --defined-only "$lib")
     all=$(nm --defined-only "$lib")
   else
@@ -213,7 +239,7 @@ verify() {
   ((missing == 0)) || die "$lib lacks symbols simee loads"
   say "symbols: all $count names simee loads are present"
 
-  if [[ $os == macos ]]; then
+  if [[ $os == macos && $arch == arm64 ]]; then
     # simee reads the channel's size from createRenderChannel's first 24 instructions: the immediate
     # of a `mov w0` right before a call (macho::first_allocation_size). Without one, guests on the
     # GLES pipe get no channel.
@@ -222,7 +248,13 @@ verify() {
       die "createRenderChannel's allocation size isn't where simee reads it"
   fi
 
-  if [[ $os == linux ]]; then
+  if [[ $os == windows ]]; then
+    # Import table: only DLLs Windows itself ships (the UCRT included); the SDK's lib64 has no MinGW runtime.
+    local bad
+    bad=$($objdump -p "$lib" | tr -d '\r' | sed -n 's/^[[:space:]]*DLL Name: //p' | sort -u |
+      grep -Eiv '^(kernel32|user32|gdi32|advapi32|shell32|shlwapi|ole32|oleaut32|ws2_32|ntdll|bcrypt|crypt32|version|winmm|dwmapi|setupapi|imm32|rpcrt4|userenv|psapi|iphlpapi|opengl32|d3d11|dxgi|msvcrt|ucrtbase|api-ms-win-[a-z0-9-]+)\.dll$' || true)
+    [[ -z $bad ]] || die "imports DLLs Windows doesn't ship: $bad"
+  elif [[ $os == linux ]]; then
     local dynamic needed
     dynamic=$(readelf -d "$lib")
     grep -q 'SONAME.*\[libgfxstream_backend\.so\.0\]' <<<"$dynamic" || die "unexpected SONAME"
