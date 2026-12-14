@@ -104,11 +104,8 @@ jobs:
         run: |
           d="$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")"
           mkdir -p "$d/loadtest" && tar -xzf "$d"/gfx/dist/*.tar.gz -C "$d/loadtest"
-          lib=
-          for f in "$d"/loadtest/lib64/*gfxstream_backend*.dll "$d"/loadtest/lib64/*gfxstream_backend*.dylib; do
-            [[ -f $f ]] && lib=$f
-          done
-          [[ -n $lib ]] || { echo "no library in the archive" >&2; exit 1; }
+          lib=$(find "$d/loadtest" \( -name '*gfxstream_backend*.dll' -o -name '*gfxstream_backend*.dylib' \) | head -1) || true
+          [[ -n $lib ]] || { echo "no library in the archive:" >&2; find "$d/loadtest" >&2; exit 1; }
           case $(uname -s) in MINGW*|MSYS*|CLANG*|UCRT*) lib=$(cygpath -w "$lib") ;; esac
           python3 -I - "$lib" simee/exports.txt <<'PY'
           import ctypes, sys
