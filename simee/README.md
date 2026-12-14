@@ -18,6 +18,10 @@ packages `gfxstream-backend-<version>-<os>-<arch>.tar.gz` (`lib64/`, `LICENSE`, 
 `SHA256SUMS`). Hosts: linux-x86_64, linux-arm64, macos-arm64, macos-x86_64, windows-x86_64 and
 windows-arm64.
 
+The workflow builds the three Linux/macOS-arm64 hosts on pull requests and pushes. The Intel macOS and
+Windows hosts run only from `workflow_dispatch` or a `simee-*` tag, on GitHub-hosted runners (no
+self-hosted runners), and also load the library and resolve every name in `exports.txt`.
+
 macOS needs Xcode, ninja and pkg-config. The Intel build runs on GitHub's `macos-15-intel` runner
 with the arm64 build's flags; `verify` skips the `createRenderChannel` instruction check there,
 because simee reads that channel size from arm64 code only.

@@ -19,35 +19,39 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  build:
-    name: build (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
+  # The three hosts added for simee#4248 run on GitHub-hosted Windows and Intel macOS runners, and
+  # only from workflow_dispatch or a `simee-*` tag, never on pull_request or push to `simee`.
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - id: matrix
+        env:
+          ALL_HOSTS: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/simee-') }}
+        run: |
           # The oldest Ubuntu runners: the glibc and libstdc++ the library needs are what they ship.
-          - name: linux-x86_64
-            runner: ubuntu-22.04
-          - name: linux-arm64
-            runner: ubuntu-22.04-arm
-          - name: macos-arm64
-            runner: macos-15
-          - name: macos-x86_64
-            runner: macos-15-intel
           # Upstream's own Windows build is MSYS2 (presubmit_meson.yaml): GCC on x86_64, clang where
           # MSYS2 has no GCC (arm64).
-          - name: windows-x86_64
-            runner: windows-2025
-            msystem: UCRT64
-            packages: >-
-              mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-ninja
-              mingw-w64-ucrt-x86_64-curl
-          - name: windows-arm64
-            runner: windows-11-arm
-            msystem: CLANGARM64
-            packages: >-
-              mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-python
-              mingw-w64-clang-aarch64-ninja mingw-w64-clang-aarch64-curl
+          jq -cn --argjson all "$ALL_HOSTS" '
+            [ {name: "linux-x86_64", runner: "ubuntu-22.04"},
+              {name: "linux-arm64", runner: "ubuntu-22.04-arm"},
+              {name: "macos-arm64", runner: "macos-15"} ]
+            + (if $all then [
+              {name: "macos-x86_64", runner: "macos-15-intel", loadtest: true},
+              {name: "windows-x86_64", runner: "windows-2025", loadtest: true, msystem: "UCRT64",
+               packages: "mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-curl"},
+              {name: "windows-arm64", runner: "windows-11-arm", loadtest: true, msystem: "CLANGARM64",
+               packages: "mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-python mingw-w64-clang-aarch64-ninja mingw-w64-clang-aarch64-curl"}
+            ] else [] end) | {include: .}' | sed 's/^/matrix=/' >>"$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.name }})
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     # Windows builds run in MSYS2's shell; every other row in bash.
@@ -94,6 +98,22 @@ jobs:
 
       - name: Build, verify and package
         run: simee/build.sh --work "$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")/gfx" --version "${{ steps.version.outputs.version }}" all
+
+      - name: Load test (resolve every export)
+        if: matrix.loadtest
+        run: |
+          d="$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")"
+          mkdir -p "$d/loadtest" && tar -xzf "$d"/gfx/dist/*.tar.gz -C "$d/loadtest"
+          lib=$(ls "$d"/loadtest/lib64/*gfxstream_backend*.{dll,dylib} 2>/dev/null | head -1)
+          case $(uname -s) in MINGW*|MSYS*|CLANG*|UCRT*) lib=$(cygpath -w "$lib") ;; esac
+          python3 -I - "$lib" simee/exports.txt <<'PY'
+          import ctypes, sys
+          lib = ctypes.CDLL(sys.argv[1])
+          names = [l.strip() for l in open(sys.argv[2]) if l.strip() and not l.startswith("#")]
+          missing = [n for n in names if not hasattr(lib, n)]
+          assert not missing, f"unresolved: {missing}"
+          print(f"loaded {sys.argv[1]}; resolved {len(names)} exports")
+          PY
 
       - name: Show build info
         run: cat "$(cygpath -u "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")"/gfx/out/BUILD-INFO.json
