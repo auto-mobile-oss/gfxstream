@@ -71,6 +71,14 @@ case "$(uname -m)" in
   aarch64 | arm64) arch=arm64 ;;
   *) die "unsupported machine $(uname -m)" ;;
 esac
+if [[ $os == windows ]]; then
+  # MSYS2's arm64 shell can report x86_64 for uname (its runtime runs emulated): ask the compiler.
+  case "$( (g++ -dumpmachine || clang++ -dumpmachine) 2>/dev/null)" in
+    x86_64-*) arch=x86_64 ;;
+    aarch64-* | arm64-*) arch=arm64 ;;
+    *) die "can't tell the compiler's target" ;;
+  esac
+fi
 lib=$out/lib64/$lib_name
 py=python3
 command -v python3 >/dev/null || py=python
