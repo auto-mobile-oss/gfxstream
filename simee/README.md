@@ -15,9 +15,26 @@ Android emulator and iOS simulator toolkit. simee downloads the release assets t
 
 `simee/build.sh` builds, checks the exports simee loads (`exports.txt`, `symbols-<os>.txt`) and
 packages `gfxstream-backend-<version>-<os>-<arch>.tar.gz` (`lib64/`, `LICENSE`, `BUILD-INFO.json`,
-`SHA256SUMS`). Linux x86_64 and arm64, macOS arm64.
+`SHA256SUMS`). Hosts: linux-x86_64, linux-arm64, macos-arm64, macos-x86_64, windows-x86_64 and
+windows-arm64.
 
-macOS needs Xcode, ninja and pkg-config. The Linux releases are built on Ubuntu 22.04, the oldest
+macOS needs Xcode, ninja and pkg-config. The Intel build runs on GitHub's `macos-15-intel` runner
+with the arm64 build's flags; `verify` skips the `createRenderChannel` instruction check there,
+because simee reads that channel size from arm64 code only.
+
+Windows builds in MSYS2's shell, as upstream's own Windows build does
+(`.github/workflows/presubmit_meson.yaml`): GCC (UCRT64) on x86_64, and clang (CLANGARM64) on arm64,
+where MSYS2 has no GCC. The DLL links `-static`, so it imports only DLLs Windows ships (`verify`
+checks the import table) and the archive needs no MinGW runtime beside it. Meson names it
+`libgfxstream_backend-0.dll`; the archive carries it as `lib64/libgfxstream_backend.dll`, the name
+simee's loader opens (`BACKEND` in `crates/emu-gfxstream`). `verify` reads the export table for the
+24 C names in `exports.txt`; the C++ names in `symbols-<os>.txt` are for Linux and macOS only. No
+ThinLTO or export list here: the Windows DLL exports what upstream marks `VG_EXPORT`.
+
+Windows source patches: `egl_os_api_wgl.cpp` includes `<vector>` itself (libc++ on arm64 doesn't pull
+it in).
+
+The Linux releases are built on Ubuntu 22.04, the oldest
 glibc and libstdc++ they run on, with:
 
     apt-get install clang-15 lld-15 llvm-15 libstdc++-11-dev ninja-build pkg-config python3 curl \
