@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Conformance check for a lavapipe build against another: dEQP-VK groups that run llvmpipe's blit
+# and linear paths, on both builds, on this machine. Fails on any case the base build passes and the
+# new one does not.
+#
+#   simee/lavapipe/bench/deqp.sh build CTS_DIR          deqp-vk of VK-GL-CTS $CTS_TAG, and only what it
+#                                                      runs with, into CTS_DIR/vulkan (kept if there)
+#   simee/lavapipe/bench/deqp.sh run CTS_DIR BASE_DIR NEW_DIR OUT_DIR
+#
+# BASE_DIR and NEW_DIR are unpacked lavapipe tarballs. Writes OUT_DIR/<build>-<n>.qpa, one per
+# group, OUT_DIR/results.tsv (case, base status, new status) and OUT_DIR/summary.md. Needs cmake,
+# ninja, python3, git and a C++ compiler; the X11 and XCB headers for deqp-vk's default target.
+set -euo pipefail
+CTS_TAG=${CTS_TAG:-vulkan-cts-1.4.7.2}
+CASE_GROUPS=(
+  'dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.*'
+  'dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.r8g8b8a8_unorm.*'
+  'dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.b8g8r8a8_unorm.*'
+  'dEQP-VK.texture.filtering.2d.formats.r8g8b8a8_unorm.*'
+  'dEQP-VK.texture.filtering.2d.formats.b8g8r8a8_unorm.*'
+  'dEQP-VK.api.image_clearing.core.clear_color_image.2d.optimal.single_layer.r8g8b8a8_unorm*'
+  'dEQP-VK.renderpass.suballocation.simple.*'
+)
+
+case ${1:-} in
+  build)
+    cts=$2
+    if [[ -x $cts/vulkan/deqp-vk && $(cat "$cts/TAG" 2>/dev/null) == "$CTS_TAG" ]]; then
+      echo "deqp-vk $CTS_TAG is built"
+      exit 0
+    fi
+    rm -rf "$cts"
+    git clone --quiet --depth 1 --branch "$CTS_TAG" https://github.com/KhronosGroup/VK-GL-CTS.git "$cts/src"
+    python3 "$cts/src/external/fetch_sources.py" >/dev/null
+    cmake -S "$cts/src" -B "$cts/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DDEQP_TARGET=default >/dev/null
+    ninja -C "$cts/build" deqp-vk
+    # The binary and the data it reads from its own directory; not the objects, sources or build tree.
+    cp -a "$cts/build/external/vulkancts/modules/vulkan" "$cts/vulkan"
+    rm -rf "$cts/vulkan/CMakeFiles" "$cts/build" "$cts/src"
+    echo "$CTS_TAG" >"$cts/TAG"
+    du -sh "$cts/vulkan"
+    ;;
+  run)
+    cts=$2 base=$(cd "$3" && pwd) new=$(cd "$4" && pwd) out=$5
+    mkdir -p "$out"
+    out=$(cd "$out" && pwd)
+    bin=$cts/vulkan
+    for b in base new; do
+      dir=$base
+      [[ $b == new ]] && dir=$new
+      for i in "${!CASE_GROUPS[@]}"; do
+        # deqp-vk reads its data relative to its own directory. A crash ends the group early:
+        # the parser below counts the cases it never reached as missing.
+        (cd "$bin" && VK_DRIVER_FILES=$dir/lib64/vulkan/lvp_icd.json VK_ICD_FILENAMES=$dir/lib64/vulkan/lvp_icd.json \
+          ./deqp-vk -n "${CASE_GROUPS[$i]}" --deqp-log-filename="$out/$b-$i.qpa" --deqp-log-images=disable \
+          --deqp-log-shader-sources=disable >"$out/$b-$i.log" 2>&1) ||
+          echo "deqp-vk exited $? on $b, ${CASE_GROUPS[$i]}"
+        tail -n 8 "$out/$b-$i.log" | grep -E 'Passed|Failed|Not supported' || true
+      done
+    done
+    python3 -I - "$out" <<'EOF'
+import glob, os, re, sys
+out = sys.argv[1]
+res = {"base": {}, "new": {}}
+for b in res:
+    for f in sorted(glob.glob(os.path.join(out, f"{b}-*.qpa"))):
+        text = open(f, errors="replace").read()
+        for m in re.finditer(r"#beginTestCaseResult (\S+)\n(.*?)(?:#endTestCaseResult|#terminateTestCaseResult ([^\n]*))", text, re.S):
+            st = re.search(r'StatusCode="([^"]+)"', m.group(2))
+            res[b][m.group(1)] = st.group(1) if st and not m.group(3) else f"Crash({m.group(3) or 'no result'})"
+cases = sorted(set(res["base"]) | set(res["new"]))
+with open(os.path.join(out, "results.tsv"), "w") as f:
+    for c in cases:
+        f.write(f"{c}\t{res['base'].get(c, 'Missing')}\t{res['new'].get(c, 'Missing')}\n")
+reg = [c for c in cases if res["base"].get(c) == "Pass" and res["new"].get(c) != "Pass"]
+fixed = [c for c in cases if res["new"].get(c) == "Pass" and res["base"].get(c) != "Pass"]
+def count(b, s): return sum(1 for v in res[b].values() if v == s)
+lines = [f"dEQP-VK: {len(cases)} cases.", "",
+         "| build | Pass | Fail | NotSupported | other |", "|---|---|---|---|---|"]
+for b in ("base", "new"):
+    p, fl, ns = count(b, "Pass"), count(b, "Fail"), count(b, "NotSupported")
+    lines.append(f"| {b} | {p} | {fl} | {ns} | {len(res[b]) - p - fl - ns} |")
+lines += ["", f"Passing on base, not on new: {len(reg)}. Passing on new, not on base: {len(fixed)}."]
+lines += [f"- {c}: {res['base'].get(c)} -> {res['new'].get(c, 'Missing')}" for c in reg[:50]]
+open(os.path.join(out, "summary.md"), "w").write("\n".join(lines) + "\n")
+print("\n".join(lines))
+if not cases or count("new", "Pass") == 0:
+    sys.exit("no dEQP case passed: the run itself is broken")
+sys.exit(1 if reg else 0)
+EOF
+    ;;
+  *)
+    sed -n '2,12p' "$0" >&2
+    exit 2
+    ;;
+esac
