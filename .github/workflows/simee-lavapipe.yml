@@ -88,6 +88,17 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # The driver before stripping, for the check job's backtraces (its symbol table only, no
+      # debug info). Releases have it in their -symbols tarballs.
+      - name: Upload symbols
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: lavapipe-symbols-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/lavapipe/symbols/libvulkan_lvp.so
+          if-no-files-found: error
+          retention-days: 7
+
   # This build against the newest release on each arch, on the work simee's composition does:
   # bench/run.sh (frame time and a pixel check of a full-screen composition) and bench/deqp.sh
   # (dEQP-VK blit, filtering and clear groups; fails on a case the release passes and this fails).
@@ -118,13 +129,19 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build python3 git libvulkan-dev glslang-tools
+            build-essential cmake ninja-build python3 git libvulkan-dev glslang-tools gdb
 
       - name: This build
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: lavapipe-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/new-dist
+
+      - name: This build's symbols
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: lavapipe-symbols-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/new-symbols
 
       - name: Unpack this build and the release
         env:
@@ -164,7 +181,8 @@ jobs:
       - name: Conformance
         run: |
           rc=0
-          simee/lavapipe/bench/deqp.sh run "$RUNNER_TEMP/cts" "$RUNNER_TEMP/base" "$RUNNER_TEMP/new" "$RUNNER_TEMP/check/deqp" || rc=$?
+          simee/lavapipe/bench/deqp.sh run "$RUNNER_TEMP/cts" "$RUNNER_TEMP/base" "$RUNNER_TEMP/new" "$RUNNER_TEMP/check/deqp" \
+            "$RUNNER_TEMP/new-symbols/libvulkan_lvp.so" || rc=$?
           { echo "### dEQP-VK, linux-${{ matrix.arch }}: $BASE_TAG (base) against this build (new)"; echo; cat "$RUNNER_TEMP/check/deqp/summary.md"; } >>"$GITHUB_STEP_SUMMARY"
           exit "$rc"
 
@@ -178,6 +196,7 @@ jobs:
             ${{ runner.temp }}/check/bench/*.md
             ${{ runner.temp }}/check/deqp/*.tsv
             ${{ runner.temp }}/check/deqp/*.md
+            ${{ runner.temp }}/check/deqp/*.log
           if-no-files-found: ignore
           retention-days: 30
 

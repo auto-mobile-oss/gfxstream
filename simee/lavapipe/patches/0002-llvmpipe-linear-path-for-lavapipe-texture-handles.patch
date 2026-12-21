@@ -7,7 +7,10 @@ plain combined image sampler), strips them from the linear shader, and on each d
 descriptors in setup (under lavapipe's queue lock) into the rasterizer state. Whatever the linear
 samplers cannot sample exactly sends that draw to the general path. For these shaders the linear
 path reads only the push constants the shader uses, so a previous pipeline's push constants left
-bound do not turn it off. Shaders without handles (GL) are analysed and run as before, with two
+bound do not turn it off. The variant check, which runs for every variant drawing to an 8-bit RGBA
+target whatever the shader's kind, skips a texture with no sampler in the variant key: a lavapipe
+shader that fails the analysis after a handle texture leaves that texture recorded, and lavapipe
+keys have no samplers. Shaders without handles (GL) are analysed and run as before, with two
 changes that apply to them too: texel coordinates too large for the linear samplers' 16.16 fixed
 point (legal with CLAMP_TO_EDGE) now go to the general path instead of sampling the wrong texel,
 and the rasterizer state stored in a scene is a byte copy of the current one, so the check that
@@ -67,7 +70,7 @@ reuses it compares no uninitialized padding.
                    &state->jit_resources.textures[tex_unit],
                    x, y, width, height, a0, dadx, dady, rgba_order)) {
           if (LP_DEBUG & DEBUG_LINEAR2)
-@@ -318,12 +338,20 @@
+@@ -318,15 +338,28 @@
  
        /* XXX: Relax this once setup premultiplies by oow:
         */
@@ -86,13 +89,25 @@ reuses it compares no uninitialized padding.
 +      if (shader->num_linear_handles)
 +         continue;
 +
++      /* No key sampler: a shader whose analysis failed after it recorded
++       * a texture-handle tex (num_linear_handles is reset then, and
++       * lavapipe keys have no samplers).  Every variant of a linear
++       * pipeline gets here, whatever the shader's kind.
++       */
        struct lp_sampler_static_state *samp =
           lp_fs_variant_key_sampler_idx(key, unit);
-       if (!lp_linear_check_sampler(samp, tex_info)) {
-@@ -371,10 +399,57 @@
- }
- 
- 
+-      if (!lp_linear_check_sampler(samp, tex_info)) {
++      if (!samp || !lp_linear_check_sampler(samp, tex_info)) {
+          if (LP_DEBUG & DEBUG_LINEAR)
+             debug_printf(" -- samp[%d]: check_sampler failed\n", i);
+          goto fail;
+@@ -368,6 +401,46 @@
+       lp_debug_fs_variant(variant);
+       debug_printf("    ----> no linear path for this variant\n");
+    }
++}
++
++
 +/*
 + * Texture handles: check texture and sampler state that setup read from
 + * the bound descriptors.  On top of lp_linear_check_sampler(), reject state
@@ -130,12 +145,10 @@ reuses it compares no uninitialized padding.
 +      return false;
 +
 +   return true;
-+}
-+
-+
- #else
- void
- lp_linear_check_variant(struct lp_fragment_shader_variant *variant,
+ }
+ 
+ 
+@@ -377,4 +450,11 @@
                          const struct lp_fragment_shader_variant_jit *jit)
  {
  }
