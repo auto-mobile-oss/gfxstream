@@ -13,8 +13,9 @@
 # the median over rounds of each run's median frame time, NEW against BASE and NEW-NOLINEAR, and the
 # texture shader's 1:1 and scaled frames (OUT_DIR/{texture,scaled}-BUILD.rgba) of new and
 # new-nolinear against base byte by byte (base takes llvmpipe's general path, the reference). Exits
-# non-zero when a run fails, a composed frame is wrong, or any byte is more than 1 (1:1 frame) or 2
-# (scaled frame) away from base. Needs cc, libvulkan-dev and glslangValidator.
+# non-zero when a run fails, a composed frame is wrong, any byte is more than 1 (1:1 frame) or 2
+# (scaled frame) away from base, or the texture shader's NEW time is above 0.7 x NEW-NOLINEAR (it no
+# longer takes the linear path). Needs cc, libvulkan-dev and glslangValidator.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "$here/../../.." && pwd)
@@ -100,10 +101,14 @@ for name, shader, limit in (("1:1", "texture", 1), ("scaled", "scaled", 2)):
         if mx > limit:
             over.append(f"{name} {b}")
 lines += ["", "FAIL: too far from base: " + ", ".join(over) + "." if over else "Every frame is as close to base as allowed."]
+ratio = med[("new", "texture")] / med[("new-nolinear", "texture")]
+slow = ratio > 0.7
+if slow:
+    lines += ["", f"FAIL: the texture shader does not take the linear path: new is {ratio:.2f} x new-nolinear, allowed 0.70."]
 open(sys.argv[2], "w").write("\n".join(lines) + "\n")
 print("\n".join(lines))
-sys.exit(4 if over else 0)
+sys.exit(4 if over or slow else 0)
 EOF
 ((diff_rc == 0 || diff_rc == 4)) || { echo "summary failed ($diff_rc)" >&2; exit 1; }
 ((failed == 0)) || { echo "a composed frame did not match its layers: results.jsonl has off_pixels" >&2; exit 1; }
-((diff_rc == 0)) || { echo "a frame differs from base by more than allowed: see summary.md" >&2; exit 1; }
+((diff_rc == 0)) || { echo "a frame is too far from base, or the linear path is not used: see summary.md" >&2; exit 1; }

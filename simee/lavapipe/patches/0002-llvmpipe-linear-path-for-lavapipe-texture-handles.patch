@@ -1,40 +1,32 @@
 llvmpipe: linear path for lavapipe textures at fixed descriptor locations
 
 lavapipe passes every texture as a bindless handle (a descriptor's address in a descriptor set), and
-llvmpipe's analysis turned down every handle, so no lavapipe draw reached the linear rasterizer's
-fast path on any arch. This accepts texture and sampler handles at a constant set and offset (a
-plain combined image sampler), strips them from the linear shader, and on each draw reads the bound
-descriptors in setup (under lavapipe's queue lock) into the rasterizer state. Whatever the linear
-samplers cannot sample like the general path sends that draw to the general path. For these shaders
-the linear path reads only the push constants the shader uses, so a previous pipeline's push
-constants left bound do not turn it off. The variant check, which runs for every variant drawing to
-an 8-bit RGBA target whatever the shader's kind, skips a texture with no sampler in the variant key:
-a lavapipe shader that fails the analysis after a handle texture leaves that texture recorded, and
-lavapipe keys have no samplers.
+llvmpipe's analysis turned down every handle, so no textured lavapipe draw reached the linear
+rasterizer's fast path on any arch. This accepts texture and sampler handles at a constant set and
+offset (a plain combined image sampler). The analysis and the linear code generator work on a copy
+of the shader without the handles, and on each draw setup reads the bound descriptors (under
+lavapipe's queue lock) into the rasterizer state. Draws the new code does not cover take the general
+path: other sampler or image state, LINEAR that is not axis aligned or scales a 1-texel-wide
+texture, and shaders with handles that read push constants, because the linear path's code for those
+reads the wrong ones.
 
 The linear path's bilinear filter truncates its weights and both of its lerps, up to 4/255 from the
-general path. Draws with handles get their own filter functions, which do the general path's
-arithmetic: coordinates interpolated in float and rounded to 1/256 texel, then two 8-bit lerps that
-round to nearest. For them LINEAR becomes an unscaled copy only where every weight rounds to 0, not
-within 1/128 texel of it. NEAREST and the unscaled copies use the same functions as before.
+general path. Draws with handles get their own filter, which does the general path's arithmetic:
+coordinates interpolated in float and rounded to 1/256 texel, then two 8-bit lerps that round to
+nearest. For them LINEAR becomes an unscaled copy only where every weight rounds to 0, not within
+1/128 texel of it. NEAREST uses the same functions as before. They step in 16.16 fixed point, so a
+sample on the boundary of two texels can take the other one, within the precision Vulkan allows.
 
-Shaders without handles (GL) are analysed and run as before, with the same filters and the same
-output, with two changes that apply to them too: texel coordinates too large for the linear
-samplers' 16.16 fixed point (legal with CLAMP_TO_EDGE) now go to the general path instead of
-sampling the wrong texel, and the rasterizer state stored in a scene is a byte copy of the current
-one, so the check that reuses it compares no uninitialized padding.
+Shaders without handles (GL) are analysed and run as before, with the same output, except that a
+rectangle with NaN texture coordinates now goes to the general path. The rasterizer state stored in
+a scene is now a byte copy of the current one, so the check that reuses it compares no uninitialized
+padding. The variant check skips a texture with no sampler in the variant key: a lavapipe shader
+that fails the analysis after a texture leaves that texture recorded, and lavapipe keys have no
+samplers.
 
 --- a/src/gallium/drivers/llvmpipe/lp_linear.c
 +++ b/src/gallium/drivers/llvmpipe/lp_linear.c
-@@ -29,6 +29,7 @@
- #include "util/detect.h"
- 
- #include "util/u_math.h"
-+#include "util/format/u_format.h"
- #include "util/u_cpu_detect.h"
- #include "util/u_pack_color.h"
- #include "util/u_rect.h"
-@@ -89,9 +90,19 @@
+@@ -89,9 +89,16 @@
     bool rgba_order = (key->cbuf_format[0] == PIPE_FORMAT_R8G8B8A8_UNORM ||
                        key->cbuf_format[0] == PIPE_FORMAT_R8G8B8X8_UNORM);
     uint8_t constants[LP_MAX_LINEAR_CONSTANTS * 4];
@@ -42,9 +34,6 @@ one, so the check that reuses it compares no uninitialized padding.
  
     LP_DBG(DEBUG_RAST, "%s\n", __func__);
  
-+   /* Texture handles: setup found descriptors this path can't sample
-+    * exactly (see lp_setup_resolve_linear_handles).
-+    */
 +   if (handles && !state->linear_handles_ok) {
 +      if (LP_DEBUG & DEBUG_LINEAR2)
 +         debug_printf("  -- texture handles not linear\n");
@@ -54,21 +43,20 @@ one, so the check that reuses it compares no uninitialized padding.
     /* Require constant w in these rectangles:
      */
     if (dadx[0][3] != 0.0f ||
-@@ -105,6 +116,13 @@
+@@ -105,6 +112,12 @@
      */
     int nr_consts = state->jit_resources.constants[0].num_elements;
  
-+   /* Texture handles (lavapipe): only the constants the shader reads, as
-+    * constant buffer 0 can be a previous pipeline's push constants.  Setup
-+    * checked that these are bound and fit in constants[].
++   /* Shaders with texture handles read none, but lavapipe can leave another
++    * pipeline's push constants bound.
 +    */
 +   if (handles)
-+      nr_consts = MIN2(nr_consts, (int)variant->shader->linear_num_consts);
++      nr_consts = 0;
 +
     for (int i = 0; i < nr_consts; i++){
        float val = state->jit_resources.constants[0].f[i];
        if (val < 0.0f || val > 1.0f) {
-@@ -183,9 +201,12 @@
+@@ -183,9 +196,12 @@
        //                       TGSI_INTERPOLATE_PERSPECTIVE);
  
        if (!lp_linear_init_sampler(&samp[i], tex_info,
@@ -82,7 +70,7 @@ one, so the check that reuses it compares no uninitialized padding.
           if (LP_DEBUG & DEBUG_LINEAR2)
              debug_printf("  -- init_sampler(%d) failed\n", i);
           goto fail;
-@@ -318,15 +339,28 @@
+@@ -318,15 +334,24 @@
  
        /* XXX: Relax this once setup premultiplies by oow:
         */
@@ -95,16 +83,12 @@ one, so the check that reuses it compares no uninitialized padding.
           goto fail;
        }
  
-+      /* Texture handles: the sampler is only known per draw, checked by
-+       * lp_linear_check_handle_sampler() in setup.
-+       */
++      /* Setup checks the samplers of texture handles, on every draw. */
 +      if (shader->num_linear_handles)
 +         continue;
 +
-+      /* No key sampler: a shader whose analysis failed after it recorded
-+       * a texture-handle tex (num_linear_handles is reset then, and
-+       * lavapipe keys have no samplers).  Every variant of a linear
-+       * pipeline gets here, whatever the shader's kind.
++      /* No key sampler: a lavapipe shader that failed the analysis after it
++       * recorded a tex.  Shaders of every kind get here.
 +       */
        struct lp_sampler_static_state *samp =
           lp_fs_variant_key_sampler_idx(key, unit);
@@ -113,64 +97,6 @@ one, so the check that reuses it compares no uninitialized padding.
           if (LP_DEBUG & DEBUG_LINEAR)
              debug_printf(" -- samp[%d]: check_sampler failed\n", i);
           goto fail;
-@@ -371,10 +405,57 @@
- }
- 
- 
-+/*
-+ * Texture handles: check texture and sampler state that setup read from
-+ * the bound descriptors.  On top of lp_linear_check_sampler(), reject state
-+ * the linear samplers ignore but the general path honours, so the linear
-+ * path is only taken where it samples the same texels.
-+ */
-+bool
-+lp_linear_check_handle_sampler(const struct lp_sampler_static_state *samp,
-+                               const struct lp_tgsi_texture_info *tex)
-+{
-+   const struct lp_static_texture_state *texture = &samp->texture_state;
-+   const struct lp_static_sampler_state *sampler = &samp->sampler_state;
-+
-+   if (!lp_linear_check_sampler(samp, tex))
-+      return false;
-+
-+   /* One 2D level and layer of plain 32-bit texels (the descriptor's
-+    * width and height are the resource's).
-+    */
-+   if ((texture->res_target != PIPE_TEXTURE_2D &&
-+        texture->res_target != PIPE_TEXTURE_2D_ARRAY) ||
-+       !texture->level_zero_only ||
-+       texture->tiled ||
-+       util_format_is_compressed(texture->res_format) ||
-+       util_format_get_blocksize(texture->res_format) != 4)
-+      return false;
-+
-+   /* The linear samplers only implement clamp-to-edge, plain bilinear or
-+    * nearest filtering.
-+    */
-+   if (sampler->wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
-+       sampler->wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
-+       sampler->reduction_mode != PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE ||
-+       sampler->aniso)
-+      return false;
-+
-+   return true;
-+}
-+
-+
- #else
- void
- lp_linear_check_variant(struct lp_fragment_shader_variant *variant,
-                         const struct lp_fragment_shader_variant_jit *jit)
- {
- }
-+
-+bool
-+lp_linear_check_handle_sampler(const struct lp_sampler_static_state *samp,
-+                               const struct lp_tgsi_texture_info *tex)
-+{
-+   return false;
-+}
- #endif
 --- a/src/gallium/drivers/llvmpipe/lp_linear_priv.h
 +++ b/src/gallium/drivers/llvmpipe/lp_linear_priv.h
 @@ -12,6 +12,14 @@
@@ -188,29 +114,25 @@ one, so the check that reuses it compares no uninitialized padding.
  /* "Linear" refers to the fact we're on the linear (non-swizzled)
   * rasterization path.  Filtering mode may be either linear or
   * nearest.
-@@ -43,6 +51,21 @@
+@@ -43,6 +51,17 @@
      * The index of stretched_row to receive the next stretched row.
      */
     int stretched_row_index;
 +
-+   /**
-+    * Bilinear filtering that matches the general path, for texture handles
-+    * (see the exact argument of lp_linear_init_sampler).
-+    */
++   /** For fetch_exact(). */
 +   struct {
-+      struct lp_linear_coord s, t;
++      struct lp_linear_coord t;
++      int x, y;                 /* framebuffer position of the next row */
++      bool swap_rb, set_alpha;
 +
-+      /** Framebuffer position of the next row to fetch. */
-+      int x, y;
-+
-+      /** Axis aligned: per column, the left texel and its weight. */
++      /** Per column, the left texel and the weights of the right one. */
 +      alignas(16) int32_t column[64];
 +      alignas(16) uint16_t weight[64 * 4];
 +   } exact;
  };
  
  /* "Linear" refers to the fact we're on the linear (non-swizzled)
-@@ -144,7 +167,8 @@
+@@ -144,7 +163,8 @@
                         int x0, int y0, int width, int height,
                         const float (*a0)[4],
                         const float (*dadx)[4],
@@ -222,50 +144,38 @@ one, so the check that reuses it compares no uninitialized padding.
  bool
 --- a/src/gallium/drivers/llvmpipe/lp_linear_sampler.c
 +++ b/src/gallium/drivers/llvmpipe/lp_linear_sampler.c
-@@ -474,7 +474,344 @@
+@@ -474,8 +474,252 @@
  #define OP rbx_swap
  #define OP128 rbx_swap_128
  #include "lp_linear_sampler_tmp.h"
 +
 +/*
-+ * Bilinear filtering that matches the general path, for texture handles.
++ * Bilinear filtering for texture handles: axis aligned, CLAMP_TO_EDGE.
 + *
-+ * The bilinear functions above truncate the weights to 8 bits and truncate
-+ * again after each of two chained lerps, which is up to 4/255 away from what
-+ * the general path computes (lp_build_sample_image_linear() in
-+ * lp_bld_sample_aos.c).  These do the general path's arithmetic instead:
-+ * texel coordinates from floats at each position, rounded to 1/256 texel,
-+ * then the lerps of lp_build_lerp_simple(), which round, along s first.
-+ * The results are equal, except that the general path may fuse its
-+ * multiply-adds, which moves a weight by 1/256 where it was about to round
-+ * the other way.  CLAMP_TO_EDGE only.
++ * The bilinear functions above truncate the weights and both lerps, up to
++ * 4/255 away from the general path (lp_build_sample_image_linear() in
++ * lp_bld_sample_aos.c).  This does the general path's arithmetic: texel
++ * coordinates from floats at each position, rounded to 1/256 texel, then
++ * the rounding lerps of lp_build_lerp_simple(), along s first.  The results
++ * are equal, except that the general path may fuse its multiply-adds, which
++ * moves a weight by 1/256 where it was about to round the other way.
 + */
-+
-+/* The positions of four pixels from x. */
-+static ALWAYS_INLINE __m128
-+exact_positions(int x)
-+{
-+   return _mm_cvtepi32_ps(_mm_add_epi32(_mm_set1_epi32(x),
-+                                        _mm_setr_epi32(0, 1, 2, 3)));
-+}
-+
 +
 +/* Texel coordinates in 1/256 texel, less the half-texel offset, at four
-+ * positions in row y.  Interpolates in the general path's order (x, then y).
++ * positions in row y.  Interpolates in the general path's order.
 + */
 +static ALWAYS_INLINE __m128i
-+exact_coord4(const struct lp_linear_coord *coord, __m128 x, int y)
++exact_coord4(const struct lp_linear_coord *coord, __m128 x4, int y)
 +{
 +   __m128 a = _mm_set1_ps(coord->a0);
 +
-+   a = _mm_add_ps(a, _mm_mul_ps(_mm_set1_ps(coord->dadx), x));
++   a = _mm_add_ps(a, _mm_mul_ps(_mm_set1_ps(coord->dadx), x4));
 +   a = _mm_add_ps(a, _mm_set1_ps(coord->dady * (float)y));
 +   a = _mm_mul_ps(a, _mm_set1_ps(coord->scale));
 +
 +   /* Round to nearest even: adding 1.5 * 2^23 leaves the integer in the low
-+    * mantissa bits.  Right within +-2^22, which is the +-16384 texels that
-+    * lp_linear_init_sampler() admits.  _mm_cvtps_epi32() does the same, but
-+    * sse2neon's reads the rounding mode on every call.
++    * mantissa bits, for up to the 16384 texels lp_linear_init_sampler()
++    * admits.  sse2neon's _mm_cvtps_epi32() reads the rounding mode each time.
 +    */
 +   a = _mm_add_ps(a, _mm_set1_ps(12582912.0f));
 +   return _mm_sub_epi32(_mm_castps_si128(a), _mm_set1_epi32(0x4b400000 + 128));
@@ -279,9 +189,7 @@ one, so the check that reuses it compares no uninitialized padding.
 +}
 +
 +
-+/* (1-w)*a + w*b on 8 x i16, rounded to nearest like lp_build_lerp_simple().
-+ * w is in 0..256.
-+ */
++/* (1-w)*a + w*b on 8 x i16, w in 0..256, like lp_build_lerp_simple(). */
 +static ALWAYS_INLINE __m128i
 +exact_lerp_epi16(__m128i w, __m128i a, __m128i b)
 +{
@@ -301,31 +209,11 @@ one, so the check that reuses it compares no uninitialized padding.
 +exact_lerp_epi8(__m128i a, __m128i b, __m128i w_lo, __m128i w_hi)
 +{
 +   const __m128i zero = _mm_setzero_si128();
-+   const __m128i lo = exact_lerp_epi16(w_lo, _mm_unpacklo_epi8(a, zero),
-+                                       _mm_unpacklo_epi8(b, zero));
-+   const __m128i hi = exact_lerp_epi16(w_hi, _mm_unpackhi_epi8(a, zero),
-+                                       _mm_unpackhi_epi8(b, zero));
 +
-+   return _mm_packus_epi16(lo, hi);
-+}
-+
-+
-+/* Spread 4 x i32 weights over the 4 channels of 4 pixels, 2 x 8 x i16. */
-+static ALWAYS_INLINE void
-+exact_expand_weights(__m128i w, __m128i *w_lo, __m128i *w_hi)
-+{
-+   w = _mm_or_si128(w, _mm_slli_epi32(w, 16));
-+   *w_lo = _mm_shuffle_epi32(w, _MM_SHUFFLE(1,1,0,0));
-+   *w_hi = _mm_shuffle_epi32(w, _MM_SHUFFLE(3,3,2,2));
-+}
-+
-+
-+static ALWAYS_INLINE __m128i
-+exact_output(__m128i texels, bool swap_rb, bool set_alpha)
-+{
-+   if (swap_rb)
-+      return set_alpha ? rbx_swap_128(texels) : rb_swap_128(texels);
-+   return set_alpha ? rgbx_128(texels) : texels;
++   return _mm_packus_epi16(exact_lerp_epi16(w_lo, _mm_unpacklo_epi8(a, zero),
++                                            _mm_unpacklo_epi8(b, zero)),
++                           exact_lerp_epi16(w_hi, _mm_unpackhi_epi8(a, zero),
++                                            _mm_unpackhi_epi8(b, zero)));
 +}
 +
 +
@@ -339,11 +227,10 @@ one, so the check that reuses it compares no uninitialized padding.
 +      return samp->stretched_row[0];
 +   if (y == samp->stretched_row_y[1])
 +      return samp->stretched_row[1];
- 
-+   const struct lp_jit_texture *texture = samp->texture;
++
 +   const uint32_t * restrict src =
-+      (const uint32_t *)((const uint8_t *)texture->base +
-+                         (size_t)y * texture->row_stride[0]);
++      (const uint32_t *)((const uint8_t *)samp->texture->base +
++                         (size_t)y * samp->texture->row_stride[0]);
 +   const int32_t *column = samp->exact.column;
 +   const uint16_t *weight = samp->exact.weight;
 +   const int width = samp->width;
@@ -357,13 +244,13 @@ one, so the check that reuses it compares no uninitialized padding.
 +      const __m128i p3 = _mm_loadl_epi64((const __m128i *)&src[column[i + 3]]);
 +      const __m128i p01 = _mm_unpacklo_epi32(p0, p1);
 +      const __m128i p23 = _mm_unpacklo_epi32(p2, p3);
-+      const __m128i w_lo = _mm_load_si128((const __m128i *)&weight[i * 4]);
-+      const __m128i w_hi = _mm_load_si128((const __m128i *)&weight[i * 4 + 8]);
++      const __m128i *w = (const __m128i *)&weight[i * 4];
 +
 +      _mm_store_si128((__m128i *)&dst[i],
 +                      exact_lerp_epi8(_mm_unpacklo_epi64(p01, p23),
 +                                      _mm_unpackhi_epi64(p01, p23),
-+                                      w_lo, w_hi));
++                                      _mm_load_si128(&w[0]),
++                                      _mm_load_si128(&w[1])));
 +   }
 +
 +   samp->stretched_row_y[slot] = y;
@@ -371,189 +258,131 @@ one, so the check that reuses it compares no uninitialized padding.
 +}
 +
 +
-+/* Axis aligned: the columns and their weights are the same on every row. */
++static ALWAYS_INLINE __m128i
++exact_output(__m128i texels, bool swap_rb, bool set_alpha)
++{
++   if (swap_rb)
++      texels = rb_swap_128(texels);
++   return set_alpha ? rgbx_128(texels) : texels;
++}
++
++
++static ALWAYS_INLINE const uint32_t *
++exact_row(struct lp_linear_sampler *samp, bool swap_rb, bool set_alpha)
++{
++   const int width = samp->width;
++   const int last = samp->texture->height - 1;
++   const int t = exact_coord(&samp->exact.t, samp->exact.x, samp->exact.y++);
++   const int y0 = CLAMP(t >> 8, 0, last);
++   const int y1 = CLAMP((t >> 8) + 1, 0, last);
++   const bool one_row = (t & 0xff) == 0 || y0 == y1;
++   const uint32_t *src0 = exact_stretch_row(samp, y0, y1);
++
++   if (one_row && !swap_rb && !set_alpha)
++      return src0;
++
++   const uint32_t *src1 = one_row ? NULL : exact_stretch_row(samp, y1, y0);
++   const __m128i w = _mm_set1_epi16(t & 0xff);
++   uint32_t * restrict row = samp->row;
++
++   if (src1) {
++      for (int i = 0; i < width; i += 4) {
++         const __m128i a = _mm_load_si128((const __m128i *)&src0[i]);
++         const __m128i b = _mm_load_si128((const __m128i *)&src1[i]);
++         _mm_store_si128((__m128i *)&row[i],
++                         exact_output(exact_lerp_epi8(a, b, w, w),
++                                      swap_rb, set_alpha));
++      }
++   } else {
++      for (int i = 0; i < width; i += 4) {
++         const __m128i a = _mm_load_si128((const __m128i *)&src0[i]);
++         _mm_store_si128((__m128i *)&row[i],
++                         exact_output(a, swap_rb, set_alpha));
++      }
++   }
+ 
++   return row;
++}
++
++
++static const uint32_t *
++fetch_exact(struct lp_linear_elem *elem)
++{
++   struct lp_linear_sampler *samp = (struct lp_linear_sampler *)elem;
++
++   if (samp->exact.swap_rb)
++      return samp->exact.set_alpha ? exact_row(samp, true, true) :
++                                     exact_row(samp, true, false);
++   return samp->exact.set_alpha ? exact_row(samp, false, true) :
++                                  exact_row(samp, false, false);
++}
++
++
++/* Set up fetch_exact(): the columns and their weights are the same on every
++ * row.
++ */
 +static void
-+exact_init_columns(struct lp_linear_sampler *samp)
++init_exact(struct lp_linear_sampler *samp, const struct lp_linear_coord *s,
++           enum pipe_format format, bool rgba_order)
 +{
 +   /* Always a texel and its right neighbour, both inside the texture:
 +    * clamping moves the pair and puts all the weight on one of them.
 +    */
 +   const __m128i last = _mm_set1_epi32(samp->texture->width - 2);
-+   const __m128i zero = _mm_setzero_si128();
 +
 +   for (int i = 0; i < samp->width; i += 4) {
-+      const __m128i s = exact_coord4(&samp->exact.s,
-+                                     exact_positions(samp->exact.x + i),
-+                                     samp->exact.y);
-+      __m128i column = _mm_srai_epi32(s, 8);
-+      __m128i w = _mm_and_si128(s, _mm_set1_epi32(0xff));
-+      const __m128i below = _mm_cmplt_epi32(column, zero);
++      const __m128i x4 = _mm_add_epi32(_mm_set1_epi32(samp->exact.x + i),
++                                       _mm_setr_epi32(0, 1, 2, 3));
++      const __m128i s4 = exact_coord4(s, _mm_cvtepi32_ps(x4), samp->exact.y);
++      __m128i column = _mm_srai_epi32(s4, 8);
++      __m128i w = _mm_and_si128(s4, _mm_set1_epi32(0xff));
 +      const __m128i above = _mm_cmpgt_epi32(column, last);
-+      __m128i w_lo, w_hi;
++      const __m128i outside =
++         _mm_or_si128(above, _mm_cmplt_epi32(column, _mm_setzero_si128()));
 +
-+      column = _mm_andnot_si128(_mm_or_si128(below, above), column);
-+      column = _mm_or_si128(column, _mm_and_si128(above, last));
-+      w = _mm_andnot_si128(_mm_or_si128(below, above), w);
-+      w = _mm_or_si128(w, _mm_and_si128(above, _mm_set1_epi32(256)));
-+      exact_expand_weights(w, &w_lo, &w_hi);
++      column = _mm_or_si128(_mm_andnot_si128(outside, column),
++                            _mm_and_si128(above, last));
++      w = _mm_or_si128(_mm_andnot_si128(outside, w),
++                       _mm_and_si128(above, _mm_set1_epi32(256)));
++      w = _mm_or_si128(w, _mm_slli_epi32(w, 16));
 +
 +      _mm_store_si128((__m128i *)&samp->exact.column[i], column);
-+      _mm_store_si128((__m128i *)&samp->exact.weight[i * 4], w_lo);
-+      _mm_store_si128((__m128i *)&samp->exact.weight[i * 4 + 8], w_hi);
++      _mm_store_si128((__m128i *)&samp->exact.weight[i * 4],
++                      _mm_unpacklo_epi32(w, w));
++      _mm_store_si128((__m128i *)&samp->exact.weight[i * 4 + 8],
++                      _mm_unpackhi_epi32(w, w));
 +   }
++
++   const bool bgr = format == PIPE_FORMAT_B8G8R8A8_UNORM ||
++                    format == PIPE_FORMAT_B8G8R8X8_UNORM;
++   const bool x8 = format == PIPE_FORMAT_B8G8R8X8_UNORM ||
++                   format == PIPE_FORMAT_R8G8B8X8_UNORM;
++   samp->exact.swap_rb = bgr == rgba_order;
++   samp->exact.set_alpha = x8;
++   samp->stretched_row_y[0] = -1;
++   samp->stretched_row_y[1] = -1;
++   samp->base.fetch = fetch_exact;
 +}
 +
 +
-+static ALWAYS_INLINE const uint32_t *
-+fetch_exact_axis_aligned(struct lp_linear_elem *elem,
-+                         bool swap_rb, bool set_alpha)
-+{
-+   struct lp_linear_sampler *samp = (struct lp_linear_sampler *)elem;
-+   const int width = samp->width;
-+   const int tex_height = samp->texture->height - 1;
-+   const int t = exact_coord(&samp->exact.t, samp->exact.x, samp->exact.y);
-+   const int y0 = CLAMP(t >> 8, 0, tex_height);
-+   const int y1 = CLAMP((t >> 8) + 1, 0, tex_height);
-+   const int w = t & 0xff;
-+   uint32_t * restrict row = samp->row;
-+
-+   samp->exact.y++;
-+
-+   const uint32_t *src0 = exact_stretch_row(samp, y0, y1);
-+
-+   if (w == 0 || y0 == y1) {
-+      if (!swap_rb && !set_alpha)
-+         return src0;
-+
-+      for (int i = 0; i < width; i += 4) {
-+         const __m128i texels = _mm_load_si128((const __m128i *)&src0[i]);
-+         _mm_store_si128((__m128i *)&row[i],
-+                         exact_output(texels, swap_rb, set_alpha));
-+      }
-+      return row;
-+   }
-+
-+   const uint32_t *src1 = exact_stretch_row(samp, y1, y0);
-+   const __m128i wt = _mm_set1_epi16(w);
-+
-+   for (int i = 0; i < width; i += 4) {
-+      const __m128i texels =
-+         exact_lerp_epi8(_mm_load_si128((const __m128i *)&src0[i]),
-+                         _mm_load_si128((const __m128i *)&src1[i]), wt, wt);
-+      _mm_store_si128((__m128i *)&row[i],
-+                      exact_output(texels, swap_rb, set_alpha));
-+   }
-+
-+   return row;
-+}
-+
-+
-+/* Any orientation: four texels per pixel. */
-+static ALWAYS_INLINE const uint32_t *
-+fetch_exact_any(struct lp_linear_elem *elem, bool swap_rb, bool set_alpha)
-+{
-+   struct lp_linear_sampler *samp = (struct lp_linear_sampler *)elem;
-+   const struct lp_jit_texture *texture = samp->texture;
-+   const uint32_t *data = (const uint32_t *)texture->base;
-+   const int width = samp->width;
-+   const int y = samp->exact.y++;
-+   uint32_t *row = samp->row;
-+
-+   /* width, height, stride (in pixels) must be smaller than 32768 */
-+   const __m128i stride4 = _mm_set1_epi32(texture->row_stride[0] / 4);
-+   const __m128i w4 = _mm_set1_epi32(texture->width - 1);
-+   const __m128i h4 = _mm_set1_epi32(texture->height - 1);
-+   const __m128i zero = _mm_setzero_si128();
-+   const __m128i one = _mm_set1_epi32(1);
-+   const __m128i frac = _mm_set1_epi32(0xff);
-+
-+   for (int i = 0; i < width; i += 4) {
-+      const __m128 x4 = exact_positions(samp->exact.x + i);
-+      const __m128i s = exact_coord4(&samp->exact.s, x4, y);
-+      const __m128i t = exact_coord4(&samp->exact.t, x4, y);
-+      const __m128i s0 = _mm_srai_epi32(s, 8);
-+      const __m128i t0 = _mm_srai_epi32(t, 8);
-+      const __m128i cs0 = _mm_min_epi16(_mm_max_epi16(s0, zero), w4);
-+      const __m128i cs1 =
-+         _mm_min_epi16(_mm_max_epi16(_mm_add_epi32(s0, one), zero), w4);
-+      const __m128i ct0 =
-+         _mm_madd_epi16(_mm_min_epi16(_mm_max_epi16(t0, zero), h4), stride4);
-+      const __m128i ct1 =
-+         _mm_madd_epi16(_mm_min_epi16(_mm_max_epi16(_mm_add_epi32(t0, one),
-+                                                    zero), h4), stride4);
-+      union m128i addr[4];
-+      __m128i texels[4], ws_lo, ws_hi, wt_lo, wt_hi;
-+
-+      addr[0].m = _mm_add_epi32(ct0, cs0);
-+      addr[1].m = _mm_add_epi32(ct0, cs1);
-+      addr[2].m = _mm_add_epi32(ct1, cs0);
-+      addr[3].m = _mm_add_epi32(ct1, cs1);
-+      for (int j = 0; j < 4; j++) {
-+         const __m128i p0 = _mm_cvtsi32_si128(data[addr[j].ui[0]]);
-+         const __m128i p1 = _mm_cvtsi32_si128(data[addr[j].ui[1]]);
-+         const __m128i p2 = _mm_cvtsi32_si128(data[addr[j].ui[2]]);
-+         const __m128i p3 = _mm_cvtsi32_si128(data[addr[j].ui[3]]);
-+         texels[j] = _mm_unpacklo_epi64(_mm_unpacklo_epi32(p0, p1),
-+                                        _mm_unpacklo_epi32(p2, p3));
-+      }
-+
-+      exact_expand_weights(_mm_and_si128(s, frac), &ws_lo, &ws_hi);
-+      exact_expand_weights(_mm_and_si128(t, frac), &wt_lo, &wt_hi);
-+
-+      const __m128i top = exact_lerp_epi8(texels[0], texels[1], ws_lo, ws_hi);
-+      const __m128i bottom = exact_lerp_epi8(texels[2], texels[3], ws_lo, ws_hi);
-+
-+      _mm_store_si128((__m128i *)&row[i],
-+                      exact_output(exact_lerp_epi8(top, bottom, wt_lo, wt_hi),
-+                                   swap_rb, set_alpha));
-+   }
-+
-+   return row;
-+}
-+
-+
-+#define FETCH_EXACT(name, swap_rb, set_alpha)                     \
-+static const uint32_t *                                           \
-+fetch_exact_axis_aligned_##name(struct lp_linear_elem *elem)      \
-+{                                                                 \
-+   return fetch_exact_axis_aligned(elem, swap_rb, set_alpha);     \
-+}                                                                 \
-+                                                                  \
-+static const uint32_t *                                           \
-+fetch_exact_any_##name(struct lp_linear_elem *elem)               \
-+{                                                                 \
-+   return fetch_exact_any(elem, swap_rb, set_alpha);              \
-+}
-+
-+FETCH_EXACT(bgra, false, false)
-+FETCH_EXACT(bgrx, false, true)
-+FETCH_EXACT(bgra_swapped, true, false)
-+FETCH_EXACT(bgrx_swapped, true, true)
-+
-+#undef FETCH_EXACT
-+
-+
-+/* LINEAR that devolves to an unscaled copy: true if all weights round to 0
-+ * and each pixel is one texel from the last, on the general path too.
-+ * sampler_is_nearest() allows 1/128 texel, which can be 2/255 off.  The
-+ * coordinates are linear, so the ends of a row and a column tell.  If true,
-+ * this makes samp fetch those texels.
++/* Is LINEAR an unscaled copy: do all weights round to 0, and is each pixel
++ * one texel from the last?  (sampler_is_nearest() allows 1/128 texel, which
++ * can be 2/255 off.)  The coordinates are linear, so the ends of a row and a
++ * column tell.  If so, make samp fetch those texels.
 + */
-+static bool
-+exact_is_nearest(struct lp_linear_sampler *samp, int height)
+ static bool
++exact_is_nearest(struct lp_linear_sampler *samp,
++                 const struct lp_linear_coord *s, int height)
 +{
-+   if (!samp->axis_aligned)
-+      return false;
-+
++   const struct lp_linear_coord *t = &samp->exact.t;
 +   const int x0 = samp->exact.x, x1 = x0 + samp->width - 1;
 +   const int y0 = samp->exact.y, y1 = y0 + height - 1;
-+   const int s0 = exact_coord(&samp->exact.s, x0, y0);
-+   const int s1 = exact_coord(&samp->exact.s, x1, y0);
-+   const int t0 = exact_coord(&samp->exact.t, x0, y0);
-+   const int t1 = exact_coord(&samp->exact.t, x0, y1);
++   const int s0 = exact_coord(s, x0, y0);
++   const int t0 = exact_coord(t, x0, y0);
 +
-+   if ((s0 & 0xff) != 0 || s1 - s0 != (samp->width - 1) * 256 ||
-+       (t0 & 0xff) != 0 || t1 - t0 != (height - 1) * 256)
++   if ((s0 & 0xff) != 0 || (t0 & 0xff) != 0 ||
++       exact_coord(s, x1, y0) - s0 != (samp->width - 1) * 256 ||
++       exact_coord(t, x0, y1) - t0 != (height - 1) * 256)
 +      return false;
 +
 +   samp->s = s0 * 256 + FIXED16_HALF;
@@ -564,74 +393,20 @@ one, so the check that reuses it compares no uninitialized padding.
 +}
 +
 +
- static bool
++static bool
  sampler_is_nearest(const struct lp_linear_sampler *samp,
                     const struct lp_sampler_static_state *sampler_state,
-@@ -534,9 +871,63 @@
- }
- 
- 
-+/* Pick the exact bilinear fetch function for a texture format. */
-+static bool
-+init_exact_linear(struct lp_linear_sampler *samp,
-+                  enum pipe_format format, bool rgba_order)
-+{
-+   /* Column pairs need two columns. */
-+   const bool aligned = samp->axis_aligned && samp->texture->width >= 2;
-+   bool swap_rb, set_alpha;
-+
-+   switch (format) {
-+   case PIPE_FORMAT_B8G8R8A8_UNORM:
-+      swap_rb = rgba_order;
-+      set_alpha = false;
-+      break;
-+   case PIPE_FORMAT_B8G8R8X8_UNORM:
-+      swap_rb = rgba_order;
-+      set_alpha = true;
-+      break;
-+   case PIPE_FORMAT_R8G8B8A8_UNORM:
-+      swap_rb = !rgba_order;
-+      set_alpha = false;
-+      break;
-+   case PIPE_FORMAT_R8G8B8X8_UNORM:
-+      swap_rb = !rgba_order;
-+      set_alpha = true;
-+      break;
-+   default:
-+      FAIL("unknown format");
-+   }
-+
-+   if (aligned) {
-+      samp->stretched_row_y[0] = -1;
-+      samp->stretched_row_y[1] = -1;
-+      exact_init_columns(samp);
-+      samp->base.fetch = swap_rb ?
-+         (set_alpha ? fetch_exact_axis_aligned_bgrx_swapped :
-+                      fetch_exact_axis_aligned_bgra_swapped) :
-+         (set_alpha ? fetch_exact_axis_aligned_bgrx :
-+                      fetch_exact_axis_aligned_bgra);
-+   } else {
-+      samp->base.fetch = swap_rb ?
-+         (set_alpha ? fetch_exact_any_bgrx_swapped :
-+                      fetch_exact_any_bgra_swapped) :
-+         (set_alpha ? fetch_exact_any_bgrx :
-+                      fetch_exact_any_bgra);
-+   }
-+
-+   return true;
-+}
-+
-+
+                    bool minify)
+@@ -537,6 +781,8 @@
  /* XXX: Lots of static-state parameters being passed in here but very
   * little info is extracted from each one.  Consolidate it all down to
   * something succinct in the prepare phase?
 + *
-+ * exact: LINEAR filtering must match the general path (texture handles,
-+ * whose sampler is CLAMP_TO_EDGE).
++ * exact: texture handles, whose LINEAR filtering must match the general path.
   */
  bool
  lp_linear_init_sampler(struct lp_linear_sampler *samp,
-@@ -547,7 +938,8 @@
+@@ -547,7 +793,8 @@
                         const float (*a0)[4],
                         const float (*dadx)[4],
                         const float (*dady)[4],
@@ -641,18 +416,15 @@ one, so the check that reuses it compares no uninitialized padding.
  {
     const struct lp_tgsi_channel_info *schan = &info->coord[0];
     const struct lp_tgsi_channel_info *tchan = &info->coord[1];
-@@ -579,7 +971,38 @@
+@@ -579,7 +826,35 @@
     bool minify;
     bool need_wrap;
     bool is_nearest;
 +
-+   /* The samplers below step texel coordinates in 16.16 fixed point, which
-+    * overflows past 32768 texels.  CLAMP_TO_EDGE makes such coordinates
-+    * legal (they sample the edge texel), so leave them to the general
-+    * path.  Checked in float, before any conversion, over every position
-+    * this rectangle can fetch (linear fetches go four pixels at a time),
-+    * with headroom for the half-texel offset and the per-pixel stepping.
-+    * NaN and infinite coordinates (w == 0) fail too.
++   /* 16.16 fixed point can't hold every texel coordinate, so check them in
++    * float over all the positions fetched (four pixels at a time), with room
++    * for the stepping.  lp_linear_init_interp() has refused coordinates
++    * outside [0,1], but lets NaN through.
 +    */
 +   {
 +      const float limit = 16384.0f;
@@ -665,12 +437,12 @@ one, so the check that reuses it compares no uninitialized padding.
 +
 +      if (!(s_span <= limit) || !(t_span <= limit))
 +         return false;
-+
+ 
 +      for (unsigned i = 0; i < 2; i++) {
 +         for (unsigned j = 0; j < 2; j++) {
 +            const float s = fdsdx * xs[i] + fdsdy * ys[j] + s0 * width_oow;
 +            const float t = fdtdx * xs[i] + fdtdy * ys[j] + t0 * height_oow;
- 
++
 +            if (!(fabsf(s) <= limit) || !(fabsf(t) <= limit))
 +               return false;
 +         }
@@ -680,33 +452,37 @@ one, so the check that reuses it compares no uninitialized padding.
     samp->texture = texture;
     samp->width = width;
  
-@@ -610,7 +1033,25 @@
+@@ -610,8 +885,29 @@
        minify = (rho > FIXED16_ONE);
     }
  
 -   is_nearest = sampler_is_nearest(samp, sampler_state, minify);
 +   if (exact &&
 +       sampler_state->sampler_state.min_img_filter == PIPE_TEX_FILTER_LINEAR) {
-+      assert(sampler_state->sampler_state.mag_img_filter ==
-+             PIPE_TEX_FILTER_LINEAR);
-+
-+      samp->exact.s = (struct lp_linear_coord)
++      const struct lp_linear_coord s =
 +         { s0, dsdx, dsdy, width_oow * 256.0f };
++
 +      samp->exact.t = (struct lp_linear_coord)
 +         { t0, dtdx, dtdy, height_oow * 256.0f };
 +      samp->exact.x = x0;
 +      samp->exact.y = y0;
-+
-+      if (!exact_is_nearest(samp, height))
-+         return init_exact_linear(samp, sampler_state->texture_state.format,
-+                                  rgba_order);
+ 
++      if (!samp->axis_aligned)
++         return false;
++      if (!exact_is_nearest(samp, &s, height)) {
++         if (texture->width < 2)   /* init_exact() pairs up columns */
++            return false;
++         init_exact(samp, &s, sampler_state->texture_state.format, rgba_order);
++         return true;
++      }
 +      is_nearest = true;
 +   } else {
 +      is_nearest = sampler_is_nearest(samp, sampler_state, minify);
 +   }
- 
++
     if (!is_nearest) {
        samp->s -= FIXED16_HALF;
+       samp->t -= FIXED16_HALF;
 --- a/src/gallium/drivers/llvmpipe/lp_rast.h
 +++ b/src/gallium/drivers/llvmpipe/lp_rast.h
 @@ -40,6 +40,7 @@
@@ -717,14 +493,13 @@ one, so the check that reuses it compares no uninitialized padding.
  #include "lp_jit.h"
  
  
-@@ -102,6 +103,14 @@
+@@ -102,6 +103,13 @@
      * the tile color/z/stencil data somehow
       */
     struct lp_fragment_shader_variant *variant;
 +
-+   /* Linear path for bindless texture handles (see num_linear_handles in
-+    * lp_state_fs.h): the texture and static sampler state read from the
-+    * bound descriptors in setup.  Only valid if linear_handles_ok.
++   /* What setup read from the descriptors of a shader with texture handles
++    * (num_linear_handles), if the linear path can sample it.
 +    */
 +   struct lp_jit_texture linear_tex[LP_MAX_LINEAR_TEXTURES];
 +   struct lp_sampler_static_state linear_samp[LP_MAX_LINEAR_TEXTURES];
@@ -734,7 +509,16 @@ one, so the check that reuses it compares no uninitialized padding.
  
 --- a/src/gallium/drivers/llvmpipe/lp_setup.c
 +++ b/src/gallium/drivers/llvmpipe/lp_setup.c
-@@ -1039,6 +1039,144 @@
+@@ -55,6 +55,8 @@
+ #include "lp_screen.h"
+ #include "lp_state.h"
+ #include "lp_jit.h"
++#include "util/u_sse.h"
++#include "lp_linear_priv.h"
+ #include "frontend/sw_winsys.h"
+ 
+ #include "draw/draw_context.h"
+@@ -1039,9 +1041,148 @@
     }
  
     return LP_UNREFERENCED;
@@ -742,51 +526,70 @@ one, so the check that reuses it compares no uninitialized padding.
 +
 +
 +/*
-+ * Return the descriptor at a texture handle's fixed location: byte offset
-+ * "offset" of constant buffer set1 (descriptor set set1 - 1), or NULL if it
-+ * is not entirely inside the bound buffer or is misaligned.
++ * Return a descriptor of a texture handle shader, or NULL if it is not
++ * entirely inside the bound buffer or is misaligned.
 + */
 +static const void *
 +linear_handle_desc(const struct lp_setup_context *setup,
-+                   unsigned set1, uint32_t offset, size_t size)
++                   const struct lp_linear_handle *handle, size_t size)
 +{
-+   if (set1 >= ARRAY_SIZE(setup->constants))
++   if (handle->set1 >= ARRAY_SIZE(setup->constants))
 +      return NULL;
 +
-+   /* buf->f already points buffer_offset bytes into the buffer.  lavapipe
-+    * binds descriptor sets with buffer_size set to the whole buffer
-+    * (descriptor buffers with a non-zero offset, too), so what is readable
-+    * from buf->f is buffer_size - buffer_offset.
++   /* buf->f already points buffer_offset bytes into the buffer, but lavapipe
++    * sets buffer_size to the size of the whole buffer.
 +    */
-+   const struct pipe_constant_buffer *cb = &setup->constants[set1].current;
++   const struct pipe_constant_buffer *cb =
++      &setup->constants[handle->set1].current;
 +   const struct lp_jit_buffer *buf =
-+      &setup->fs.current.jit_resources.constants[set1];
++      &setup->fs.current.jit_resources.constants[handle->set1];
 +   if (!buf->num_elements || cb->buffer_offset > cb->buffer_size)
 +      return NULL;
 +   const uint64_t avail =
 +      MIN2((uint64_t)cb->buffer_size - cb->buffer_offset,
 +           (uint64_t)buf->num_elements * sizeof(float));
-+   if ((uint64_t)offset + size > avail)
++   if ((uint64_t)handle->offset + size > avail)
 +      return NULL;
 +
-+   const uint8_t *desc = (const uint8_t *)buf->f + offset;
++   const uint8_t *desc = (const uint8_t *)buf->f + handle->offset;
 +   if ((uintptr_t)desc & (sizeof(void *) - 1))
 +      return NULL;
 +   return desc;
+ }
+ 
+ 
++/*
++ * On top of lp_linear_check_sampler(), reject what the linear samplers
++ * ignore but the general path honours: they sample one 2D level and layer
++ * of plain 32-bit texels, clamped to the edge.  (Scaled NEAREST can still
++ * take the other texel at an exact boundary, which Vulkan's precision allows.)
++ */
++static bool
++linear_handle_state_ok(const struct lp_sampler_static_state *samp,
++                       const struct lp_tgsi_texture_info *tex)
++{
++   const struct lp_static_texture_state *texture = &samp->texture_state;
++   const struct lp_static_sampler_state *sampler = &samp->sampler_state;
++
++   return lp_linear_check_sampler(samp, tex) &&
++          (texture->res_target == PIPE_TEXTURE_2D ||
++           texture->res_target == PIPE_TEXTURE_2D_ARRAY) &&
++          texture->level_zero_only &&
++          !texture->tiled &&
++          util_format_get_blocksize(texture->res_format) == 4 &&
++          sampler->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
++          sampler->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
++          sampler->reduction_mode == PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE &&
++          !sampler->aniso;
 +}
 +
 +
 +/*
-+ * Linear path for texture handles (lavapipe; see num_linear_handles in
-+ * lp_state_fs.h): read the image and sampler descriptors bound at the
-+ * shader's fixed descriptor locations and copy what the linear samplers
-+ * need into the rasterizer state.  This runs on every draw, as descriptor
-+ * contents can change without any state being bound again.  Anything the
-+ * linear path cannot sample exactly clears linear_handles_ok, and
-+ * lp_fs_linear_run() then leaves the primitive to the general path.
-+ *
-+ * The sampler matrix is read here and not on the raster threads: lavapipe
-+ * draws under its queue lock, which also guards sampler registration.
++ * Copy what the linear samplers need from the descriptors of a texture
++ * handle shader into the rasterizer state, or clear linear_handles_ok to
++ * send the draw to the general path.  On every draw, as descriptors can
++ * change without being bound again, and not on the raster threads: lavapipe
++ * draws under its queue lock, which also guards the sampler matrix.
 + */
 +static void
 +lp_setup_resolve_linear_handles(struct lp_setup_context *setup)
@@ -806,24 +609,13 @@ one, so the check that reuses it compares no uninitialized padding.
 +   memset(tex, 0, sizeof tex);
 +   memset(samp, 0, sizeof samp);
 +
-+   /* lp_fs_linear_run() converts the floats of constant buffer 0 (push
-+    * constants) that the shader reads into a fixed-size array.  It must
-+    * not look past what is bound.
-+    */
-+   bool ok = shader->num_linear_handles <= LP_MAX_LINEAR_TEXTURES &&
-+             shader->linear_num_consts <= LP_MAX_LINEAR_CONSTANTS * 4 &&
-+             shader->linear_num_consts <=
-+                cur->jit_resources.constants[0].num_elements;
++   bool ok = shader->num_linear_handles <= LP_MAX_LINEAR_TEXTURES;
 +
 +   for (unsigned i = 0; ok && i < shader->num_linear_handles; i++) {
 +      const struct lp_image_descriptor *image =
-+         linear_handle_desc(setup, shader->linear_handle[i].tex_set1,
-+                            shader->linear_handle[i].tex_off,
-+                            sizeof(struct lp_image_descriptor));
++         linear_handle_desc(setup, &shader->linear_tex[i], sizeof *image);
 +      const struct lp_sampler_descriptor *sampler =
-+         linear_handle_desc(setup, shader->linear_handle[i].samp_set1,
-+                            shader->linear_handle[i].samp_off,
-+                            sizeof(struct lp_sampler_descriptor));
++         linear_handle_desc(setup, &shader->linear_samp[i], sizeof *sampler);
 +      if (!image || !sampler) {
 +         ok = false;
 +         break;
@@ -838,26 +630,22 @@ one, so the check that reuses it compares no uninitialized padding.
 +         break;
 +      }
 +
-+      /* The linear samplers read base, width, height and row_stride[0]
-+       * only: one level, one layer, at the start of the image.  memcpy,
-+       * not assignment, so the padding the memcmps below and in
++      /* memcpy, not assignment, so the padding the memcmps below and in
 +       * try_update_scene_state() see is stable.
 +       */
 +      memcpy(&tex[i], &functions->state.dynamic_state, sizeof tex[i]);
 +      tex[i].base = image->texture.base;
-+      if (tex[i].first_level != 0 || tex[i].last_level != 0 ||
-+          tex[i].mip_offsets[0] != 0 || tex[i].depth != 1 ||
-+          !tex[i].width || !tex[i].height || !tex[i].row_stride[0]) {
-+         ok = false;
-+         break;
-+      }
-+
 +      memcpy(&samp[i].texture_state, &functions->state.static_state,
 +             sizeof samp[i].texture_state);
 +      memcpy(&samp[i].sampler_state,
 +             &matrix->samplers[sampler->sampler_index],
 +             sizeof samp[i].sampler_state);
-+      ok = lp_linear_check_handle_sampler(&samp[i], &shader->info.tex[i]);
++
++      /* One level, one layer, at the start of the image. */
++      ok = tex[i].first_level == 0 && tex[i].last_level == 0 &&
++           tex[i].mip_offsets[0] == 0 && tex[i].depth == 1 &&
++           tex[i].width && tex[i].height && tex[i].row_stride[0] &&
++           linear_handle_state_ok(&samp[i], &shader->info.tex[i]);
 +   }
 +
 +   if (!ok) {
@@ -868,18 +656,18 @@ one, so the check that reuses it compares no uninitialized padding.
 +   if (ok != cur->linear_handles_ok ||
 +       memcmp(tex, cur->linear_tex, sizeof tex) != 0 ||
 +       memcmp(samp, cur->linear_samp, sizeof samp) != 0) {
-+      if (LP_DEBUG & DEBUG_LINEAR)
-+         debug_printf("llvmpipe: texture handles %s linear\n",
-+                      ok ? "are" : "not");
 +      memcpy(cur->linear_tex, tex, sizeof tex);
 +      memcpy(cur->linear_samp, samp, sizeof samp);
 +      cur->linear_handles_ok = ok;
 +      setup->dirty |= LP_SETUP_NEW_FS;
 +   }
- }
- 
- 
-@@ -1139,6 +1277,8 @@
++}
++
++
+ /**
+  * Called by vbuf code when we're about to draw something.
+  *
+@@ -1139,6 +1280,8 @@
        }
     }
  
@@ -888,7 +676,7 @@ one, so the check that reuses it compares no uninitialized padding.
     if (setup->dirty & LP_SETUP_NEW_SSBOS) {
        for (unsigned i = 0; i < ARRAY_SIZE(setup->ssbos); ++i) {
           lp_jit_buffer_from_pipe(&setup->fs.current.jit_resources.ssbos[i],
-@@ -1163,14 +1303,10 @@
+@@ -1163,14 +1306,10 @@
              return false;
           }
  
@@ -909,484 +697,191 @@ one, so the check that reuses it compares no uninitialized padding.
                                                   setup->fs.current.variant)) {
 --- a/src/gallium/drivers/llvmpipe/lp_state_fs.h
 +++ b/src/gallium/drivers/llvmpipe/lp_state_fs.h
-@@ -185,6 +185,26 @@
+@@ -175,6 +175,13 @@
+ };
  
-    /* Analysis results */
-    enum lp_fs_kind kind;
-+
-+   /*
-+    * Linear shaders whose textures are bindless handles (lavapipe): where
-+    * each tex instruction's image and sampler descriptors live, fixed at
-+    * compile time.  set1 is the constant buffer index (descriptor set + 1),
-+    * off a byte offset into it.  Resolved per draw in lp_setup.c.
-+    * num_linear_handles is 0 for every other shader.
-+    */
-+   struct {
-+      uint8_t tex_set1, samp_set1;
-+      uint32_t tex_off, samp_off;
-+   } linear_handle[LP_MAX_LINEAR_TEXTURES];
-+   unsigned num_linear_handles;
-+   /*
-+    * Floats of constant buffer 0 (push constants) the linear shader reads,
-+    * one past the highest.  Used only when num_linear_handles != 0: lavapipe
-+    * leaves the previous pipeline's push constants bound when the current
-+    * one has none, so the linear path must not look at more than this.
-+    */
-+   unsigned linear_num_consts;
  
-    struct util_shader_variant_list variants;
- 
-@@ -225,6 +245,10 @@
- lp_linear_check_variant(struct lp_fragment_shader_variant *variant,
-                         const struct lp_fragment_shader_variant_jit *jit);
- 
-+bool
-+lp_linear_check_handle_sampler(const struct lp_sampler_static_state *samp,
-+                               const struct lp_tgsi_texture_info *tex);
-+
- void
- llvmpipe_destroy_fs(struct llvmpipe_context *llvmpipe,
-                     struct lp_fragment_shader *shader);
---- a/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
-+++ b/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
-@@ -178,11 +178,219 @@
-    }
- 
-    *coord_fs_input_index = input_reg_indexes[0];
-+
-+   return true;
-+}
-+
-+
-+/*
-+ * Texcoord of a texture handle tex (lavapipe): Vulkan FS inputs are not
-+ * scalarized, so the coord is the vec2 load_deref of a shader input itself,
-+ * not a vec2 of two scalar loads.  Only used for handle texs, so GL shaders
-+ * are analysed exactly as before.
-+ */
-+static bool
-+get_texcoord_provenance_vec(const nir_tex_src *texcoord,
-+                            unsigned *coord_fs_input_index, // out
-+                            int swizzle[4]) // out
++/** A descriptor: byte offset into constant buffer set1 (descriptor set + 1) */
++struct lp_linear_handle
 +{
-+   nir_def *def = texcoord->src.ssa;
-+   if (def->num_components != 2 || def->bit_size != 32 ||
-+       !nir_def_is_intrinsic(def))
-+      return false;
-+
-+   nir_intrinsic_instr *intrin = nir_def_as_intrinsic(def);
-+   if (intrin->intrinsic != nir_intrinsic_load_deref ||
-+       !nir_src_is_deref(intrin->src[0]))
-+      return false;
-+
-+   nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
-+   if (deref->deref_type != nir_deref_type_var ||
-+       deref->modes != nir_var_shader_in ||
-+       deref->var->data.location_frac > 2)
-+      return false;
-+
-+   *coord_fs_input_index = deref->var->data.driver_location;
-+   swizzle[0] = deref->var->data.location_frac;
-+   swizzle[1] = deref->var->data.location_frac + 1;
-+   return true;
-+}
-+
-+
-+/*
-+ * Texture handles (lavapipe) are the addresses of descriptors in a
-+ * descriptor set, which lavapipe binds as constant buffer set + 1.  Match a
-+ * handle whose set and byte offset are fixed at compile time, after
-+ * lvp_nir_lower_pipeline_layout and constant folding:
-+ *
-+ *    load_const_buf_base_addr_lvp(imm set+1)               (offset 0)
-+ *    iadd(load_const_buf_base_addr_lvp(imm set+1), imm64)  (either order)
-+ *
-+ * the immediate optionally wrapped in u2u64.  Anything else (descriptor
-+ * arrays, dynamic indices, descriptor heaps) does not match.  The
-+ * instructions computing the handle are added to chain[], so the main
-+ * loop can skip them.
-+ */
-+#define LP_LINEAR_HANDLE_CHAIN_MAX (LP_MAX_LINEAR_TEXTURES * 2 * 6)
-+
-+struct lp_linear_handle_chain {
-+   nir_instr *instr[LP_LINEAR_HANDLE_CHAIN_MAX];
-+   unsigned count;
++   uint32_t set1, offset;
 +};
 +
-+static bool
-+handle_chain_has(const struct lp_linear_handle_chain *chain,
-+                 const nir_instr *instr)
-+{
-+   for (unsigned i = 0; i < chain->count; i++) {
-+      if (chain->instr[i] == instr)
-+         return true;
-+   }
-+   return false;
-+}
 +
-+static bool
-+handle_chain_add(struct lp_linear_handle_chain *chain, nir_instr *instr)
-+{
-+   if (handle_chain_has(chain, instr))
-+      return true;
-+   if (chain->count >= LP_LINEAR_HANDLE_CHAIN_MAX)
-+      return false;
-+   chain->instr[chain->count++] = instr;
+ /** Subclass of pipe_shader_state */
+ struct lp_fragment_shader
+ {
+@@ -186,6 +193,20 @@
+    /* Analysis results */
+    enum lp_fs_kind kind;
+ 
++   /*
++    * Linear shaders whose textures are bindless handles (lavapipe): the
++    * image and sampler descriptor of each tex instruction, read on every
++    * draw by lp_setup.c.  num_linear_handles is 0 for every other shader.
++    */
++   unsigned num_linear_handles;
++   struct lp_linear_handle linear_tex[LP_MAX_LINEAR_TEXTURES];
++   struct lp_linear_handle linear_samp[LP_MAX_LINEAR_TEXTURES];
++
++   /* What the linear path compiles: base.ir.nir, or a child of it without
++    * the handles.
++    */
++   struct nir_shader *linear_nir;
++
+    struct util_shader_variant_list variants;
+ 
+    struct draw_fragment_shader *draw_data;
+--- a/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
++++ b/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
+@@ -31,6 +31,7 @@
+ #include "lp_debug.h"
+ #include "lp_state.h"
+ #include "nir.h"
++#include "nir_builder.h"
+ 
+ /*
+  * Check if the given nir_src comes directly from a FS input.
+@@ -378,24 +379,130 @@
+          return false;
+    }
+    info->num_texs = num_tex;
 +   return true;
-+}
-+
-+static bool
-+match_desc_base(nir_def *def, unsigned *set1,
-+                struct lp_linear_handle_chain *chain)
-+{
-+   if (def->num_components != 1 || def->bit_size != 64 ||
-+       !nir_def_is_intrinsic(def))
-+      return false;
-+
-+   nir_intrinsic_instr *intrin = nir_def_as_intrinsic(def);
-+   if (intrin->intrinsic != nir_intrinsic_load_const_buf_base_addr_lvp ||
-+       !nir_src_is_const(intrin->src[0]))
-+      return false;
-+
-+   uint64_t set = nir_src_as_uint(intrin->src[0]);
-+   if (set == 0 || set >= LP_MAX_TGSI_CONST_BUFFERS)
-+      return false;
-+
-+   *set1 = (unsigned)set;
-+   return handle_chain_add(chain, &intrin->instr) &&
-+          handle_chain_add(chain, nir_def_instr(intrin->src[0].ssa));
-+}
-+
-+static bool
-+match_desc_offset(const nir_alu_src *src, uint32_t *offset,
-+                  struct lp_linear_handle_chain *chain)
-+{
-+   nir_def *def = src->src.ssa;
-+   unsigned comp = src->swizzle[0];
-+
-+   if (nir_def_is_alu(def)) {
-+      nir_alu_instr *alu = nir_def_as_alu(def);
-+      if (alu->op != nir_op_u2u64 || alu->def.num_components != 1 ||
-+          !handle_chain_add(chain, &alu->instr))
-+         return false;
-+      comp = alu->src[0].swizzle[comp];
-+      def = alu->src[0].src.ssa;
-+   }
-+
-+   if (!nir_def_is_const(def))
-+      return false;
-+
-+   nir_load_const_instr *load = nir_def_as_load_const(def);
-+   uint64_t value = nir_const_value_as_uint(load->value[comp],
-+                                            load->def.bit_size);
-+   if (value > UINT32_MAX)
-+      return false;
-+
-+   *offset = (uint32_t)value;
-+   return handle_chain_add(chain, &load->instr);
-+}
-+
-+static bool
-+match_desc_handle(nir_def *def, unsigned *set1, uint32_t *offset,
-+                  struct lp_linear_handle_chain *chain)
-+{
-+   if (match_desc_base(def, set1, chain)) {
-+      *offset = 0;
-+      return true;
-+   }
-+
-+   if (def->num_components != 1 || def->bit_size != 64 ||
-+       !nir_def_is_alu(def))
-+      return false;
-+
-+   nir_alu_instr *alu = nir_def_as_alu(def);
-+   if (alu->op != nir_op_iadd || !handle_chain_add(chain, &alu->instr))
-+      return false;
-+
-+   for (unsigned s = 0; s < 2; s++) {
-+      if (match_desc_base(alu->src[s].src.ssa, set1, chain))
-+         return match_desc_offset(&alu->src[1 - s], offset, chain);
-+   }
-+   return false;
 +}
 +
 +
 +/*
-+ * Every use of a handle chain instruction must be a texture/sampler handle
-+ * source or another chain instruction.  Constants used elsewhere too are
-+ * dropped from the chain and left to the main loop; any other instruction
-+ * used elsewhere rejects the shader.
++ * A lavapipe texture or sampler handle is the address of a descriptor in a
++ * descriptor set, which is bound as constant buffer set + 1.  Match a handle
++ * whose place is fixed at compile time:
++ *
++ *    load_const_buf_base_addr_lvp(set + 1) [+ offset]
 + */
 +static bool
-+check_handle_chain_uses(struct lp_linear_handle_chain *chain)
++match_handle(nir_def *def, struct lp_linear_handle *handle)
 +{
-+   unsigned i = 0;
-+   while (i < chain->count) {
-+      nir_instr *instr = chain->instr[i];
-+      nir_def *def = nir_instr_def(instr);
-+      bool only_chain_uses = def != NULL;
- 
-+      if (def) {
-+         nir_foreach_use_including_if(src, def) {
-+            if (nir_src_is_if(src)) {
-+               only_chain_uses = false;
-+               break;
-+            }
-+            nir_instr *user = nir_src_use_instr(src);
-+            if (user->type == nir_instr_type_tex) {
-+               const nir_tex_src *tsrc = container_of(src, nir_tex_src, src);
-+               if (tsrc->src_type == nir_tex_src_texture_handle ||
-+                   tsrc->src_type == nir_tex_src_sampler_handle)
-+                  continue;
-+            } else if (handle_chain_has(chain, user)) {
-+               continue;
-+            }
-+            only_chain_uses = false;
-+            break;
-+         }
-+      }
++   nir_scalar base = nir_get_scalar(def, 0);
 +
-+      if (only_chain_uses) {
-+         i++;
-+      } else if (instr->type == nir_instr_type_load_const) {
-+         chain->instr[i] = chain->instr[--chain->count];
-+      } else {
++   handle->offset = 0;
++   if (nir_scalar_is_alu(base) && nir_scalar_alu_op(base) == nir_op_iadd) {
++      nir_scalar offset = nir_scalar_chase_alu_src(base, 1);
++      base = nir_scalar_chase_alu_src(base, 0);
++      if (!nir_scalar_is_intrinsic(base))
++         SWAP(base, offset);
++      if (nir_scalar_is_alu(offset) &&
++          nir_scalar_alu_op(offset) == nir_op_u2u64)
++         offset = nir_scalar_chase_alu_src(offset, 0);
++      if (!nir_scalar_is_const(offset) ||
++          nir_scalar_as_uint(offset) > UINT32_MAX)
 +         return false;
-+      }
++      handle->offset = nir_scalar_as_uint(offset);
 +   }
++
++   if (!nir_scalar_is_intrinsic(base) ||
++       nir_scalar_intrinsic_op(base) != nir_intrinsic_load_const_buf_base_addr_lvp)
++      return false;
++
++   const nir_src set1 = nir_def_as_intrinsic(base.def)->src[0];
++   if (!nir_src_is_const(set1) || nir_src_as_uint(set1) == 0 ||
++       nir_src_as_uint(set1) >= LP_MAX_TGSI_CONST_BUFFERS)
++      return false;
++   handle->set1 = nir_src_as_uint(set1);
     return true;
  }
  
  
-+static bool
-+tex_has_handles(const nir_tex_instr *tex)
+ /*
++ * Turn a lavapipe shader into the form GL shaders have, which the analysis
++ * and the code generator understand: replace each texture and sampler handle
++ * by the number of the tex instruction, noting in fs where the descriptors
++ * are, and each vector texcoord by a vec2 of its components.  Returns the
++ * number of textures, or 0 if there are no handles or they can't be linear.
++ */
++static unsigned
++strip_texture_handles(nir_shader *nir, struct lp_fragment_shader *fs)
 +{
-+   return nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
-+          nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0;
++   unsigned n = 0;
++
++   nir_opt_dce(nir);   /* a dead tex would upset the numbering later */
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            /* lp_bld_nir_aos.c mishandles offsets and vec3s in load_ubo. */
++            if (instr->type == nir_instr_type_intrinsic &&
++                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ubo)
++               return 0;
++            if (instr->type != nir_instr_type_tex)
++               continue;
++
++            nir_tex_instr *tex = nir_instr_as_tex(instr);
++            const int t = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
++            const int s = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
++            /* Only a coord besides the handles: no bias, lod, offset, ... */
++            if (n == LP_MAX_LINEAR_TEXTURES ||
++                t < 0 || s < 0 || tex->num_srcs != 3 ||
++                tex->coord_components != 2 || tex->is_shadow ||
++                tex->is_sparse || tex->dest_type != nir_type_float32 ||
++                !match_handle(tex->src[t].src.ssa, &fs->linear_tex[n]) ||
++                !match_handle(tex->src[s].src.ssa, &fs->linear_samp[n]))
++               return 0;
++
++            nir_tex_instr_remove_src(tex, MAX2(t, s));
++            nir_tex_instr_remove_src(tex, MIN2(t, s));
++            tex->texture_index = tex->sampler_index = n++;
++
++            nir_def *coord = tex->src[0].src.ssa;
++            if (coord->bit_size != 32)
++               return 0;
++            nir_scalar st[2] = { nir_scalar_resolved(coord, 0),
++                                 nir_scalar_resolved(coord, 1) };
++            nir_builder b = nir_builder_at(nir_before_instr(instr));
++            nir_src_rewrite(&tex->src[0].src, nir_vec_scalars(&b, st, 2));
++         }
++      }
++   }
++   nir_opt_dce(nir);
++   return n == fs->info.num_texs ? n : 0;
 +}
 +
 +
- /*
-  * Check if all the values of a nir_load_const_instr are 32-bit
-  * floats in the range [0,1].  If so, return true, else return false.
-@@ -213,10 +421,41 @@
- static bool
- llvmpipe_nir_fn_is_linear_compat(const struct nir_shader *shader,
-                                  nir_function_impl *impl,
--                                 struct lp_tgsi_info *info)
-+                                 struct lp_tgsi_info *info,
-+                                 struct lp_fragment_shader *fs)
- {
-+   /* Find the instructions computing texture handles, so the loop below
-+    * can skip them.  Shaders without handles leave the chain empty.
-+    */
-+   struct lp_linear_handle_chain chain;
-+   chain.count = 0;
-    nir_foreach_block(block, impl) {
-+      nir_foreach_instr(instr, block) {
-+         if (instr->type != nir_instr_type_tex)
-+            continue;
-+         nir_tex_instr *tex = nir_instr_as_tex(instr);
-+         for (unsigned i = 0; i < tex->num_srcs; i++) {
-+            unsigned set1;
-+            uint32_t offset;
-+            if ((tex->src[i].src_type == nir_tex_src_texture_handle ||
-+                 tex->src[i].src_type == nir_tex_src_sampler_handle) &&
-+                !match_desc_handle(tex->src[i].src.ssa, &set1, &offset,
-+                                   &chain)) {
-+               if (LP_DEBUG & DEBUG_LINEAR)
-+                  debug_printf("  -- texture handle not at a fixed descriptor\n");
-+               return false;
-+            }
-+         }
-+      }
-+   }
-+   if (chain.count && !check_handle_chain_uses(&chain))
-+      return false;
-+
-+   nir_foreach_block(block, impl) {
-       nir_foreach_instr_safe(instr, block) {
-+         if (chain.count && handle_chain_has(&chain, instr))
-+            continue;
-+
-          switch (instr->type) {
-          case nir_instr_type_deref: {
-             nir_deref_instr *deref = nir_instr_as_deref(instr);
-@@ -248,6 +487,19 @@
-                   nir_def_as_load_const(intrin->src[0].ssa);
-                if (load->value[0].u32 != 0 || load->def.num_components > 1)
-                   return false;
-+               /* Which push constants a handle shader reads (see
-+                * linear_num_consts): lp_bld_nir_aos reads floats
-+                * offset / 4 + chan.
-+                */
-+               if (nir_src_is_const(intrin->src[1])) {
-+                  const uint64_t end = nir_src_as_uint(intrin->src[1]) / 4 +
-+                                       intrin->def.num_components;
-+                  fs->linear_num_consts =
-+                     MAX2(fs->linear_num_consts,
-+                          (unsigned)MIN2(end, LP_MAX_LINEAR_CONSTANTS * 4 + 1));
-+               } else if (chain.count) {
-+                  return false;
-+               }
-             } else if (intrin->intrinsic == nir_intrinsic_store_deref) {
-                /*
-                 * Assume the store destination is the FS output color.
-@@ -267,21 +519,56 @@
-             struct lp_tgsi_texture_info *tex_info = &info->tex[info->num_texs];
-             int texcoord_swizzle[4] = {-1, -1, -1, -1};
-             unsigned coord_fs_input_index = 0;
-+            const bool handles = tex_has_handles(tex);
-+            bool has_tex_handle = false, has_samp_handle = false;
-+            unsigned tex_set1 = 0, samp_set1 = 0;
-+            uint32_t tex_off = 0, samp_off = 0;
- 
-             for (unsigned i = 0; i < tex->num_srcs; i++) {
-                if (tex->src[i].src_type == nir_tex_src_coord) {
-                   if (!get_texcoord_provenance(&tex->src[i],
-                                                &coord_fs_input_index,
--                                               texcoord_swizzle)) {
-+                                               texcoord_swizzle) &&
-+                      !(handles &&
-+                        get_texcoord_provenance_vec(&tex->src[i],
-+                                                    &coord_fs_input_index,
-+                                                    texcoord_swizzle))) {
-                      //debug nir_print_shader((nir_shader *) shader, stdout);
-                      return false;
-                   }
-                } else if (tex->src[i].src_type == nir_tex_src_texture_handle ||
-                           tex->src[i].src_type == nir_tex_src_sampler_handle) {
-+                  /* Matched (and its chain recorded) above; this only
-+                   * reads back the descriptor location.
-+                   */
-+                  struct lp_linear_handle_chain scratch;
-+                  scratch.count = 0;
-+                  bool is_tex =
-+                     tex->src[i].src_type == nir_tex_src_texture_handle;
-+                  if ((is_tex ? has_tex_handle : has_samp_handle) ||
-+                      !match_desc_handle(tex->src[i].src.ssa,
-+                                         is_tex ? &tex_set1 : &samp_set1,
-+                                         is_tex ? &tex_off : &samp_off,
-+                                         &scratch))
-+                     return false;
-+                  if (is_tex)
-+                     has_tex_handle = true;
-+                  else
-+                     has_samp_handle = true;
-+               } else if (handles) {
-+                  /* bias, lod, offset, comparator, ...: not on this path */
-                   return false;
-                }
-             }
- 
-+            if (handles &&
-+                (!has_tex_handle || !has_samp_handle ||
-+                 tex->is_shadow || tex->is_array || tex->is_sparse ||
-+                 tex->dest_type != nir_type_float32 ||
-+                 tex->def.bit_size != 32 ||
-+                 info->num_texs >= LP_MAX_LINEAR_TEXTURES))
-+               return false;
-+
-             switch (tex->op) {
-             case nir_texop_tex:
-                tex_info->modifier = LP_BLD_TEX_MODIFIER_NONE;
-@@ -301,8 +588,19 @@
-                return false;
-             }
- 
--            tex_info->sampler_unit = tex->sampler_index;
--            tex_info->texture_unit = tex->texture_index;
-+            if (handles) {
-+               /* No bound units: index the per-draw state by tex number. */
-+               fs->linear_handle[info->num_texs].tex_set1 = tex_set1;
-+               fs->linear_handle[info->num_texs].tex_off = tex_off;
-+               fs->linear_handle[info->num_texs].samp_set1 = samp_set1;
-+               fs->linear_handle[info->num_texs].samp_off = samp_off;
-+               fs->num_linear_handles++;
-+               tex_info->sampler_unit = info->num_texs;
-+               tex_info->texture_unit = info->num_texs;
-+            } else {
-+               tex_info->sampler_unit = tex->sampler_index;
-+               tex_info->texture_unit = tex->texture_index;
-+            }
- 
-             /* this is enforced in the scanner previously. */
-             tex_info->coord[0].file = TGSI_FILE_INPUT;  // S
-@@ -361,7 +659,8 @@
- 
- static bool
- llvmpipe_nir_is_linear_compat(struct nir_shader *shader,
--                              struct lp_tgsi_info *info)
-+                              struct lp_tgsi_info *info,
-+                              struct lp_fragment_shader *fs)
- {
-    int num_tex = info->num_texs;
- 
-@@ -374,9 +673,14 @@
- 
-    info->num_texs = 0;
-    nir_foreach_function_impl(impl, shader) {
--      if (!llvmpipe_nir_fn_is_linear_compat(shader, impl, info))
-+      if (!llvmpipe_nir_fn_is_linear_compat(shader, impl, info, fs))
-          return false;
-    }
-+   /* Either every tex uses handles or none does. */
-+   if (fs->num_linear_handles &&
-+       (fs->num_linear_handles != info->num_texs ||
-+        info->num_texs != num_tex))
-+      return false;
-    info->num_texs = num_tex;
-    return true;
- }
-@@ -389,13 +693,17 @@
++/*
+  * Analyze the given NIR fragment shader and set its shader->kind field
+  * to LP_FS_KIND_x.
+  */
  void
  llvmpipe_fs_analyse_nir(struct lp_fragment_shader *shader)
  {
-+   shader->num_linear_handles = 0;
-+   shader->linear_num_consts = 0;
++   nir_shader *nir = shader->base.ir.nir;
++   nir_shader *stripped = nir_shader_clone(nir, nir);
++
++   shader->num_linear_handles = strip_texture_handles(stripped, shader);
++   shader->linear_nir = shader->num_linear_handles ? stripped : nir;
++
     if (!shader->info.indirect_textures &&
         !shader->info.sampler_texture_units_different &&
         shader->info.num_texs <= LP_MAX_LINEAR_TEXTURES &&
 -       llvmpipe_nir_is_linear_compat(shader->base.ir.nir, &shader->info)) {
-+       llvmpipe_nir_is_linear_compat(shader->base.ir.nir, &shader->info,
-+                                     shader)) {
++       llvmpipe_nir_is_linear_compat(shader->linear_nir, &shader->info)) {
        shader->kind = LP_FS_KIND_LLVM_LINEAR;
     } else {
        shader->kind = LP_FS_KIND_GENERAL;
 +      shader->num_linear_handles = 0;
     }
++
++   if (!shader->num_linear_handles) {
++      shader->linear_nir = nir;
++      ralloc_free(stripped);
++   }
  }
  
 --- a/src/gallium/drivers/llvmpipe/lp_state_fs_linear_llvm.c
 +++ b/src/gallium/drivers/llvmpipe/lp_state_fs_linear_llvm.c
-@@ -165,6 +165,30 @@
-    }
+@@ -144,7 +144,7 @@
+    LLVMValueRef result = NULL;
+    bool rgba_order = (variant->key.cbuf_format[0] == PIPE_FORMAT_R8G8B8A8_UNORM ||
+                       variant->key.cbuf_format[0] == PIPE_FORMAT_R8G8B8X8_UNORM);
+-   struct nir_shader *nir = shader->base.ir.nir;
++   struct nir_shader *nir = shader->linear_nir;
+    sampler->instance = 0;
  
-    nir_shader *clone = nir_shader_clone(NULL, nir);
-+   if (shader->num_linear_handles) {
-+      /* Texture handles (lavapipe): the linear samplers are set up per draw
-+       * from the descriptors (lp_setup.c) and fetched by tex number, so drop
-+       * the handle sources and the code computing them.
-+       */
-+      unsigned tex_no = 0;
-+      nir_foreach_function_impl(impl, clone) {
-+         nir_foreach_block(block, impl) {
-+            nir_foreach_instr(instr, block) {
-+               if (instr->type != nir_instr_type_tex)
-+                  continue;
-+               nir_tex_instr *tex = nir_instr_as_tex(instr);
-+               int idx;
-+               while ((idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle)) >= 0 ||
-+                      (idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle)) >= 0)
-+                  nir_tex_instr_remove_src(tex, idx);
-+               tex->texture_index = tex_no;
-+               tex->sampler_index = tex_no;
-+               tex_no++;
-+            }
-+         }
-+      }
-+      nir_opt_dce(clone);
-+   }
-    lp_build_nir_aos(gallivm, clone, fs_type,
-                     rgba_order ? rgba_swizzles : bgra_swizzles,
-                     consts_ptr, inputs, outputs,
+    /*
