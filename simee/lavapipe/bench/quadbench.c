@@ -9,13 +9,14 @@
 // Exit 3 when off_pixels is not 0.
 //
 //   quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N]
-//             [--scaled OUT.rgba]
+//             [--dump OUT.rgba] [--scaled]
 //
-// --scaled checks filtering instead of timing: the layer is a texture of hash noise SCALE (0.73)
+// --dump writes the last frame, width * height RGBA8 bytes, to OUT.rgba, to compare between drivers.
+//
+// --scaled times and draws bilinear filtering: the layer is a texture of hash noise SCALE (0.73)
 // times the target's size, magnified onto the target with LINEAR filtering and CLAMP_TO_EDGE, so
-// every pixel is a non-trivial bilinear blend. It draws that layer once (no overlay, one frame, no
-// warm-up) and writes the target, width * height RGBA8 bytes, to OUT.rgba. There is no expected
-// image: compare OUT.rgba between drivers.
+// every pixel is a non-trivial bilinear blend. A frame is that layer once, without the overlay
+// (LAYERS is ignored). There is no expected image, so no max_diff or off_pixels: use --dump.
 //
 // The driver is whatever the Vulkan loader picks (VK_DRIVER_FILES). Build: cc -O2 quadbench.c
 // -lvulkan -lm. Exit 1 on any Vulkan error, 2 on bad arguments.
@@ -115,18 +116,24 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--scaled OUT.rgba]\n");
+                        "[--dump OUT.rgba] [--scaled]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20;
-    const char* scaled = NULL;
+    const char* dump = NULL;
+    int scaled = 0;
     for (int i = 3; i < argc; i += 2) {
+        if (!strcmp(argv[i], "--scaled")) {
+            scaled = 1;
+            i--;  // no value
+            continue;
+        }
         if (i + 1 >= argc) {
             fprintf(stderr, "quadbench: %s needs a value\n", argv[i]);
             return 2;
         }
         uint32_t v = (uint32_t)strtoul(argv[i + 1], NULL, 10);
-        if (!strcmp(argv[i], "--scaled")) scaled = argv[i + 1];
+        if (!strcmp(argv[i], "--dump")) dump = argv[i + 1];
         else if (!strcmp(argv[i], "--width")) width = v;
         else if (!strcmp(argv[i], "--height")) height = v;
         else if (!strcmp(argv[i], "--layers")) layers = v;
@@ -137,7 +144,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (scaled) layers = 1, frames = 1, warmup = 0;
+    if (scaled) layers = 1;
     if (!width || !height || !layers || !frames) return 2;
     // The layer's size: the target's, or SCALE times it for --scaled.
     const double SCALE = 0.73;
@@ -418,15 +425,18 @@ int main(int argc, char** argv) {
     CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
     const uint8_t* got;
     CHECK(vkMapMemory(dev, staging_mem, 0, texels * 4, 0, (void**)&got));
-    if (scaled) {
-        FILE* f = fopen(scaled, "wb");
+    if (dump) {
+        FILE* f = fopen(dump, "wb");
         if (!f || fwrite(got, 4, texels, f) != texels || fclose(f) != 0) {
-            fprintf(stderr, "quadbench: cannot write %s\n", scaled);
+            fprintf(stderr, "quadbench: cannot write %s\n", dump);
             return 1;
         }
+    }
+    if (scaled) {
         printf("{\"device\": \"%s\", \"frag\": \"%s\", \"width\": %u, \"height\": %u, \"src_width\": %u, "
-               "\"src_height\": %u, \"scaled\": \"%s\"}\n",
-               props.deviceName, argv[2], width, height, src_width, src_height, scaled);
+               "\"src_height\": %u, \"layers\": %u, \"frames\": %u, \"ms_p10\": %.3f, \"ms_p50\": %.3f, \"ms_p90\": %.3f}\n",
+               props.deviceName, argv[2], width, height, src_width, src_height, layers, frames, t[frames / 10],
+               t[frames / 2], t[frames * 9 / 10]);
         vkUnmapMemory(dev, staging_mem);
         vkDeviceWaitIdle(dev);
         free(pixels);
