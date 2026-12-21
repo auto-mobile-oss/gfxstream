@@ -5,8 +5,13 @@ llvmpipe's analysis turned down every handle, so no lavapipe draw reached the li
 fast path on any arch. This accepts texture and sampler handles at a constant set and offset (a
 plain combined image sampler), strips them from the linear shader, and on each draw reads the bound
 descriptors in setup (under lavapipe's queue lock) into the rasterizer state. Whatever the linear
-samplers cannot sample exactly sends that draw to the general path. Shaders without handles (GL)
-are analysed and run exactly as before.
+samplers cannot sample exactly sends that draw to the general path. For these shaders the linear
+path reads only the push constants the shader uses, so a previous pipeline's push constants left
+bound do not turn it off. Shaders without handles (GL) are analysed and run as before, with two
+changes that apply to them too: texel coordinates too large for the linear samplers' 16.16 fixed
+point (legal with CLAMP_TO_EDGE) now go to the general path instead of sampling the wrong texel,
+and the rasterizer state stored in a scene is a byte copy of the current one, so the check that
+reuses it compares no uninitialized padding.
 
 --- a/src/gallium/drivers/llvmpipe/lp_linear.c
 +++ b/src/gallium/drivers/llvmpipe/lp_linear.c
@@ -38,7 +43,21 @@ are analysed and run exactly as before.
     /* Require constant w in these rectangles:
      */
     if (dadx[0][3] != 0.0f ||
-@@ -183,7 +194,9 @@
+@@ -105,6 +116,13 @@
+     */
+    int nr_consts = state->jit_resources.constants[0].num_elements;
+ 
++   /* Texture handles (lavapipe): only the constants the shader reads, as
++    * constant buffer 0 can be a previous pipeline's push constants.  Setup
++    * checked that these are bound and fit in constants[].
++    */
++   if (handles)
++      nr_consts = MIN2(nr_consts, (int)variant->shader->linear_num_consts);
++
+    for (int i = 0; i < nr_consts; i++){
+       float val = state->jit_resources.constants[0].f[i];
+       if (val < 0.0f || val > 1.0f) {
+@@ -183,7 +201,9 @@
        //                       TGSI_INTERPOLATE_PERSPECTIVE);
  
        if (!lp_linear_init_sampler(&samp[i], tex_info,
@@ -48,7 +67,7 @@ are analysed and run exactly as before.
                    &state->jit_resources.textures[tex_unit],
                    x, y, width, height, a0, dadx, dady, rgba_order)) {
           if (LP_DEBUG & DEBUG_LINEAR2)
-@@ -318,12 +331,20 @@
+@@ -318,12 +338,20 @@
  
        /* XXX: Relax this once setup premultiplies by oow:
         */
@@ -70,13 +89,10 @@ are analysed and run exactly as before.
        struct lp_sampler_static_state *samp =
           lp_fs_variant_key_sampler_idx(key, unit);
        if (!lp_linear_check_sampler(samp, tex_info)) {
-@@ -368,6 +389,46 @@
-       lp_debug_fs_variant(variant);
-       debug_printf("    ----> no linear path for this variant\n");
-    }
-+}
-+
-+
+@@ -371,10 +399,57 @@
+ }
+ 
+ 
 +/*
 + * Texture handles: check texture and sampler state that setup read from
 + * the bound descriptors.  On top of lp_linear_check_sampler(), reject state
@@ -114,10 +130,12 @@ are analysed and run exactly as before.
 +      return false;
 +
 +   return true;
- }
- 
- 
-@@ -377,4 +438,11 @@
++}
++
++
+ #else
+ void
+ lp_linear_check_variant(struct lp_fragment_shader_variant *variant,
                          const struct lp_fragment_shader_variant_jit *jit)
  {
  }
@@ -129,6 +147,46 @@ are analysed and run exactly as before.
 +   return false;
 +}
  #endif
+--- a/src/gallium/drivers/llvmpipe/lp_linear_sampler.c
++++ b/src/gallium/drivers/llvmpipe/lp_linear_sampler.c
+@@ -580,6 +580,37 @@
+    bool need_wrap;
+    bool is_nearest;
+ 
++   /* The samplers below step texel coordinates in 16.16 fixed point, which
++    * overflows past 32768 texels.  CLAMP_TO_EDGE makes such coordinates
++    * legal (they sample the edge texel), so leave them to the general
++    * path.  Checked in float, before any conversion, over every position
++    * this rectangle can fetch (linear fetches go four pixels at a time),
++    * with headroom for the half-texel offset and the per-pixel stepping.
++    * NaN and infinite coordinates (w == 0) fail too.
++    */
++   {
++      const float limit = 16384.0f;
++      const float xs[2] = { (float)x0, (float)(x0 + align(width, 4)) };
++      const float ys[2] = { (float)y0, (float)(y0 + height) };
++      const float s_span = fabsf(fdsdx) * (xs[1] - xs[0]) +
++                           fabsf(fdsdy) * (ys[1] - ys[0]);
++      const float t_span = fabsf(fdtdx) * (xs[1] - xs[0]) +
++                           fabsf(fdtdy) * (ys[1] - ys[0]);
++
++      if (!(s_span <= limit) || !(t_span <= limit))
++         return false;
++
++      for (unsigned i = 0; i < 2; i++) {
++         for (unsigned j = 0; j < 2; j++) {
++            const float s = fdsdx * xs[i] + fdsdy * ys[j] + s0 * width_oow;
++            const float t = fdtdx * xs[i] + fdtdy * ys[j] + t0 * height_oow;
++
++            if (!(fabsf(s) <= limit) || !(fabsf(t) <= limit))
++               return false;
++         }
++      }
++   }
++
+    samp->texture = texture;
+    samp->width = width;
+ 
 --- a/src/gallium/drivers/llvmpipe/lp_rast.h
 +++ b/src/gallium/drivers/llvmpipe/lp_rast.h
 @@ -40,6 +40,7 @@
@@ -156,7 +214,7 @@ are analysed and run exactly as before.
  
 --- a/src/gallium/drivers/llvmpipe/lp_setup.c
 +++ b/src/gallium/drivers/llvmpipe/lp_setup.c
-@@ -1039,9 +1039,132 @@
+@@ -1039,6 +1039,144 @@
     }
  
     return LP_UNREFERENCED;
@@ -175,21 +233,29 @@ are analysed and run exactly as before.
 +   if (set1 >= ARRAY_SIZE(setup->constants))
 +      return NULL;
 +
++   /* buf->f already points buffer_offset bytes into the buffer.  lavapipe
++    * binds descriptor sets with buffer_size set to the whole buffer
++    * (descriptor buffers with a non-zero offset, too), so what is readable
++    * from buf->f is buffer_size - buffer_offset.
++    */
++   const struct pipe_constant_buffer *cb = &setup->constants[set1].current;
 +   const struct lp_jit_buffer *buf =
 +      &setup->fs.current.jit_resources.constants[set1];
++   if (!buf->num_elements || cb->buffer_offset > cb->buffer_size)
++      return NULL;
 +   const uint64_t avail =
-+      MIN2((uint64_t)setup->constants[set1].current.buffer_size,
++      MIN2((uint64_t)cb->buffer_size - cb->buffer_offset,
 +           (uint64_t)buf->num_elements * sizeof(float));
-+   if (!buf->num_elements || (uint64_t)offset + size > avail)
++   if ((uint64_t)offset + size > avail)
 +      return NULL;
 +
 +   const uint8_t *desc = (const uint8_t *)buf->f + offset;
 +   if ((uintptr_t)desc & (sizeof(void *) - 1))
 +      return NULL;
 +   return desc;
- }
- 
- 
++}
++
++
 +/*
 + * Linear path for texture handles (lavapipe; see num_linear_handles in
 + * lp_state_fs.h): read the image and sampler descriptors bound at the
@@ -220,12 +286,14 @@ are analysed and run exactly as before.
 +   memset(tex, 0, sizeof tex);
 +   memset(samp, 0, sizeof samp);
 +
-+   /* lp_fs_linear_run() converts every float of constant buffer 0 (push
-+    * constants) into a fixed-size array.
++   /* lp_fs_linear_run() converts the floats of constant buffer 0 (push
++    * constants) that the shader reads into a fixed-size array.  It must
++    * not look past what is bound.
 +    */
 +   bool ok = shader->num_linear_handles <= LP_MAX_LINEAR_TEXTURES &&
-+             cur->jit_resources.constants[0].num_elements <=
-+                LP_MAX_LINEAR_CONSTANTS * 4;
++             shader->linear_num_consts <= LP_MAX_LINEAR_CONSTANTS * 4 &&
++             shader->linear_num_consts <=
++                cur->jit_resources.constants[0].num_elements;
 +
 +   for (unsigned i = 0; ok && i < shader->num_linear_handles; i++) {
 +      const struct lp_image_descriptor *image =
@@ -251,9 +319,11 @@ are analysed and run exactly as before.
 +      }
 +
 +      /* The linear samplers read base, width, height and row_stride[0]
-+       * only: one level, one layer, at the start of the image.
++       * only: one level, one layer, at the start of the image.  memcpy,
++       * not assignment, so the padding the memcmps below and in
++       * try_update_scene_state() see is stable.
 +       */
-+      tex[i] = functions->state.dynamic_state;
++      memcpy(&tex[i], &functions->state.dynamic_state, sizeof tex[i]);
 +      tex[i].base = image->texture.base;
 +      if (tex[i].first_level != 0 || tex[i].last_level != 0 ||
 +          tex[i].mip_offsets[0] != 0 || tex[i].depth != 1 ||
@@ -262,8 +332,11 @@ are analysed and run exactly as before.
 +         break;
 +      }
 +
-+      samp[i].texture_state = functions->state.static_state;
-+      samp[i].sampler_state = matrix->samplers[sampler->sampler_index];
++      memcpy(&samp[i].texture_state, &functions->state.static_state,
++             sizeof samp[i].texture_state);
++      memcpy(&samp[i].sampler_state,
++             &matrix->samplers[sampler->sampler_index],
++             sizeof samp[i].sampler_state);
 +      ok = lp_linear_check_handle_sampler(&samp[i], &shader->info.tex[i]);
 +   }
 +
@@ -283,13 +356,10 @@ are analysed and run exactly as before.
 +      cur->linear_handles_ok = ok;
 +      setup->dirty |= LP_SETUP_NEW_FS;
 +   }
-+}
-+
-+
- /**
-  * Called by vbuf code when we're about to draw something.
-  *
-@@ -1139,6 +1262,8 @@
+ }
+ 
+ 
+@@ -1139,6 +1277,8 @@
        }
     }
  
@@ -298,25 +368,32 @@ are analysed and run exactly as before.
     if (setup->dirty & LP_SETUP_NEW_SSBOS) {
        for (unsigned i = 0; i < ARRAY_SIZE(setup->ssbos); ++i) {
           lp_jit_buffer_from_pipe(&setup->fs.current.jit_resources.ssbos[i],
-@@ -1172,6 +1297,12 @@
+@@ -1163,14 +1303,10 @@
+             return false;
+          }
  
-          stored->variant = setup->fs.current.variant;
+-         memcpy(&stored->jit_context,
+-                &setup->fs.current.jit_context,
+-                sizeof setup->fs.current.jit_context);
+-         memcpy(&stored->jit_resources,
+-                &setup->fs.current.jit_resources,
+-                sizeof setup->fs.current.jit_resources);
+-
+-         stored->variant = setup->fs.current.variant;
++         /* A byte copy, padding included, so the memcmp above can match
++          * it.  setup->fs.current is CALLOC'd, so its padding is zero.
++          */
++         memcpy(stored, &setup->fs.current, sizeof *stored);
  
-+         memcpy(stored->linear_tex, setup->fs.current.linear_tex,
-+                sizeof setup->fs.current.linear_tex);
-+         memcpy(stored->linear_samp, setup->fs.current.linear_samp,
-+                sizeof setup->fs.current.linear_samp);
-+         stored->linear_handles_ok = setup->fs.current.linear_handles_ok;
-+
           if (!lp_scene_add_frag_shader_reference(scene,
                                                   setup->fs.current.variant)) {
-             return false;
 --- a/src/gallium/drivers/llvmpipe/lp_state_fs.h
 +++ b/src/gallium/drivers/llvmpipe/lp_state_fs.h
-@@ -186,6 +186,19 @@
+@@ -185,6 +185,26 @@
+ 
     /* Analysis results */
     enum lp_fs_kind kind;
- 
++
 +   /*
 +    * Linear shaders whose textures are bindless handles (lavapipe): where
 +    * each tex instruction's image and sampler descriptors live, fixed at
@@ -329,11 +406,17 @@ are analysed and run exactly as before.
 +      uint32_t tex_off, samp_off;
 +   } linear_handle[LP_MAX_LINEAR_TEXTURES];
 +   unsigned num_linear_handles;
-+
++   /*
++    * Floats of constant buffer 0 (push constants) the linear shader reads,
++    * one past the highest.  Used only when num_linear_handles != 0: lavapipe
++    * leaves the previous pipeline's push constants bound when the current
++    * one has none, so the linear path must not look at more than this.
++    */
++   unsigned linear_num_consts;
+ 
     struct util_shader_variant_list variants;
  
-    struct draw_fragment_shader *draw_data;
-@@ -225,6 +238,10 @@
+@@ -225,6 +245,10 @@
  lp_linear_check_variant(struct lp_fragment_shader_variant *variant,
                          const struct lp_fragment_shader_variant_jit *jit);
  
@@ -506,7 +589,7 @@ are analysed and run exactly as before.
 +   }
 +   return false;
 +}
- 
++
 +
 +/*
 + * Every use of a handle chain instruction must be a texture/sampler handle
@@ -522,7 +605,7 @@ are analysed and run exactly as before.
 +      nir_instr *instr = chain->instr[i];
 +      nir_def *def = nir_instr_def(instr);
 +      bool only_chain_uses = def != NULL;
-+
+ 
 +      if (def) {
 +         nir_foreach_use_including_if(src, def) {
 +            if (nir_src_is_if(src)) {
@@ -579,7 +662,7 @@ are analysed and run exactly as before.
 +    */
 +   struct lp_linear_handle_chain chain;
 +   chain.count = 0;
-+   nir_foreach_block(block, impl) {
+    nir_foreach_block(block, impl) {
 +      nir_foreach_instr(instr, block) {
 +         if (instr->type != nir_instr_type_tex)
 +            continue;
@@ -601,7 +684,7 @@ are analysed and run exactly as before.
 +   if (chain.count && !check_handle_chain_uses(&chain))
 +      return false;
 +
-    nir_foreach_block(block, impl) {
++   nir_foreach_block(block, impl) {
        nir_foreach_instr_safe(instr, block) {
 +         if (chain.count && handle_chain_has(&chain, instr))
 +            continue;
@@ -609,7 +692,27 @@ are analysed and run exactly as before.
           switch (instr->type) {
           case nir_instr_type_deref: {
              nir_deref_instr *deref = nir_instr_as_deref(instr);
-@@ -267,21 +506,56 @@
+@@ -248,6 +487,19 @@
+                   nir_def_as_load_const(intrin->src[0].ssa);
+                if (load->value[0].u32 != 0 || load->def.num_components > 1)
+                   return false;
++               /* Which push constants a handle shader reads (see
++                * linear_num_consts): lp_bld_nir_aos reads floats
++                * offset / 4 + chan.
++                */
++               if (nir_src_is_const(intrin->src[1])) {
++                  const uint64_t end = nir_src_as_uint(intrin->src[1]) / 4 +
++                                       intrin->def.num_components;
++                  fs->linear_num_consts =
++                     MAX2(fs->linear_num_consts,
++                          (unsigned)MIN2(end, LP_MAX_LINEAR_CONSTANTS * 4 + 1));
++               } else if (chain.count) {
++                  return false;
++               }
+             } else if (intrin->intrinsic == nir_intrinsic_store_deref) {
+                /*
+                 * Assume the store destination is the FS output color.
+@@ -267,21 +519,56 @@
              struct lp_tgsi_texture_info *tex_info = &info->tex[info->num_texs];
              int texcoord_swizzle[4] = {-1, -1, -1, -1};
              unsigned coord_fs_input_index = 0;
@@ -667,7 +770,7 @@ are analysed and run exactly as before.
              switch (tex->op) {
              case nir_texop_tex:
                 tex_info->modifier = LP_BLD_TEX_MODIFIER_NONE;
-@@ -301,8 +575,19 @@
+@@ -301,8 +588,19 @@
                 return false;
              }
  
@@ -689,7 +792,7 @@ are analysed and run exactly as before.
  
              /* this is enforced in the scanner previously. */
              tex_info->coord[0].file = TGSI_FILE_INPUT;  // S
-@@ -361,7 +646,8 @@
+@@ -361,7 +659,8 @@
  
  static bool
  llvmpipe_nir_is_linear_compat(struct nir_shader *shader,
@@ -699,7 +802,7 @@ are analysed and run exactly as before.
  {
     int num_tex = info->num_texs;
  
-@@ -374,9 +660,14 @@
+@@ -374,9 +673,14 @@
  
     info->num_texs = 0;
     nir_foreach_function_impl(impl, shader) {
@@ -715,11 +818,12 @@ are analysed and run exactly as before.
     info->num_texs = num_tex;
     return true;
  }
-@@ -389,13 +680,16 @@
+@@ -389,13 +693,17 @@
  void
  llvmpipe_fs_analyse_nir(struct lp_fragment_shader *shader)
  {
 +   shader->num_linear_handles = 0;
++   shader->linear_num_consts = 0;
     if (!shader->info.indirect_textures &&
         !shader->info.sampler_texture_units_different &&
         shader->info.num_texs <= LP_MAX_LINEAR_TEXTURES &&

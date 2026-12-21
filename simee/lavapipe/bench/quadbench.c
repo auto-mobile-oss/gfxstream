@@ -9,6 +9,13 @@
 // Exit 3 when off_pixels is not 0.
 //
 //   quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N]
+//             [--scaled OUT.rgba]
+//
+// --scaled checks filtering instead of timing: the layer is a texture of hash noise SCALE (0.73)
+// times the target's size, magnified onto the target with LINEAR filtering and CLAMP_TO_EDGE, so
+// every pixel is a non-trivial bilinear blend. It draws that layer once (no overlay, one frame, no
+// warm-up) and writes the target, width * height RGBA8 bytes, to OUT.rgba. There is no expected
+// image: compare OUT.rgba between drivers.
 //
 // The driver is whatever the Vulkan loader picks (VK_DRIVER_FILES). Build: cc -O2 quadbench.c
 // -lvulkan -lm. Exit 1 on any Vulkan error, 2 on bad arguments.
@@ -107,13 +114,20 @@ struct ubo {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N]\n");
+        fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
+                        "[--scaled OUT.rgba]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20;
-    for (int i = 3; i + 1 < argc; i += 2) {
+    const char* scaled = NULL;
+    for (int i = 3; i < argc; i += 2) {
+        if (i + 1 >= argc) {
+            fprintf(stderr, "quadbench: %s needs a value\n", argv[i]);
+            return 2;
+        }
         uint32_t v = (uint32_t)strtoul(argv[i + 1], NULL, 10);
-        if (!strcmp(argv[i], "--width")) width = v;
+        if (!strcmp(argv[i], "--scaled")) scaled = argv[i + 1];
+        else if (!strcmp(argv[i], "--width")) width = v;
         else if (!strcmp(argv[i], "--height")) height = v;
         else if (!strcmp(argv[i], "--layers")) layers = v;
         else if (!strcmp(argv[i], "--frames")) frames = v;
@@ -123,7 +137,13 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    if (scaled) layers = 1, frames = 1, warmup = 0;
     if (!width || !height || !layers || !frames) return 2;
+    // The layer's size: the target's, or SCALE times it for --scaled.
+    const double SCALE = 0.73;
+    const uint32_t src_width = scaled ? (uint32_t)(width * SCALE) : width;
+    const uint32_t src_height = scaled ? (uint32_t)(height * SCALE) : height;
+    if (!src_width || !src_height) return 2;
 
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
     VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
@@ -149,6 +169,7 @@ int main(int argc, char** argv) {
 
     const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
     const VkExtent3D extent = {width, height, 1};
+    const VkExtent3D src_extent = {src_width, src_height, 1};
 
     // The opaque layer (sampled), the target (color attachment) and the translucent overlay (sampled).
     VkImage images[3];
@@ -156,7 +177,7 @@ int main(int argc, char** argv) {
     VkImageView views[3];
     for (int i = 0; i < 3; i++) {
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-                                .format = format, .extent = extent, .mipLevels = 1, .arrayLayers = 1,
+                                .format = format, .extent = i == 0 ? src_extent : extent, .mipLevels = 1, .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = i != 1 ? VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
                                                 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -172,12 +193,19 @@ int main(int argc, char** argv) {
         CHECK(vkCreateImageView(dev, &vci, NULL, &views[i]));
     }
 
-    // A gradient with opaque alpha, the layer's contents.
+    // The layer's contents, with opaque alpha: a gradient, or hash noise for --scaled. The staging
+    // buffer also takes the target back, so it is the target's size (the layer is never larger).
     size_t texels = (size_t)width * height;
-    uint32_t* pixels = malloc(texels * 4);
-    for (uint32_t y = 0; y < height; y++)
-        for (uint32_t x = 0; x < width; x++)
-            pixels[(size_t)y * width + x] = 0xff000000u | ((y * 255 / height) << 16) | ((x * 255 / width) << 8) | ((x ^ y) & 0xff);
+    uint32_t* pixels = calloc(texels, 4);
+    for (uint32_t y = 0; y < src_height; y++)
+        for (uint32_t x = 0; x < src_width; x++) {
+            uint32_t h = x * 0x9e3779b1u ^ y * 0x85ebca77u;
+            h = (h ^ (h >> 15)) * 0x2c1b3c6du;
+            h ^= h >> 13;
+            pixels[(size_t)y * src_width + x] =
+                scaled ? 0xff000000u | (h & 0xffffffu)
+                       : 0xff000000u | ((y * 255 / height) << 16) | ((x * 255 / width) << 8) | ((x ^ y) & 0xff);
+        }
     VkDeviceMemory staging_mem;
     VkBuffer staging = host_buffer(texels * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                    pixels, &staging_mem);
@@ -312,6 +340,8 @@ int main(int argc, char** argv) {
     VkCommandBuffer up = cbs_[0];
     CHECK(vkBeginCommandBuffer(up, &bi));
     VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = extent};
+    VkBufferImageCopy src_copy = copy;
+    src_copy.imageExtent = src_extent;
     for (int i = 0; i < 2; i++) {
         VkImage img = images[i == 0 ? 0 : 2];
         VkImageMemoryBarrier b0 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -319,7 +349,8 @@ int main(int argc, char** argv) {
                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                    .image = img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         vkCmdPipelineBarrier(up, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b0);
-        vkCmdCopyBufferToImage(up, i == 0 ? staging : ostaging, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        vkCmdCopyBufferToImage(up, i == 0 ? staging : ostaging, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                               i == 0 ? &src_copy : &copy);
         VkImageMemoryBarrier b1 = b0;
         b1.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         b1.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -346,8 +377,10 @@ int main(int argc, char** argv) {
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[0], 0, NULL);
     for (uint32_t l = 0; l < layers; l++) vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[1], 0, NULL);
-    vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+    if (!scaled) {
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[1], 0, NULL);
+        vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+    }
     vkCmdEndRenderPass(cb);
     CHECK(vkEndCommandBuffer(cb));
     si.pCommandBuffers = &cb;
@@ -385,6 +418,20 @@ int main(int argc, char** argv) {
     CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
     const uint8_t* got;
     CHECK(vkMapMemory(dev, staging_mem, 0, texels * 4, 0, (void**)&got));
+    if (scaled) {
+        FILE* f = fopen(scaled, "wb");
+        if (!f || fwrite(got, 4, texels, f) != texels || fclose(f) != 0) {
+            fprintf(stderr, "quadbench: cannot write %s\n", scaled);
+            return 1;
+        }
+        printf("{\"device\": \"%s\", \"frag\": \"%s\", \"width\": %u, \"height\": %u, \"src_width\": %u, "
+               "\"src_height\": %u, \"scaled\": \"%s\"}\n",
+               props.deviceName, argv[2], width, height, src_width, src_height, scaled);
+        vkUnmapMemory(dev, staging_mem);
+        vkDeviceWaitIdle(dev);
+        free(pixels);
+        return 0;
+    }
     const uint8_t* base = (const uint8_t*)pixels;
     double max_diff = 0;
     size_t off = 0;
