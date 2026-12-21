@@ -23,6 +23,7 @@
 
 #include "color_buffer_vk.h"
 #include "compositor_fragment_shader.h"
+#include "compositor_texture_fragment_shader.h"
 #include "compositor_vertex_shader.h"
 #include "gfxstream/common/logging.h"
 #include "gfxstream/host/tracing.h"
@@ -218,7 +219,8 @@ CompositorVk::~CompositorVk() {
 
 bool CompositorVk::setUpGraphicsPipeline(const VkShaderModule vertShaderMod,
                                          const VkShaderModule fragShaderMod,
-                                         const GfxstreamFormat sampledImageFormat) {
+                                         const GfxstreamFormat sampledImageFormat,
+                                         bool textureOnly) {
     auto formatResourcesIt = m_formatResources.find(sampledImageFormat);
     if (formatResourcesIt == m_formatResources.end()) {
         const std::string formatString = ToString(sampledImageFormat);
@@ -364,6 +366,7 @@ bool CompositorVk::setUpGraphicsPipeline(const VkShaderModule vertShaderMod,
                 .renderTargetFormat = renderTargetFormat,
                 .sampledImageFormat = sampledImageFormat,
                 .screenBlend = (blend == 1),
+                .textureOnly = textureOnly,
             };
             m_vkGraphicsVkPipelines[key] = pipeline;
         }
@@ -377,9 +380,13 @@ bool CompositorVk::setUpGraphicsPipelines() {
     const std::vector<uint32_t> fragSpvBuff = kCompositorFragmentShader;
     const auto vertShaderMod = createShaderModule(m_vk, m_vkDevice, vertSpvBuff);
     const auto fragShaderMod = createShaderModule(m_vk, m_vkDevice, fragSpvBuff);
+    const std::vector<uint32_t> textureFragSpvBuff = kCompositorTextureFragmentShader;
+    const auto textureFragShaderMod = createShaderModule(m_vk, m_vkDevice, textureFragSpvBuff);
 
     // Setup the pipeline for all non-YCbCr formats (GfxstreamFormat::UNKNOWN):
     setUpGraphicsPipeline(vertShaderMod, fragShaderMod, GfxstreamFormat::UNKNOWN);
+    setUpGraphicsPipeline(vertShaderMod, textureFragShaderMod, GfxstreamFormat::UNKNOWN,
+                          /*textureOnly=*/true);
 
     // Setup the pipeline for all YCbCr formats:
     //
@@ -392,6 +399,7 @@ bool CompositorVk::setUpGraphicsPipelines() {
 
     m_vk.vkDestroyShaderModule(m_vkDevice, vertShaderMod, nullptr);
     m_vk.vkDestroyShaderModule(m_vkDevice, fragShaderMod, nullptr);
+    m_vk.vkDestroyShaderModule(m_vkDevice, textureFragShaderMod, nullptr);
 
     return true;
 }
@@ -1357,6 +1365,11 @@ void CompositorVk::buildCompositionVk(const CompositionRequestVk& compositionReq
             }
 
             graphicsPipelineKey.sampledImageFormat = sourceImage->imageFormat;
+            // The color transform is always identity here (b/420586022), so an opaque-alpha
+            // device layer of a non-YUV image is a plain texture read.
+            graphicsPipelineKey.textureOnly =
+                layer.props.composeMode == HWC2_COMPOSITION_DEVICE &&
+                layer.props.alpha == 1.0f && !graphicsPipelineKey.sampledImageFormat.IsYuv();
 
             descriptorSetContents.binding0.sampledImageId = sourceImage->id;
             descriptorSetContents.binding0.sampledImageView = sourceImage->imageView;

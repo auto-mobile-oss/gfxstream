@@ -21,3 +21,8 @@ python3 scripts/glsl-shader-to-spv.py \
     host/vulkan/compositor.frag \
     host/vulkan/compositor_fragment_shader.h \
     kCompositorFragmentShader
+
+python3 scripts/glsl-shader-to-spv.py \
+    host/vulkan/compositor_texture.frag \
+    host/vulkan/compositor_texture_fragment_shader.h \
+    kCompositorTextureFragmentShader

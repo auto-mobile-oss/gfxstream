@@ -48,7 +48,8 @@ if __name__ == "__main__":
     # Define the shaders relative to the base path
     shaders = [
         ("host/vulkan/compositor.vert", "host/vulkan/compositor_vertex_shader.h", "kCompositorVertexShader"),
-        ("host/vulkan/compositor.frag", "host/vulkan/compositor_fragment_shader.h", "kCompositorFragmentShader")
+        ("host/vulkan/compositor.frag", "host/vulkan/compositor_fragment_shader.h", "kCompositorFragmentShader"),
+        ("host/vulkan/compositor_texture.frag", "host/vulkan/compositor_texture_fragment_shader.h", "kCompositorTextureFragmentShader")
     ]
 
     # Convert them all
