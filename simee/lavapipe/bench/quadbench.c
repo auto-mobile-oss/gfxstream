@@ -9,11 +9,13 @@
 // Exit 3 when off_pixels is not 0.
 //
 //   quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N]
-//             [--dump OUT.rgba] [--bgra] [--fade] [--no-check] [--scaled]
+//             [--dump OUT.rgba] [--bgra] [--fade] [--push] [--no-check] [--scaled]
 //
 // --dump writes the last frame, width * height * 4 bytes in the target's channel order, to OUT.rgba,
 // to compare between drivers. --bgra makes the target B8G8R8A8_UNORM; the textures stay RGBA8.
 // --fade blends every layer by a constant alpha instead (use it with --no-check).
+// --push gives the fragment shader 8 floats of push constants, each a different k / 255 (PUSH below);
+// alpha is the last (use it with --no-check, for a fragment shader that ignores the textures).
 // --no-check leaves out max_diff and off_pixels, for a fragment shader that changes the colors.
 //
 // --scaled times and draws bilinear filtering: the layer is a texture of hash noise SCALE (0.73)
@@ -119,17 +121,18 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--dump OUT.rgba] [--bgra] [--fade] [--no-check] [--scaled]\n");
+                        "[--dump OUT.rgba] [--bgra] [--fade] [--push] [--no-check] [--scaled]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20;
     const char* dump = NULL;
-    int scaled = 0, bgra = 0, fade = 0, check = 1;
+    int scaled = 0, bgra = 0, fade = 0, push = 0, check = 1;
     for (int i = 3; i < argc; i += 2) {
         int flag = 1;
         if (!strcmp(argv[i], "--scaled")) scaled = 1;
         else if (!strcmp(argv[i], "--bgra")) bgra = 1;
         else if (!strcmp(argv[i], "--fade")) fade = 1;
+        else if (!strcmp(argv[i], "--push")) push = 1;
         else if (!strcmp(argv[i], "--no-check")) check = 0;
         else flag = 0;
         if (flag) {
@@ -303,8 +306,11 @@ int main(int argc, char** argv) {
     VkFramebuffer fb;
     CHECK(vkCreateFramebuffer(dev, &fci, NULL, &fb));
 
+    const float PUSH[8] = {230 / 255.f, 26 / 255.f, 128 / 255.f, 77 / 255.f, 51 / 255.f, 102 / 255.f, 153 / 255.f, 1};
+    const VkPushConstantRange push_range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof PUSH};
     VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
-                                       .pSetLayouts = &dsl};
+                                       .pSetLayouts = &dsl, .pushConstantRangeCount = push ? 1 : 0,
+                                       .pPushConstantRanges = &push_range};
     VkPipelineLayout layout;
     CHECK(vkCreatePipelineLayout(dev, &plci, NULL, &layout));
     VkPipelineShaderStageCreateInfo stages[2] = {
@@ -401,6 +407,7 @@ int main(int argc, char** argv) {
     vkCmdBindIndexBuffer(cb, ibuf, 0, VK_INDEX_TYPE_UINT16);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[0], 0, NULL);
+    if (push) vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof PUSH, PUSH);
     for (uint32_t l = 0; l < layers; l++) vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
     if (!scaled) {
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[1], 0, NULL);

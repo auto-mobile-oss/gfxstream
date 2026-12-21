@@ -1,0 +1,24 @@
+llvmpipe: check the interpolation of the linear path's texcoords
+
+lp_linear_check_variant() has to refuse texcoords without perspective, as the linear samplers
+multiply them by w. It looked up the interpolation of the input that has the sampler's number, not
+of the texcoord. A noperspective or flat texcoord in the second input was accepted, and read the
+wrong texels when w is not 1. Two textures that share the first input were refused for no reason.
+
+Tested by compiling small shaders with generate_variant() and comparing the linear path with the
+general path and with a reference that evaluates the NIR. Noperspective and flat texcoords in the
+second input, with w = 2, were wrong; now they take the general path. Two textures with one texcoord
+now take the linear path, and are within the rounding of the 8-bit product.
+
+--- a/src/gallium/drivers/llvmpipe/lp_linear.c
++++ b/src/gallium/drivers/llvmpipe/lp_linear.c
+@@ -343,7 +343,8 @@
+ 
+       /* XXX: Relax this once setup premultiplies by oow:
+        */
+-      if (info->base.input_interpolate[unit] != TGSI_INTERPOLATE_PERSPECTIVE) {
++      const unsigned coord = tex_info->coord[0].u.index;
++      if (info->base.input_interpolate[coord] != TGSI_INTERPOLATE_PERSPECTIVE) {
+          if (LP_DEBUG & DEBUG_LINEAR)
+             debug_printf(" -- samp[%d]: texcoord not perspective\n", i);
+          goto fail;

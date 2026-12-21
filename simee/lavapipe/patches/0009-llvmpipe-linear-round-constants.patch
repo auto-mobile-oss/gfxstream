@@ -1,0 +1,29 @@
+llvmpipe: round the linear path's constants
+
+lp_fs_linear_run() truncated uniforms to 8 bits, while constants in the shader and the general path
+round to nearest. Fills by a uniform color could be 1/255 darker than on the general path. NaN also
+passed the range check, and converting it to an integer is undefined.
+
+Use float_to_ubyte(), and refuse NaN.
+
+Tested by compiling small shaders with generate_variant() and comparing the linear path with the
+general path and with a reference that evaluates the NIR. 100 of 192 fills by a uniform were more
+than 0.5/255 from the exact color, up to 1/255; now none is.
+
+--- a/src/gallium/drivers/llvmpipe/lp_linear.c
++++ b/src/gallium/drivers/llvmpipe/lp_linear.c
+@@ -128,12 +128,12 @@
+ 
+    for (int i = 0; i < nr_consts; i++){
+       float val = state->jit_resources.constants[0].f[i];
+-      if (val < 0.0f || val > 1.0f) {
++      if (!(val >= 0.0f && val <= 1.0f)) {
+          if (LP_DEBUG & DEBUG_LINEAR2)
+             debug_printf("  -- const[%d] out of range %f\n", i, val);
+          goto fail;
+       }
+-      constants[i] = (uint8_t)(val * 255.0f);
++      constants[i] = float_to_ubyte(val);
+    }
+ 
+    struct lp_jit_linear_context jit;
