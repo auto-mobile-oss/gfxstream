@@ -47,7 +47,7 @@ jobs:
             clang-15 lld-15 llvm-15 libstdc++-11-dev cmake ninja-build pkg-config bison flex curl \
             python3 python3-mako python3-yaml python3-packaging libvulkan-dev vulkan-tools \
             libx11-xcb-dev libxcb1-dev libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev \
-            libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev
+            libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev patch
           if [ -e /dev/udmabuf ]; then sudo chmod 666 /dev/udmabuf; fi
 
       # LLVM takes most of the time. A release builds it again instead of trusting the cache.
@@ -86,6 +86,127 @@ jobs:
           name: lavapipe-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/lavapipe/dist/*
           if-no-files-found: error
+          retention-days: 30
+
+      # The driver before stripping, for the check job's backtraces (its symbol table only, no
+      # debug info). Releases have it in their -symbols tarballs.
+      - name: Upload symbols
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: lavapipe-symbols-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/lavapipe/symbols/libvulkan_lvp.so
+          if-no-files-found: error
+          retention-days: 7
+
+  # This build against the newest release on each arch, on the work simee's composition does:
+  # bench/run.sh (frame time and a pixel check of a full-screen composition) and bench/deqp.sh
+  # (dEQP-VK blit, filtering and clear groups; fails on a case the release passes and this fails).
+  check:
+    name: check (linux-${{ matrix.arch }})
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      BASE_TAG: lavapipe-26.2.8-2
+      CTS_TAG: vulkan-cts-1.4.7.2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build python3 git libvulkan-dev glslang-tools gdb
+
+      - name: This build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: lavapipe-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/new-dist
+
+      - name: This build's symbols
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: lavapipe-symbols-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/new-symbols
+
+      - name: Unpack this build and the release
+        id: unpack
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/new" "$RUNNER_TEMP/base"
+          tar -xzf "$(find "$RUNNER_TEMP/new-dist" -name "lavapipe-*-linux-$ARCH.tar.gz" | head -1)" -C "$RUNNER_TEMP/new" --strip-components=1
+          asset=$BASE_TAG-linux-$ARCH
+          gh release download "$BASE_TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP" --pattern "$asset.tar.gz" --pattern SHA256SUMS
+          (cd "$RUNNER_TEMP" && grep " $asset.tar.gz\$" SHA256SUMS | sha256sum --check)
+          tar -xzf "$RUNNER_TEMP/$asset.tar.gz" -C "$RUNNER_TEMP/base" --strip-components=1
+          cat "$RUNNER_TEMP/base/BUILD-INFO.json" "$RUNNER_TEMP/new/BUILD-INFO.json"
+
+      # When this fails the job is red, but the conformance steps still run: they need only the two
+      # unpacked builds.
+      - name: Composition benchmark
+        run: |
+          rc=0
+          simee/lavapipe/bench/run.sh "$RUNNER_TEMP/base" "$RUNNER_TEMP/new" "$RUNNER_TEMP/check/bench" || rc=$?
+          { echo "### Composition, linux-${{ matrix.arch }}: $BASE_TAG (base) against this build (new)"; echo; cat "$RUNNER_TEMP/check/bench/summary.md" || echo "No summary: see the log."; } >>"$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: deqp-vk from the cache
+        id: cts
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/cts
+          key: lavapipe-deqp-vk-v1-${{ matrix.arch }}-${{ env.CTS_TAG }}
+
+      - name: deqp-vk
+        id: deqp
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: simee/lavapipe/bench/deqp.sh build "$RUNNER_TEMP/cts"
+
+      - name: deqp-vk to the cache
+        if: ${{ !cancelled() && steps.deqp.outcome == 'success' && steps.cts.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/cts
+          key: ${{ steps.cts.outputs.cache-primary-key }}
+
+      - name: Conformance
+        if: ${{ !cancelled() && steps.deqp.outcome == 'success' }}
+        run: |
+          rc=0
+          simee/lavapipe/bench/deqp.sh run "$RUNNER_TEMP/cts" "$RUNNER_TEMP/base" "$RUNNER_TEMP/new" "$RUNNER_TEMP/check/deqp" \
+            "$RUNNER_TEMP/new-symbols/libvulkan_lvp.so" || rc=$?
+          { echo "### dEQP-VK, linux-${{ matrix.arch }}: $BASE_TAG (base) against this build (new)"; echo; cat "$RUNNER_TEMP/check/deqp/summary.md"; } >>"$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: lavapipe-check-linux-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/check/bench/*.jsonl
+            ${{ runner.temp }}/check/bench/*.md
+            ${{ runner.temp }}/check/deqp/*.tsv
+            ${{ runner.temp }}/check/deqp/*.md
+            ${{ runner.temp }}/check/deqp/*.log
+          if-no-files-found: ignore
           retention-days: 30
 
   release:

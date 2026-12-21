@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build lavapipe, Mesa's Vulkan driver for the CPU, for simee on Linux (simee#4157): what
-# libgfxstream_backend renders with on a host without a GPU. Mesa and LLVM are unmodified releases,
-# pinned in pins.env.
+# libgfxstream_backend renders with on a host without a GPU. Mesa and LLVM are releases pinned in
+# pins.env; Mesa gets the patches in patches/, in order (each says why), and nothing else.
 #
 #   simee/lavapipe/build.sh [--work DIR] [--jobs N] [--version V] [all|llvm|build|verify|package]
 #
@@ -129,6 +129,15 @@ build() {
   rm -rf "$work/src/mesa" "$work/build"
   mkdir -p "$work/src/mesa"
   tar -xf "$work/src/mesa.tar.xz" -C "$work/src/mesa" --strip-components=1
+  local sse2neon=https://raw.githubusercontent.com/DLTcollab/sse2neon/$SSE2NEON_COMMIT
+  fetch "$sse2neon/sse2neon.h" "$SSE2NEON_SHA256" "$work/src/sse2neon.h"
+  fetch "$sse2neon/LICENSE" "$SSE2NEON_LICENSE_SHA256" "$work/src/sse2neon-LICENSE"
+  cp "$work/src/sse2neon.h" "$work/src/mesa/src/util/sse2neon.h"
+  local p
+  for p in "$here"/patches/*.patch; do
+    say "Mesa: $(basename "$p")"
+    patch -d "$work/src/mesa" -p1 --forward --batch --quiet <"$p" || die "$(basename "$p") does not apply"
+  done
 
   # Only the two entry points the Vulkan loader and gfxstream look up, and the optional third: LLVM's
   # symbols must not meet those of another LLVM in the process (SwiftShader has one).
@@ -178,6 +187,7 @@ EOF
   cp "$work/src/mesa/docs/license.rst" "$out/licenses/mesa.rst"
   cp "$work/src/mesa/licenses/MIT" "$out/licenses/mesa-MIT.txt"
   cp "$work/llvm/LICENSE.TXT" "$out/licenses/llvm.txt"
+  cp "$work/src/sse2neon-LICENSE" "$out/licenses/sse2neon.txt"
   cp "$work"/src/mesa/subprojects/zlib-*/LICENSE "$out/licenses/zlib.txt"
   # libdrm has no license file: the notice is at the top of its sources.
   sed -n '1,/\*\//p' "$work"/src/mesa/subprojects/libdrm-*/xf86drm.c >"$out/licenses/libdrm.txt"
@@ -188,6 +198,8 @@ json.dump({
   "source": "https://github.com/auto-mobile-oss/gfxstream",
   "commit": "$(git -C "$src" rev-parse HEAD)",
   "mesa": {"version": "$MESA_VERSION", "url": "$MESA_URL", "sha256": "$MESA_SHA256"},
+  "mesa_patches": [$(cd "$here/patches" && for p in *.patch; do printf '{"name": "%s", "sha256": "%s"}, ' "$p" "$(sha256sum <"$p" | cut -d' ' -f1)"; done | sed 's/, $//')],
+  "sse2neon": {"version": "$SSE2NEON_VERSION", "commit": "$SSE2NEON_COMMIT", "sha256": "$SSE2NEON_SHA256"},
   "llvm": {"version": "$LLVM_VERSION", "url": "$LLVM_URL", "sha256": "$LLVM_SHA256"},
   "os": "linux", "arch": "$arch",
   "library": "lib64/vulkan/libvulkan_lvp.so",
