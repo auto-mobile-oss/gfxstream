@@ -13,11 +13,13 @@
 # tint.frag, which must take the general path in every build, on an RGBA8 and a BGRA8 target ("tint",
 # "tint-bgra"), and the texture shader blended by a constant alpha ("fade"). New and new-nolinear draw
 # two solid colors from push constants, at offset 16 ("push16", "push16-bgra") and as a vec3 ("push3",
-# "push3-bgra"); not base, whose linear path gets these wrong on x86_64. Writes OUT_DIR/results.jsonl
+# "push3-bgra"); not base, whose linear path gets these wrong on x86_64. New also draws the texture
+# and push16 shaders under an occlusion query that spans three render passes ("texture-query",
+# "push16-query"; OUT_DIR/queries.jsonl). Writes OUT_DIR/results.jsonl
 # (one line per timed run, with "build", "shader" and "round") and OUT_DIR/summary.md: the median over
 # rounds of each run's median frame time, NEW against BASE and NEW-NOLINEAR, and the frames
 # (OUT_DIR/SHADER-BUILD.rgba) byte by byte against a reference drawn by llvmpipe's general path: base,
-# or new-nolinear for the push constants. Exits non-zero when a run fails, a composed frame is wrong,
+# or new-nolinear for the push constants. Exits non-zero when a run fails, a composed frame or a query's count is wrong,
 # any byte is further from its reference than allowed (1 for texture, texture-bgra and fade, 2 for
 # scaled, 0 for the tints and the push constants), or NEW's texture or scaled time is above 0.7 x
 # NEW-NOLINEAR (it no longer takes the linear path). Needs cc, libvulkan-dev and glslangValidator.
@@ -90,6 +92,13 @@ for b in new new-nolinear; do
     echo "$b, $shader, untimed: $line"
   done
 done
+: >"$out/queries.jsonl"
+for shader in texture push16; do
+  args=("$out/$shader.spv" --frames 1 --warmup 0 --query)
+  [[ $shader != push16 ]] || args+=(--push --no-check)
+  quadbench new "$shader-query" "${args[@]}"
+  echo "${line%\}}, \"shader\": \"$shader\"}" | tee -a "$out/queries.jsonl"
+done
 diff_rc=0
 python3 -I - "$out/results.jsonl" "$out/summary.md" "$out" <<'EOF' || diff_rc=$?
 import json, statistics as st, sys
@@ -152,10 +161,14 @@ for name, shader in (("1:1", "texture"), ("scaled", "scaled")):
     slow |= not ok
     lines.append(f"{'' if ok else 'FAIL: '}The texture shader's {name} frame {'takes' if ok else 'does not take'} the linear path: "
                  f"new is {ratio:.2f} x new-nolinear, allowed 0.70.")
+lines += ["", "Occlusion query over three render passes, new build:", ""]
+for q in map(json.loads, open(f"{sys.argv[3]}/queries.jsonl")):
+    ok = q["samples"] == q["samples_want"]
+    lines.append(f"- {'' if ok else 'FAIL: '}{q['shader']}: {q['samples']} samples, expected {q['samples_want']}")
 open(sys.argv[2], "w").write("\n".join(lines) + "\n")
 print("\n".join(lines))
 sys.exit(4 if over or slow else 0)
 EOF
 ((diff_rc == 0 || diff_rc == 4)) || { echo "summary failed ($diff_rc)" >&2; exit 1; }
-((failed == 0)) || { echo "a composed frame did not match its layers: see off_pixels in the lines above" >&2; exit 1; }
+((failed == 0)) || { echo "a composed frame did not match its layers, or a query miscounted: see off_pixels and samples in the lines above" >&2; exit 1; }
 ((diff_rc == 0)) || { echo "a frame is too far from the general path's, or the linear path is not used: see summary.md" >&2; exit 1; }

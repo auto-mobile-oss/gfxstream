@@ -27,6 +27,8 @@ CASE_GROUPS=(
   'dEQP-VK.pipeline.monolithic.image.suballocation.sampling_type.combined.view_type.2d.format.b8g8r8a8_unorm.*'
   'dEQP-VK.pipeline.monolithic.push_constant.graphics_pipeline.*'
   'dEQP-VK.pipeline.monolithic.blend.format.r8g8b8a8_unorm.states.*'
+  'dEQP-VK.query_pool.occlusion_query.*'
+  'dEQP-VK.query_pool.statistics_query.fragment_shader_invocations.*'
   'dEQP-VK.api.image_clearing.core.clear_color_image.2d.optimal.single_layer.r8g8b8a8_unorm*'
   'dEQP-VK.renderpasses.renderpass1.suballocation.simple.*'
   'dEQP-VK.renderpasses.renderpass2.suballocation.simple.*'
