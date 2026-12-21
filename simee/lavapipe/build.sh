@@ -144,7 +144,9 @@ llvm-config = '$work/llvm/bin/llvm-config'
 glslangValidator = '$work/glslang/bin/glslangValidator'
 EOF
   # libdrm turns dma-bufs on (the SDK's lavapipe is built without it) and zlib the shader cache. Both
-  # come from Mesa's own pins and are linked in. No window system: simee reads the frames back.
+  # come from Mesa's own pins and are linked in. X11, though simee reads the frames back: simee asks
+  # gfxstream for a native Vulkan swapchain, and gfxstream then needs VK_KHR_xcb_surface (simee#4157).
+  # The xcb libraries stay shared, so the driver uses the same copy as the process that owns a window.
   # Mesa only lets libdrm fall back to its wrap when its own allow-fallback-for names it.
   # No --exclude-libs: the entry points come from an archive (liblavapipe_st), and the version
   # script's `local: *` already hides LLVM's symbols.
@@ -153,7 +155,7 @@ EOF
     --native-file "$work/native.ini" --force-fallback-for=libdrm,zlib -Dallow-fallback-for=libdrm \
     -Dbuildtype=release -Db_ndebug=true -Dlibdrm:default_library=static -Dzlib:default_library=static \
     "-Dc_args=$prefix_map" "-Dcpp_args=$prefix_map" "-Dc_link_args=$link" "-Dcpp_link_args=$link" \
-    -Dvulkan-drivers=swrast -Dgallium-drivers=llvmpipe -Dvulkan-manifest-per-architecture=false -Dplatforms= -Dvulkan-layers= -Dvideo-codecs= \
+    -Dvulkan-drivers=swrast -Dgallium-drivers=llvmpipe -Dvulkan-manifest-per-architecture=false -Dplatforms=x11 -Dxlib-lease=disabled -Dvulkan-layers= -Dvideo-codecs= \
     -Dllvm=enabled -Dshared-llvm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
     -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dglvnd=disabled -Dgallium-va=disabled \
     -Dshader-cache=enabled -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled -Dspirv-tools=disabled \
@@ -211,7 +213,9 @@ verify() {
   done
   needed=$(readelf -d "$lib" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
   say "needs: $(tr '\n' ' ' <<<"$needed")"
-  needed=$(grep -Ev '^(libstdc\+\+\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libc\.so\.6|ld-linux-.*\.so\.[0-9]+|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1)$' <<<"$needed" || true)
+  # Beyond the C and C++ runtimes, only the X client libraries any X11 desktop has.
+  needed=$(grep -Ev '^(libstdc\+\+\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libc\.so\.6|ld-linux-.*\.so\.[0-9]+|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1)$' <<<"$needed" |
+    grep -Ev '^(libX11\.so\.6|libX11-xcb\.so\.1|libxcb(-(dri3|present|randr|shm|sync|xfixes))?\.so\.[01]|libxshmfence\.so\.1)$' || true)
   [[ -z $needed ]] || die "needs libraries a host may lack: $needed"
   # Ubuntu 22.04's floor: glibc 2.35, libstdc++ 3.4.30 (GCC 12).
   local prefix max too_new
@@ -229,6 +233,10 @@ verify() {
   grep -m1 driverInfo <<<"$info" >&2
   grep -q "Mesa $MESA_VERSION (LLVM $LLVM_VERSION)" <<<"$info" || die "not the driver that was built"
   grep -q VK_EXT_external_memory_dma_buf <<<"$info" || die "no dma-bufs"
+  # gfxstream's native swapchain asks for these when it creates its instance.
+  for name in VK_KHR_surface VK_KHR_xcb_surface; do
+    grep -q "$name " <<<"$info" || die "no $name"
+  done
   # Exporting them needs /dev/udmabuf, and the driver offers format modifiers only when it can.
   if [[ -r /dev/udmabuf && -w /dev/udmabuf ]]; then
     grep -q VK_EXT_image_drm_format_modifier <<<"$info" || die "can't export dma-bufs"
