@@ -45,7 +45,9 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends \
             clang-15 lld-15 llvm-15 libstdc++-11-dev cmake ninja-build pkg-config bison flex curl \
-            python3 python3-mako python3-yaml python3-packaging libvulkan-dev vulkan-tools
+            python3 python3-mako python3-yaml python3-packaging libvulkan-dev vulkan-tools \
+            libx11-xcb-dev libxcb1-dev libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev \
+            libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev
           if [ -e /dev/udmabuf ]; then sudo chmod 666 /dev/udmabuf; fi
 
       # LLVM takes most of the time. A release builds it again instead of trusting the cache.
