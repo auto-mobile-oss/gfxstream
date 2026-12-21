@@ -110,11 +110,13 @@ struct CompositorVkBase : public vk_util::MultiCrtp<CompositorVkBase,         //
         GfxstreamFormat renderTargetFormat;
         YuvOrDefaultGfxstreamFormat sampledImageFormat;
         bool screenBlend;
+        // The pipeline with the texture-only fragment shader, for an opaque-alpha device layer.
+        bool textureOnly = false;
 
         bool operator==(const GraphicsPipelineKey& other) const {
             return renderTargetFormat == other.renderTargetFormat &&
                    sampledImageFormat == other.sampledImageFormat &&
-                   screenBlend == other.screenBlend;
+                   screenBlend == other.screenBlend && textureOnly == other.textureOnly;
         }
     };
     struct GraphicsPipelineHash {
@@ -336,7 +338,7 @@ class CompositorVk : protected CompositorVkBase, public Compositor {
     bool setUpRenderPasses();
     bool setUpGraphicsPipeline(const VkShaderModule vertShaderMod,
                                const VkShaderModule fragShaderMod,
-                               const GfxstreamFormat samplerFormat);
+                               const GfxstreamFormat samplerFormat, bool textureOnly = false);
     bool setUpGraphicsPipelines();
     bool setUpVertexBuffers();
     bool setUpDescriptorSets();

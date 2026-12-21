@@ -98,6 +98,7 @@ cc_library(
         "buffer_vk.h",
         "color_buffer_vk.h",
         "compositor_fragment_shader.h",
+        "compositor_texture_fragment_shader.h",
         "compositor_vertex_shader.h",
         "compositor_vk.h",
         "debug_utils_helper.h",
