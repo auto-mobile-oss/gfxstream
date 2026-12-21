@@ -9,10 +9,11 @@
 // Exit 3 when off_pixels is not 0.
 //
 //   quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N]
-//             [--dump OUT.rgba] [--bgra] [--no-check] [--scaled]
+//             [--dump OUT.rgba] [--bgra] [--fade] [--no-check] [--scaled]
 //
 // --dump writes the last frame, width * height * 4 bytes in the target's channel order, to OUT.rgba,
 // to compare between drivers. --bgra makes the target B8G8R8A8_UNORM; the textures stay RGBA8.
+// --fade blends every layer by a constant alpha instead (use it with --no-check).
 // --no-check leaves out max_diff and off_pixels, for a fragment shader that changes the colors.
 //
 // --scaled times and draws bilinear filtering: the layer is a texture of hash noise SCALE (0.73)
@@ -118,16 +119,17 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--dump OUT.rgba] [--bgra] [--no-check] [--scaled]\n");
+                        "[--dump OUT.rgba] [--bgra] [--fade] [--no-check] [--scaled]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20;
     const char* dump = NULL;
-    int scaled = 0, bgra = 0, check = 1;
+    int scaled = 0, bgra = 0, fade = 0, check = 1;
     for (int i = 3; i < argc; i += 2) {
         int flag = 1;
         if (!strcmp(argv[i], "--scaled")) scaled = 1;
         else if (!strcmp(argv[i], "--bgra")) bgra = 1;
+        else if (!strcmp(argv[i], "--fade")) fade = 1;
         else if (!strcmp(argv[i], "--no-check")) check = 0;
         else flag = 0;
         if (flag) {
@@ -333,8 +335,13 @@ int main(int argc, char** argv) {
         .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .colorBlendOp = VK_BLEND_OP_ADD,
         .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
         .alphaBlendOp = VK_BLEND_OP_ADD, .colorWriteMask = 0xf};
+    if (fade) {
+        blend.srcColorBlendFactor = blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        blend.dstColorBlendFactor = blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+    }
     VkPipelineColorBlendStateCreateInfo cbs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-                                               .attachmentCount = 1, .pAttachments = &blend};
+                                               .attachmentCount = 1, .pAttachments = &blend,
+                                               .blendConstants = {0.2f, 0.4f, 0.6f, 0.8f}};
     VkGraphicsPipelineCreateInfo gpci = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
                                          .pStages = stages, .pVertexInputState = &vis, .pInputAssemblyState = &ias,
                                          .pViewportState = &vps, .pRasterizationState = &rs, .pMultisampleState = &ms,

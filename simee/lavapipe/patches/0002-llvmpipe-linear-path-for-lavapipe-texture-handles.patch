@@ -11,7 +11,11 @@ texcoord, the texel written unmodified to the only output, a vec4, and nothing e
 is the fetched row, blended; it does not go through lp_bld_nir_aos.c, which gets some other shapes
 wrong. On each draw setup reads the bound descriptors (under lavapipe's queue lock) into the
 rasterizer state. Other shaders with handles take the general path as before, and so do copies with
-other sampler or image state, and LINEAR that is not axis aligned or scales a 1-texel-wide texture.
+other sampler or image state, blend constants, alpha to coverage or alpha to one, and LINEAR that is
+not axis aligned or scales a 1-texel-wide texture.
+
+On aarch64 these copies are all that takes the linear path. Upstream runs nothing on it there, and
+its compiler gets some untextured shaders wrong too.
 
 The linear path's bilinear filter truncates its weights and both of its lerps, up to 4/255 from the
 general path. These draws get their own filter, which does the general path's arithmetic: coordinates
@@ -662,6 +666,64 @@ uninitialized padding.
  
           if (!lp_scene_add_frag_shader_reference(scene,
                                                   setup->fs.current.variant)) {
+--- a/src/gallium/drivers/llvmpipe/lp_state_fs.c
++++ b/src/gallium/drivers/llvmpipe/lp_state_fs.c
+@@ -59,6 +59,7 @@
+ 
+ #include <limits.h>
+ #include "pipe/p_defines.h"
++#include "util/detect.h"
+ #include "util/u_inlines.h"
+ #include "util/u_memory.h"
+ #include "util/u_pointer.h"
+@@ -3826,6 +3827,23 @@
+    _mesa_blake3_final(&ctx, ir_blake3_cache_key);
+ 
+    blob_finish(&blob);
++}
++
++static bool
++blend_uses_constants(const struct pipe_rt_blend_state *rt)
++{
++   const unsigned factors[] = {
++      rt->rgb_src_factor, rt->rgb_dst_factor,
++      rt->alpha_src_factor, rt->alpha_dst_factor,
++   };
++
++   for (unsigned i = 0; rt->blend_enable && i < ARRAY_SIZE(factors); i++) {
++      const unsigned factor = factors[i] & ~PIPE_BLENDFACTOR_INVERT_BIT;
++      if (factor == PIPE_BLENDFACTOR_CONST_COLOR ||
++          factor == PIPE_BLENDFACTOR_CONST_ALPHA)
++         return true;
++   }
++   return false;
+ }
+ 
+ 
+@@ -3960,11 +3978,23 @@
+          variant->blit = 1;
+       }
+    }
++
++   /* The linear path ignores alpha to coverage and alpha to one, and packs
++    * the blend constants wrongly for RGBA targets: a lavapipe texture copy
++    * with any of those takes the general path.  On aarch64, where nothing
++    * took the linear path before, only those copies do.
++    */
++   const bool linear_shader = shader->is_handle_copy ?
++         !key->blend.alpha_to_coverage &&
++         !key->blend.alpha_to_one &&
++         !blend_uses_constants(&key->blend.rt[0]) :
++         !DETECT_ARCH_AARCH64;
+ 
+    /* Determine whether this shader + pipeline state is a candidate for
+     * the linear path.
+     */
+    const bool linear_pipeline =
++         linear_shader &&
+          !key->stencil[0].enabled &&
+          !key->depth.enabled &&
+          !key->depth.depth_bounds_test &&
 --- a/src/gallium/drivers/llvmpipe/lp_state_fs.h
 +++ b/src/gallium/drivers/llvmpipe/lp_state_fs.h
 @@ -175,6 +175,13 @@
