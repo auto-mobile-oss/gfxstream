@@ -1,28 +1,29 @@
-llvmpipe: linear path for lavapipe textures at fixed descriptor locations
+llvmpipe: linear path for lavapipe shaders that only copy a texture
 
 lavapipe passes every texture as a bindless handle (a descriptor's address in a descriptor set), and
 llvmpipe's analysis turned down every handle, so no textured lavapipe draw reached the linear
-rasterizer's fast path on any arch. This accepts texture and sampler handles at a constant set and
-offset (a plain combined image sampler). The analysis and the linear code generator work on a copy
-of the shader without the handles, and on each draw setup reads the bound descriptors (under
-lavapipe's queue lock) into the rasterizer state. Draws the new code does not cover take the general
-path: other sampler or image state, LINEAR that is not axis aligned or scales a 1-texel-wide
-texture, and shaders with handles that read push constants, because the linear path's code for those
-reads the wrong ones.
+rasterizer's fast path on any arch. This accepts one shader, a plain copy:
+
+    outColor = texture(texSampler, fragTexCoord);
+
+with one combined image sampler at a constant set and offset, a vec2 input used directly as the
+texcoord, the texel written unmodified to the only output, a vec4, and nothing else. Its linear code
+is the fetched row, blended; it does not go through lp_bld_nir_aos.c, which gets some other shapes
+wrong. On each draw setup reads the bound descriptors (under lavapipe's queue lock) into the
+rasterizer state. Other shaders with handles take the general path as before, and so do copies with
+other sampler or image state, and LINEAR that is not axis aligned or scales a 1-texel-wide texture.
 
 The linear path's bilinear filter truncates its weights and both of its lerps, up to 4/255 from the
-general path. Draws with handles get their own filter, which does the general path's arithmetic:
-coordinates interpolated in float and rounded to 1/256 texel, then two 8-bit lerps that round to
-nearest. For them LINEAR becomes an unscaled copy only where every weight rounds to 0, not within
-1/128 texel of it. NEAREST uses the same functions as before. They step in 16.16 fixed point, so a
-sample on the boundary of two texels can take the other one, within the precision Vulkan allows.
+general path. These draws get their own filter, which does the general path's arithmetic: coordinates
+interpolated in float and rounded to 1/256 texel, then two 8-bit lerps that round to nearest. For
+them LINEAR becomes an unscaled copy only where every weight rounds to 0, not within 1/128 texel of
+it. NEAREST uses the same functions as before. They step in 16.16 fixed point, so a sample on the
+boundary of two texels can take the other one, within the precision Vulkan allows.
 
 Shaders without handles (GL) are analysed and run as before, with the same output, except that a
-rectangle with NaN texture coordinates now goes to the general path. The rasterizer state stored in
-a scene is now a byte copy of the current one, so the check that reuses it compares no uninitialized
-padding. The variant check skips a texture with no sampler in the variant key: a lavapipe shader
-that fails the analysis after a texture leaves that texture recorded, and lavapipe keys have no
-samplers.
+rectangle whose texture coordinates are NaN now goes to the general path. The rasterizer state stored
+in a scene is now a byte copy of the current one, so the check that reuses it compares no
+uninitialized padding.
 
 --- a/src/gallium/drivers/llvmpipe/lp_linear.c
 +++ b/src/gallium/drivers/llvmpipe/lp_linear.c
@@ -30,11 +31,11 @@ samplers.
     bool rgba_order = (key->cbuf_format[0] == PIPE_FORMAT_R8G8B8A8_UNORM ||
                        key->cbuf_format[0] == PIPE_FORMAT_R8G8B8X8_UNORM);
     uint8_t constants[LP_MAX_LINEAR_CONSTANTS * 4];
-+   const bool handles = variant->shader->num_linear_handles != 0;
++   const bool handles = variant->shader->is_handle_copy;
  
     LP_DBG(DEBUG_RAST, "%s\n", __func__);
  
-+   if (handles && !state->linear_handles_ok) {
++   if (handles && !state->linear.ok) {
 +      if (LP_DEBUG & DEBUG_LINEAR2)
 +         debug_printf("  -- texture handles not linear\n");
 +      goto fail;
@@ -47,8 +48,8 @@ samplers.
      */
     int nr_consts = state->jit_resources.constants[0].num_elements;
  
-+   /* Shaders with texture handles read none, but lavapipe can leave another
-+    * pipeline's push constants bound.
++   /* A copy reads none, but lavapipe can leave another pipeline's push
++    * constants bound.
 +    */
 +   if (handles)
 +      nr_consts = 0;
@@ -60,9 +61,9 @@ samplers.
        //                       TGSI_INTERPOLATE_PERSPECTIVE);
  
        if (!lp_linear_init_sampler(&samp[i], tex_info,
-+                  handles ? &state->linear_samp[i] :
++                  handles ? &state->linear.samp :
                    lp_fs_variant_key_sampler_idx(&variant->key, samp_unit),
-+                  handles ? &state->linear_tex[i] :
++                  handles ? &state->linear.tex :
                    &state->jit_resources.textures[tex_unit],
 -                  x, y, width, height, a0, dadx, dady, rgba_order)) {
 +                  x, y, width, height, a0, dadx, dady, rgba_order,
@@ -70,33 +71,19 @@ samplers.
           if (LP_DEBUG & DEBUG_LINEAR2)
              debug_printf("  -- init_sampler(%d) failed\n", i);
           goto fail;
-@@ -318,15 +334,24 @@
+@@ -310,9 +326,10 @@
+     * variant?
+     */
  
-       /* XXX: Relax this once setup premultiplies by oow:
-        */
--      if (info->base.input_interpolate[unit] != TGSI_INTERPOLATE_PERSPECTIVE) {
-+      if (info->base.input_interpolate[shader->num_linear_handles ?
-+                                       tex_info->coord[0].u.index : unit] !=
-+          TGSI_INTERPOLATE_PERSPECTIVE) {
-          if (LP_DEBUG & DEBUG_LINEAR)
-             debug_printf(" -- samp[%d]: texcoord not perspective\n", i);
-          goto fail;
-       }
+-   /* Check static sampler state.
++   /* Check static sampler state.  (For texture handles the analysis checked
++    * the texcoord, and setup checks the sampler on every draw.)
+     */
+-   for (unsigned i = 0; i < info->num_texs; i++) {
++   for (unsigned i = 0; !shader->is_handle_copy && i < info->num_texs; i++) {
+       const struct lp_tgsi_texture_info *tex_info = &info->tex[i];
+       const unsigned unit = tex_info->sampler_unit;
  
-+      /* Setup checks the samplers of texture handles, on every draw. */
-+      if (shader->num_linear_handles)
-+         continue;
-+
-+      /* No key sampler: a lavapipe shader that failed the analysis after it
-+       * recorded a tex.  Shaders of every kind get here.
-+       */
-       struct lp_sampler_static_state *samp =
-          lp_fs_variant_key_sampler_idx(key, unit);
--      if (!lp_linear_check_sampler(samp, tex_info)) {
-+      if (!samp || !lp_linear_check_sampler(samp, tex_info)) {
-          if (LP_DEBUG & DEBUG_LINEAR)
-             debug_printf(" -- samp[%d]: check_sampler failed\n", i);
-          goto fail;
 --- a/src/gallium/drivers/llvmpipe/lp_linear_priv.h
 +++ b/src/gallium/drivers/llvmpipe/lp_linear_priv.h
 @@ -12,6 +12,14 @@
@@ -493,17 +480,19 @@ samplers.
  #include "lp_jit.h"
  
  
-@@ -102,6 +103,13 @@
+@@ -102,6 +103,15 @@
      * the tile color/z/stencil data somehow
       */
     struct lp_fragment_shader_variant *variant;
 +
-+   /* What setup read from the descriptors of a shader with texture handles
-+    * (num_linear_handles), if the linear path can sample it.
++   /* The texture of an is_handle_copy shader, and whether the linear path
++    * can sample it.
 +    */
-+   struct lp_jit_texture linear_tex[LP_MAX_LINEAR_TEXTURES];
-+   struct lp_sampler_static_state linear_samp[LP_MAX_LINEAR_TEXTURES];
-+   bool linear_handles_ok;
++   struct lp_linear_texture {
++      struct lp_jit_texture tex;
++      struct lp_sampler_static_state samp;
++      bool ok;
++   } linear;
  };
  
  
@@ -518,7 +507,7 @@ samplers.
  #include "frontend/sw_winsys.h"
  
  #include "draw/draw_context.h"
-@@ -1039,9 +1041,148 @@
+@@ -1039,9 +1041,126 @@
     }
  
     return LP_UNREFERENCED;
@@ -526,7 +515,7 @@ samplers.
 +
 +
 +/*
-+ * Return a descriptor of a texture handle shader, or NULL if it is not
++ * Return a descriptor of a texture copy shader, or NULL if it is not
 + * entirely inside the bound buffer or is misaligned.
 + */
 +static const void *
@@ -559,19 +548,51 @@ samplers.
  
  
 +/*
-+ * On top of lp_linear_check_sampler(), reject what the linear samplers
-+ * ignore but the general path honours: they sample one 2D level and layer
-+ * of plain 32-bit texels, clamped to the edge.  (Scaled NEAREST can still
-+ * take the other texel at an exact boundary, which Vulkan's precision allows.)
++ * Copy what the linear samplers need from the descriptors of a texture copy
++ * shader.  Returns false if they can't sample like the general path.
 + */
 +static bool
-+linear_handle_state_ok(const struct lp_sampler_static_state *samp,
-+                       const struct lp_tgsi_texture_info *tex)
++read_linear_texture(const struct lp_setup_context *setup,
++                    const struct lp_fragment_shader *shader,
++                    struct lp_linear_texture *linear)
 +{
-+   const struct lp_static_texture_state *texture = &samp->texture_state;
-+   const struct lp_static_sampler_state *sampler = &samp->sampler_state;
++   const struct lp_sampler_matrix *matrix =
++      &llvmpipe_context(setup->pipe)->sampler_matrix;
++   const struct lp_image_descriptor *image =
++      linear_handle_desc(setup, &shader->linear_tex, sizeof *image);
++   const struct lp_sampler_descriptor *desc =
++      linear_handle_desc(setup, &shader->linear_samp, sizeof *desc);
++   if (!image || !desc)
++      return false;
 +
-+   return lp_linear_check_sampler(samp, tex) &&
++   const struct lp_texture_functions *functions = image->functions;
++   if (!functions || !functions->sampled ||
++       !image->texture.base || image->texture.residency ||
++       image->texture.base_offset ||
++       desc->sampler_index >= matrix->sampler_count)
++      return false;
++
++   /* memcpy, not assignment, so the padding the memcmps in the caller and
++    * in try_update_scene_state() see is stable.
++    */
++   struct lp_jit_texture *tex = &linear->tex;
++   memcpy(tex, &functions->state.dynamic_state, sizeof *tex);
++   tex->base = image->texture.base;
++   struct lp_static_texture_state *texture = &linear->samp.texture_state;
++   memcpy(texture, &functions->state.static_state, sizeof *texture);
++   struct lp_static_sampler_state *sampler = &linear->samp.sampler_state;
++   memcpy(sampler, &matrix->samplers[desc->sampler_index], sizeof *sampler);
++
++   /* On top of lp_linear_check_sampler(), reject what the linear samplers
++    * ignore but the general path honours: they sample one 2D level and layer,
++    * at the start of the image, of plain 32-bit texels, clamped to the edge.
++    * (Scaled NEAREST can still take the other texel at an exact boundary,
++    * which Vulkan's precision allows.)
++    */
++   return tex->first_level == 0 && tex->last_level == 0 &&
++          tex->mip_offsets[0] == 0 && tex->depth == 1 &&
++          tex->width && tex->height && tex->row_stride[0] &&
++          lp_linear_check_sampler(&linear->samp, &shader->info.tex[0]) &&
 +          (texture->res_target == PIPE_TEXTURE_2D ||
 +           texture->res_target == PIPE_TEXTURE_2D_ARRAY) &&
 +          texture->level_zero_only &&
@@ -585,80 +606,26 @@ samplers.
 +
 +
 +/*
-+ * Copy what the linear samplers need from the descriptors of a texture
-+ * handle shader into the rasterizer state, or clear linear_handles_ok to
-+ * send the draw to the general path.  On every draw, as descriptors can
-+ * change without being bound again, and not on the raster threads: lavapipe
-+ * draws under its queue lock, which also guards the sampler matrix.
++ * Put the texture of a texture copy shader into the rasterizer state.  On
++ * every draw, as descriptors can change without being bound again, and not on
++ * the raster threads: lavapipe draws under its queue lock, which also guards
++ * the sampler matrix.
 + */
 +static void
-+lp_setup_resolve_linear_handles(struct lp_setup_context *setup)
++lp_setup_update_linear_texture(struct lp_setup_context *setup)
 +{
 +   struct lp_rast_state *cur = &setup->fs.current;
 +   const struct lp_fragment_shader_variant *variant = cur->variant;
 +
-+   if (!variant || !variant->jit_linear ||
-+       !variant->shader->num_linear_handles)
++   if (!variant || !variant->jit_linear || !variant->shader->is_handle_copy)
 +      return;
 +
-+   const struct lp_fragment_shader *shader = variant->shader;
-+   const struct lp_sampler_matrix *matrix =
-+      &llvmpipe_context(setup->pipe)->sampler_matrix;
-+   struct lp_jit_texture tex[LP_MAX_LINEAR_TEXTURES];
-+   struct lp_sampler_static_state samp[LP_MAX_LINEAR_TEXTURES];
-+   memset(tex, 0, sizeof tex);
-+   memset(samp, 0, sizeof samp);
++   struct lp_linear_texture linear;
++   memset(&linear, 0, sizeof linear);
++   linear.ok = read_linear_texture(setup, variant->shader, &linear);
 +
-+   bool ok = shader->num_linear_handles <= LP_MAX_LINEAR_TEXTURES;
-+
-+   for (unsigned i = 0; ok && i < shader->num_linear_handles; i++) {
-+      const struct lp_image_descriptor *image =
-+         linear_handle_desc(setup, &shader->linear_tex[i], sizeof *image);
-+      const struct lp_sampler_descriptor *sampler =
-+         linear_handle_desc(setup, &shader->linear_samp[i], sizeof *sampler);
-+      if (!image || !sampler) {
-+         ok = false;
-+         break;
-+      }
-+
-+      const struct lp_texture_functions *functions = image->functions;
-+      if (!functions || !functions->sampled ||
-+          !image->texture.base || image->texture.residency ||
-+          image->texture.base_offset ||
-+          sampler->sampler_index >= matrix->sampler_count) {
-+         ok = false;
-+         break;
-+      }
-+
-+      /* memcpy, not assignment, so the padding the memcmps below and in
-+       * try_update_scene_state() see is stable.
-+       */
-+      memcpy(&tex[i], &functions->state.dynamic_state, sizeof tex[i]);
-+      tex[i].base = image->texture.base;
-+      memcpy(&samp[i].texture_state, &functions->state.static_state,
-+             sizeof samp[i].texture_state);
-+      memcpy(&samp[i].sampler_state,
-+             &matrix->samplers[sampler->sampler_index],
-+             sizeof samp[i].sampler_state);
-+
-+      /* One level, one layer, at the start of the image. */
-+      ok = tex[i].first_level == 0 && tex[i].last_level == 0 &&
-+           tex[i].mip_offsets[0] == 0 && tex[i].depth == 1 &&
-+           tex[i].width && tex[i].height && tex[i].row_stride[0] &&
-+           linear_handle_state_ok(&samp[i], &shader->info.tex[i]);
-+   }
-+
-+   if (!ok) {
-+      memset(tex, 0, sizeof tex);
-+      memset(samp, 0, sizeof samp);
-+   }
-+
-+   if (ok != cur->linear_handles_ok ||
-+       memcmp(tex, cur->linear_tex, sizeof tex) != 0 ||
-+       memcmp(samp, cur->linear_samp, sizeof samp) != 0) {
-+      memcpy(cur->linear_tex, tex, sizeof tex);
-+      memcpy(cur->linear_samp, samp, sizeof samp);
-+      cur->linear_handles_ok = ok;
++   if (memcmp(&linear, &cur->linear, sizeof linear) != 0) {
++      memcpy(&cur->linear, &linear, sizeof linear);
 +      setup->dirty |= LP_SETUP_NEW_FS;
 +   }
 +}
@@ -667,16 +634,16 @@ samplers.
  /**
   * Called by vbuf code when we're about to draw something.
   *
-@@ -1139,6 +1280,8 @@
+@@ -1139,6 +1258,8 @@
        }
     }
  
-+   lp_setup_resolve_linear_handles(setup);
++   lp_setup_update_linear_texture(setup);
 +
     if (setup->dirty & LP_SETUP_NEW_SSBOS) {
        for (unsigned i = 0; i < ARRAY_SIZE(setup->ssbos); ++i) {
           lp_jit_buffer_from_pipe(&setup->fs.current.jit_resources.ssbos[i],
-@@ -1163,14 +1306,10 @@
+@@ -1163,14 +1284,10 @@
              return false;
           }
  
@@ -711,46 +678,27 @@ samplers.
  /** Subclass of pipe_shader_state */
  struct lp_fragment_shader
  {
-@@ -186,6 +193,20 @@
+@@ -186,6 +193,14 @@
     /* Analysis results */
     enum lp_fs_kind kind;
  
 +   /*
-+    * Linear shaders whose textures are bindless handles (lavapipe): the
-+    * image and sampler descriptor of each tex instruction, read on every
-+    * draw by lp_setup.c.  num_linear_handles is 0 for every other shader.
++    * A linear shader that only copies a texture passed as bindless handles
++    * (lavapipe), and its image and sampler descriptors, which lp_setup.c
++    * reads on every draw.
 +    */
-+   unsigned num_linear_handles;
-+   struct lp_linear_handle linear_tex[LP_MAX_LINEAR_TEXTURES];
-+   struct lp_linear_handle linear_samp[LP_MAX_LINEAR_TEXTURES];
-+
-+   /* What the linear path compiles: base.ir.nir, or a child of it without
-+    * the handles.
-+    */
-+   struct nir_shader *linear_nir;
++   bool is_handle_copy;
++   struct lp_linear_handle linear_tex, linear_samp;
 +
     struct util_shader_variant_list variants;
  
     struct draw_fragment_shader *draw_data;
 --- a/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
 +++ b/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
-@@ -31,6 +31,7 @@
- #include "lp_debug.h"
- #include "lp_state.h"
- #include "nir.h"
-+#include "nir_builder.h"
+@@ -383,12 +383,163 @@
+ 
  
  /*
-  * Check if the given nir_src comes directly from a FS input.
-@@ -378,24 +379,130 @@
-          return false;
-    }
-    info->num_texs = num_tex;
-+   return true;
-+}
-+
-+
-+/*
 + * A lavapipe texture or sampler handle is the address of a descriptor in a
 + * descriptor set, which is bound as constant buffer set + 1.  Match a handle
 + * whose place is fixed at compile time:
@@ -764,13 +712,8 @@ samplers.
 +
 +   handle->offset = 0;
 +   if (nir_scalar_is_alu(base) && nir_scalar_alu_op(base) == nir_op_iadd) {
-+      nir_scalar offset = nir_scalar_chase_alu_src(base, 1);
++      const nir_scalar offset = nir_scalar_chase_alu_src(base, 1);
 +      base = nir_scalar_chase_alu_src(base, 0);
-+      if (!nir_scalar_is_intrinsic(base))
-+         SWAP(base, offset);
-+      if (nir_scalar_is_alu(offset) &&
-+          nir_scalar_alu_op(offset) == nir_op_u2u64)
-+         offset = nir_scalar_chase_alu_src(offset, 0);
 +      if (!nir_scalar_is_const(offset) ||
 +          nir_scalar_as_uint(offset) > UINT32_MAX)
 +         return false;
@@ -786,61 +729,116 @@ samplers.
 +       nir_src_as_uint(set1) >= LP_MAX_TGSI_CONST_BUFFERS)
 +      return false;
 +   handle->set1 = nir_src_as_uint(set1);
-    return true;
- }
- 
- 
- /*
-+ * Turn a lavapipe shader into the form GL shaders have, which the analysis
-+ * and the code generator understand: replace each texture and sampler handle
-+ * by the number of the tex instruction, noting in fs where the descriptors
-+ * are, and each vector texcoord by a vec2 of its components.  Returns the
-+ * number of textures, or 0 if there are no handles or they can't be linear.
-+ */
-+static unsigned
-+strip_texture_handles(nir_shader *nir, struct lp_fragment_shader *fs)
++   return true;
++}
++
++
++/* Is src a deref of the only variable of a mode, at slot 0, with this type? */
++static bool
++is_only_var(nir_shader *nir, nir_variable_mode mode, nir_src src,
++            const struct glsl_type *type)
 +{
-+   unsigned n = 0;
++   nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(src));
 +
-+   nir_opt_dce(nir);   /* a dead tex would upset the numbering later */
-+   nir_foreach_function_impl(impl, nir) {
-+      nir_foreach_block(block, impl) {
-+         nir_foreach_instr(instr, block) {
-+            /* lp_bld_nir_aos.c mishandles offsets and vec3s in load_ubo. */
-+            if (instr->type == nir_instr_type_intrinsic &&
-+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ubo)
-+               return 0;
-+            if (instr->type != nir_instr_type_tex)
-+               continue;
++   nir_foreach_variable_with_modes(other, nir, mode) {
++      if (other != var)
++         return false;
++   }
++   return var && var->data.mode == mode && var->type == type &&
++          !var->data.location_frac && !var->data.driver_location &&
++          !var->data.index;
++}
 +
-+            nir_tex_instr *tex = nir_instr_as_tex(instr);
-+            const int t = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
-+            const int s = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
-+            /* Only a coord besides the handles: no bias, lod, offset, ... */
-+            if (n == LP_MAX_LINEAR_TEXTURES ||
-+                t < 0 || s < 0 || tex->num_srcs != 3 ||
-+                tex->coord_components != 2 || tex->is_shadow ||
-+                tex->is_sparse || tex->dest_type != nir_type_float32 ||
-+                !match_handle(tex->src[t].src.ssa, &fs->linear_tex[n]) ||
-+                !match_handle(tex->src[s].src.ssa, &fs->linear_samp[n]))
-+               return 0;
 +
-+            nir_tex_instr_remove_src(tex, MAX2(t, s));
-+            nir_tex_instr_remove_src(tex, MIN2(t, s));
-+            tex->texture_index = tex->sampler_index = n++;
++/* Is def all of src, unmodified (through moves at most)? */
++static bool
++is_same_vec(nir_def *def, nir_def *src)
++{
++   if (def->num_components != src->num_components)
++      return false;
++   for (unsigned i = 0; i < def->num_components; i++) {
++      if (!nir_scalar_equal(nir_scalar_resolved(def, i),
++                            nir_get_scalar(src, i)))
++         return false;
++   }
++   return true;
++}
 +
-+            nir_def *coord = tex->src[0].src.ssa;
-+            if (coord->bit_size != 32)
-+               return 0;
-+            nir_scalar st[2] = { nir_scalar_resolved(coord, 0),
-+                                 nir_scalar_resolved(coord, 1) };
-+            nir_builder b = nir_builder_at(nir_before_instr(instr));
-+            nir_src_rewrite(&tex->src[0].src, nir_vec_scalars(&b, st, 2));
-+         }
++
++/*
++ * Match the one lavapipe shader that the linear path takes, a plain copy of
++ * a texture, with no other input, output or side effect:
++ *
++ *    color = texture(sampler, texcoord);
++ *
++ * Notes in fs where its descriptors are, and the texture info that
++ * llvmpipe_nir_fn_is_linear_compat() would.
++ */
++static bool
++match_texture_copy(nir_shader *nir, struct lp_fragment_shader *fs)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_tex_instr *tex = NULL;
++   nir_intrinsic_instr *store = NULL;
++
++   if (nir_start_block(impl) != nir_impl_last_block(impl))
++      return false;
++
++   nir_foreach_instr(instr, nir_start_block(impl)) {
++      if (instr->type == nir_instr_type_tex && !tex) {
++         tex = nir_instr_as_tex(instr);
++      } else if (instr->type == nir_instr_type_intrinsic) {
++         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++         if (intrin->intrinsic == nir_intrinsic_store_deref && !store)
++            store = intrin;
++         else if (intrin->intrinsic != nir_intrinsic_load_deref &&
++                  intrin->intrinsic != nir_intrinsic_load_const_buf_base_addr_lvp)
++            return false;
++      } else if (instr->type != nir_instr_type_deref &&
++                 instr->type != nir_instr_type_load_const &&
++                 instr->type != nir_instr_type_alu) {
++         /* The checks below let only the handles use constants and ALU. */
++         return false;
 +      }
 +   }
-+   nir_opt_dce(nir);
-+   return n == fs->info.num_texs ? n : 0;
++
++   /* The output is the texel... */
++   if (!tex || !store || nir_intrinsic_write_mask(store) != 0xf ||
++       !is_same_vec(store->src[1].ssa, &tex->def) ||
++       !is_only_var(nir, nir_var_shader_out, store->src[0], glsl_vec4_type()) ||
++       nir->info.outputs_written != BITFIELD64_BIT(FRAG_RESULT_DATA0))
++      return false;
++
++   /* ... of a plain 2D lookup: no bias, lod, offset, ... */
++   const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++   const int t = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
++   const int s = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
++   if (tex->op != nir_texop_tex || tex->num_srcs != 3 ||
++       c < 0 || t < 0 || s < 0 ||
++       tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->coord_components != 2 ||
++       tex->is_shadow || tex->is_sparse || tex->dest_type != nir_type_float32 ||
++       !match_handle(tex->src[t].src.ssa, &fs->linear_tex) ||
++       !match_handle(tex->src[s].src.ssa, &fs->linear_samp))
++      return false;
++
++   /* ... at the input, an ordinary perspective varying. */
++   const nir_scalar st = nir_scalar_resolved(tex->src[c].src.ssa, 0);
++   if (!nir_scalar_is_intrinsic(st) ||
++       nir_scalar_intrinsic_op(st) != nir_intrinsic_load_deref ||
++       !is_same_vec(tex->src[c].src.ssa, st.def) ||
++       !is_only_var(nir, nir_var_shader_in,
++                    nir_def_as_intrinsic(st.def)->src[0], glsl_vec2_type()) ||
++       nir->info.inputs_read < VARYING_BIT_VAR(0) ||
++       fs->inputs[0].interp != LP_INTERP_PERSPECTIVE)
++      return false;
++
++   fs->info.tex[0] = (struct lp_tgsi_texture_info) {
++      .coord = { { .file = TGSI_FILE_INPUT, .swizzle = 0 },
++                 { .file = TGSI_FILE_INPUT, .swizzle = 1 } },
++      .target = TGSI_TEXTURE_2D,
++      .modifier = LP_BLD_TEX_MODIFIER_NONE,
++   };
++   return true;
 +}
 +
 +
@@ -851,37 +849,45 @@ samplers.
  void
  llvmpipe_fs_analyse_nir(struct lp_fragment_shader *shader)
  {
-+   nir_shader *nir = shader->base.ir.nir;
-+   nir_shader *stripped = nir_shader_clone(nir, nir);
++   shader->is_handle_copy = match_texture_copy(shader->base.ir.nir, shader);
 +
-+   shader->num_linear_handles = strip_texture_handles(stripped, shader);
-+   shader->linear_nir = shader->num_linear_handles ? stripped : nir;
++   if (shader->is_handle_copy) {
++      shader->kind = LP_FS_KIND_LLVM_LINEAR;
++      return;
++   }
 +
     if (!shader->info.indirect_textures &&
         !shader->info.sampler_texture_units_different &&
         shader->info.num_texs <= LP_MAX_LINEAR_TEXTURES &&
--       llvmpipe_nir_is_linear_compat(shader->base.ir.nir, &shader->info)) {
-+       llvmpipe_nir_is_linear_compat(shader->linear_nir, &shader->info)) {
-       shader->kind = LP_FS_KIND_LLVM_LINEAR;
-    } else {
-       shader->kind = LP_FS_KIND_GENERAL;
-+      shader->num_linear_handles = 0;
-    }
-+
-+   if (!shader->num_linear_handles) {
-+      shader->linear_nir = nir;
-+      ralloc_free(stripped);
-+   }
- }
- 
 --- a/src/gallium/drivers/llvmpipe/lp_state_fs_linear_llvm.c
 +++ b/src/gallium/drivers/llvmpipe/lp_state_fs_linear_llvm.c
-@@ -144,7 +144,7 @@
-    LLVMValueRef result = NULL;
-    bool rgba_order = (variant->key.cbuf_format[0] == PIPE_FORMAT_R8G8B8A8_UNORM ||
-                       variant->key.cbuf_format[0] == PIPE_FORMAT_R8G8B8X8_UNORM);
--   struct nir_shader *nir = shader->base.ir.nir;
-+   struct nir_shader *nir = shader->linear_nir;
-    sampler->instance = 0;
+@@ -164,12 +164,23 @@
+       outputs[i] = bld->undef;
+    }
+ 
+-   nir_shader *clone = nir_shader_clone(NULL, nir);
+-   lp_build_nir_aos(gallivm, clone, fs_type,
+-                    rgba_order ? rgba_swizzles : bgra_swizzles,
+-                    consts_ptr, inputs, outputs,
+-                    &sampler->base);
+-   ralloc_free(clone);
++   if (shader->is_handle_copy) {
++      /* The sampler fetches texels in the color buffer's channel order. */
++      static const struct lp_derivatives derivs = { 0 };
++      LLVMValueRef texel =
++         sampler->base.emit_fetch_texel(&sampler->base, bld, TGSI_TEXTURE_2D,
++                                        0, bld->undef, derivs,
++                                        LP_BLD_TEX_MODIFIER_NONE);
++      outputs[0] = lp_build_alloca(gallivm, bld->vec_type, "output");
++      LLVMBuildStore(builder, texel, outputs[0]);
++   } else {
++      nir_shader *clone = nir_shader_clone(NULL, nir);
++      lp_build_nir_aos(gallivm, clone, fs_type,
++                       rgba_order ? rgba_swizzles : bgra_swizzles,
++                       consts_ptr, inputs, outputs,
++                       &sampler->base);
++      ralloc_free(clone);
++   }
  
     /*
+     * Blend output color

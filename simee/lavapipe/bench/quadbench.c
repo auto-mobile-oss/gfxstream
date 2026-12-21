@@ -1,6 +1,6 @@
 // Composition-quad microbenchmark for a Vulkan driver: what gfxstream's CompositorVk does per frame,
-// on its own. Each frame clears a WxH RGBA8 target in a render pass and draws LAYERS full-screen
-// textured quads of an opaque gradient into it, then one of a translucent premultiplied color, with
+// on its own. Each frame clears a WxH RGBA8 or BGRA8 target in a render pass and draws LAYERS
+// full-screen textured quads of an opaque gradient into it, then one of a translucent color, with
 // premultiplied-alpha blending, the vertex shader and pipeline state of host/vulkan/compositor_vk.cpp,
 // and the fragment shader given. It prints one JSON line: the median, p10 and p90 milliseconds per
 // frame (submit to fence) over FRAMES frames after a warm-up, and how far the composed frame is from
@@ -9,9 +9,11 @@
 // Exit 3 when off_pixels is not 0.
 //
 //   quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N]
-//             [--dump OUT.rgba] [--scaled]
+//             [--dump OUT.rgba] [--bgra] [--no-check] [--scaled]
 //
-// --dump writes the last frame, width * height RGBA8 bytes, to OUT.rgba, to compare between drivers.
+// --dump writes the last frame, width * height * 4 bytes in the target's channel order, to OUT.rgba,
+// to compare between drivers. --bgra makes the target B8G8R8A8_UNORM; the textures stay RGBA8.
+// --no-check leaves out max_diff and off_pixels, for a fragment shader that changes the colors.
 //
 // --scaled times and draws bilinear filtering: the layer is a texture of hash noise SCALE (0.73)
 // times the target's size, magnified onto the target with LINEAR filtering and CLAMP_TO_EDGE, so
@@ -116,15 +118,19 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--dump OUT.rgba] [--scaled]\n");
+                        "[--dump OUT.rgba] [--bgra] [--no-check] [--scaled]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20;
     const char* dump = NULL;
-    int scaled = 0;
+    int scaled = 0, bgra = 0, check = 1;
     for (int i = 3; i < argc; i += 2) {
-        if (!strcmp(argv[i], "--scaled")) {
-            scaled = 1;
+        int flag = 1;
+        if (!strcmp(argv[i], "--scaled")) scaled = 1;
+        else if (!strcmp(argv[i], "--bgra")) bgra = 1;
+        else if (!strcmp(argv[i], "--no-check")) check = 0;
+        else flag = 0;
+        if (flag) {
             i--;  // no value
             continue;
         }
@@ -144,7 +150,10 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (scaled) layers = 1;
+    if (scaled) {
+        layers = 1;
+        check = 0;
+    }
     if (!width || !height || !layers || !frames) return 2;
     // The layer's size: the target's, or SCALE times it for --scaled.
     const double SCALE = 0.73;
@@ -175,6 +184,7 @@ int main(int argc, char** argv) {
     vkGetDeviceQueue(dev, 0, 0, &queue);
 
     const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    const VkFormat target_format = bgra ? VK_FORMAT_B8G8R8A8_UNORM : format;
     const VkExtent3D extent = {width, height, 1};
     const VkExtent3D src_extent = {src_width, src_height, 1};
 
@@ -184,7 +194,8 @@ int main(int argc, char** argv) {
     VkImageView views[3];
     for (int i = 0; i < 3; i++) {
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-                                .format = format, .extent = i == 0 ? src_extent : extent, .mipLevels = 1, .arrayLayers = 1,
+                                .format = i == 1 ? target_format : format,
+                                .extent = i == 0 ? src_extent : extent, .mipLevels = 1, .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = i != 1 ? VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
                                                 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -195,7 +206,7 @@ int main(int argc, char** argv) {
         image_mem[i] = bind_memory(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         CHECK(vkBindImageMemory(dev, images[i], image_mem[i], 0));
         VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = images[i],
-                                     .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
+                                     .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = i == 1 ? target_format : format,
                                      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         CHECK(vkCreateImageView(dev, &vci, NULL, &views[i]));
     }
@@ -271,7 +282,7 @@ int main(int argc, char** argv) {
         vkUpdateDescriptorSets(dev, 2, writes, 0, NULL);
     }
 
-    VkAttachmentDescription att = {.format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
+    VkAttachmentDescription att = {.format = target_format, .samples = VK_SAMPLE_COUNT_1_BIT,
                                    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                                    .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                    .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
@@ -432,7 +443,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    if (scaled) {
+    if (!check) {
         printf("{\"device\": \"%s\", \"frag\": \"%s\", \"width\": %u, \"height\": %u, \"src_width\": %u, "
                "\"src_height\": %u, \"layers\": %u, \"frames\": %u, \"ms_p10\": %.3f, \"ms_p50\": %.3f, \"ms_p90\": %.3f}\n",
                props.deviceName, argv[2], width, height, src_width, src_height, layers, frames, t[frames / 10],
@@ -450,7 +461,7 @@ int main(int argc, char** argv) {
         for (int c = 0; c < 4; c++) {
             // ONE, ONE_MINUS_SRC_ALPHA over the opaque layer.
             double want = overlay[c] + base[i * 4 + c] * (255.0 - overlay[3]) / 255.0;
-            double d = fabs(got[i * 4 + c] - want);
+            double d = fabs(got[i * 4 + (bgra && c != 3 ? 2 - c : c)] - want);
             if (d > px) px = d;
         }
         if (px > max_diff) max_diff = px;
