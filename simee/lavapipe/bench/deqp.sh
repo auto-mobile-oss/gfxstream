@@ -9,7 +9,8 @@
 #
 # BASE_DIR and NEW_DIR are unpacked lavapipe tarballs. Writes OUT_DIR/<build>-<n>.qpa, one per
 # group, OUT_DIR/results.tsv (case, base status, new status) and OUT_DIR/summary.md. Needs cmake,
-# ninja, python3, git and a C++ compiler; the X11 and XCB headers for deqp-vk's default target.
+# ninja, python3, git and a C++ compiler. deqp-vk is built for CTS's vulkan_headless target: no
+# window system, so no X11, GLX or Wayland development packages.
 set -euo pipefail
 CTS_TAG=${CTS_TAG:-vulkan-cts-1.4.7.2}
 CASE_GROUPS=(
@@ -32,7 +33,7 @@ case ${1:-} in
     rm -rf "$cts"
     git clone --quiet --depth 1 --branch "$CTS_TAG" https://github.com/KhronosGroup/VK-GL-CTS.git "$cts/src"
     python3 "$cts/src/external/fetch_sources.py" >/dev/null
-    cmake -S "$cts/src" -B "$cts/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DDEQP_TARGET=default >/dev/null
+    cmake -S "$cts/src" -B "$cts/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DDEQP_TARGET=vulkan_headless >/dev/null
     ninja -C "$cts/build" deqp-vk
     # The binary and the data it reads from its own directory; not the objects, sources or build tree.
     cp -a "$cts/build/external/vulkancts/modules/vulkan" "$cts/vulkan"
