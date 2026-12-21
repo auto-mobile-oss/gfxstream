@@ -1,16 +1,19 @@
 // Composition-quad microbenchmark for a Vulkan driver: what gfxstream's CompositorVk does per frame,
 // on its own. Each frame clears a WxH RGBA8 target in a render pass and draws LAYERS full-screen
-// textured quads into it with premultiplied-alpha blending, the vertex shader and pipeline state
-// of host/vulkan/compositor_vk.cpp, and the fragment shader given. It prints one JSON line: the
-// median, p10 and p90 milliseconds per frame (submit to fence) over FRAMES frames after a warm-up,
-// and how far the composed frame is from the layer: the layer is opaque and drawn 1:1 at texel
-// centers, so every pixel should equal its texel (max_diff is the largest channel difference,
-// off_pixels the pixels more than 1 away). Exit 3 when off_pixels is not 0.
+// textured quads of an opaque gradient into it, then one of a translucent premultiplied color, with
+// premultiplied-alpha blending, the vertex shader and pipeline state of host/vulkan/compositor_vk.cpp,
+// and the fragment shader given. It prints one JSON line: the median, p10 and p90 milliseconds per
+// frame (submit to fence) over FRAMES frames after a warm-up, and how far the composed frame is from
+// what it must be: layers drawn 1:1 at texel centers, so each pixel is overlay + gradient * (1 -
+// overlay alpha) (max_diff is the largest channel error, off_pixels the pixels more than 1 away).
+// Exit 3 when off_pixels is not 0.
 //
 //   quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N]
 //
 // The driver is whatever the Vulkan loader picks (VK_DRIVER_FILES). Build: cc -O2 quadbench.c
 // -lvulkan -lm. Exit 1 on any Vulkan error, 2 on bad arguments.
+
+#define _POSIX_C_SOURCE 199309L  // clock_gettime, CLOCK_MONOTONIC
 
 #include <math.h>
 #include <stdint.h>
@@ -147,15 +150,15 @@ int main(int argc, char** argv) {
     const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
     const VkExtent3D extent = {width, height, 1};
 
-    // The layer's image (sampled) and the target (color attachment).
-    VkImage images[2];
-    VkDeviceMemory image_mem[2];
-    VkImageView views[2];
-    for (int i = 0; i < 2; i++) {
+    // The opaque layer (sampled), the target (color attachment) and the translucent overlay (sampled).
+    VkImage images[3];
+    VkDeviceMemory image_mem[3];
+    VkImageView views[3];
+    for (int i = 0; i < 3; i++) {
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
                                 .format = format, .extent = extent, .mipLevels = 1, .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-                                .usage = i == 0 ? VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                                .usage = i != 1 ? VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
                                                 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                                 .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
         CHECK(vkCreateImage(dev, &ci, NULL, &images[i]));
@@ -178,6 +181,13 @@ int main(int argc, char** argv) {
     VkDeviceMemory staging_mem;
     VkBuffer staging = host_buffer(texels * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                    pixels, &staging_mem);
+    // The overlay: one premultiplied color at alpha 128/255 (no channel above its alpha).
+    const uint8_t overlay[4] = {64, 96, 32, 128};
+    uint32_t* opix = malloc(texels * 4);
+    for (size_t i = 0; i < texels; i++) memcpy(&opix[i], overlay, 4);
+    VkDeviceMemory ostaging_mem;
+    VkBuffer ostaging = host_buffer(texels * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, opix, &ostaging_mem);
+    free(opix);
 
     struct { float pos[2], tex[2]; } verts[4] = {{{-1, -1}, {0, 0}}, {{1, -1}, {1, 0}}, {{1, 1}, {1, 1}}, {{-1, 1}, {0, 1}}};
     uint16_t idx[6] = {0, 1, 2, 2, 3, 0};
@@ -205,23 +215,26 @@ int main(int argc, char** argv) {
                                              .bindingCount = 2, .pBindings = binds};
     VkDescriptorSetLayout dsl;
     CHECK(vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl));
-    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}};
-    VkDescriptorPoolCreateInfo dpci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
+    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}};
+    VkDescriptorPoolCreateInfo dpci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2,
                                        .poolSizeCount = 2, .pPoolSizes = sizes};
     VkDescriptorPool pool;
     CHECK(vkCreateDescriptorPool(dev, &dpci, NULL, &pool));
+    VkDescriptorSetLayout dsls[2] = {dsl, dsl};
     VkDescriptorSetAllocateInfo dsai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool,
-                                        .descriptorSetCount = 1, .pSetLayouts = &dsl};
-    VkDescriptorSet set;
-    CHECK(vkAllocateDescriptorSets(dev, &dsai, &set));
-    VkDescriptorImageInfo dii = {sampler, views[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorBufferInfo dbi = {ubuf, 0, sizeof u};
-    VkWriteDescriptorSet writes[2] = {
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &dbi}};
-    vkUpdateDescriptorSets(dev, 2, writes, 0, NULL);
+                                        .descriptorSetCount = 2, .pSetLayouts = dsls};
+    VkDescriptorSet sets[2];  // the opaque layer, the overlay
+    CHECK(vkAllocateDescriptorSets(dev, &dsai, sets));
+    for (int i = 0; i < 2; i++) {
+        VkDescriptorImageInfo dii = {sampler, views[i == 0 ? 0 : 2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorBufferInfo dbi = {ubuf, 0, sizeof u};
+        VkWriteDescriptorSet writes[2] = {
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[i], .dstBinding = 0, .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[i], .dstBinding = 1, .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &dbi}};
+        vkUpdateDescriptorSets(dev, 2, writes, 0, NULL);
+    }
 
     VkAttachmentDescription att = {.format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
                                    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -295,22 +308,25 @@ int main(int argc, char** argv) {
     CHECK(vkCreateFence(dev, &fnci, NULL, &fence));
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
 
-    // Upload the layer once.
+    // Upload the layer and the overlay once.
     VkCommandBuffer up = cbs_[0];
     CHECK(vkBeginCommandBuffer(up, &bi));
-    VkImageMemoryBarrier b0 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                               .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                               .image = images[0], .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    vkCmdPipelineBarrier(up, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b0);
     VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = extent};
-    vkCmdCopyBufferToImage(up, staging, images[0], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    VkImageMemoryBarrier b1 = b0;
-    b1.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    b1.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b1.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    vkCmdPipelineBarrier(up, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &b1);
+    for (int i = 0; i < 2; i++) {
+        VkImage img = images[i == 0 ? 0 : 2];
+        VkImageMemoryBarrier b0 = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                   .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                   .image = img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        vkCmdPipelineBarrier(up, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b0);
+        vkCmdCopyBufferToImage(up, i == 0 ? staging : ostaging, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        VkImageMemoryBarrier b1 = b0;
+        b1.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b1.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b1.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        vkCmdPipelineBarrier(up, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &b1);
+    }
     CHECK(vkEndCommandBuffer(up));
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &up};
     CHECK(vkQueueSubmit(queue, 1, &si, fence));
@@ -328,8 +344,10 @@ int main(int argc, char** argv) {
     vkCmdBindVertexBuffers(cb, 0, 1, &vbuf, &zero);
     vkCmdBindIndexBuffer(cb, ibuf, 0, VK_INDEX_TYPE_UINT16);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[0], 0, NULL);
     for (uint32_t l = 0; l < layers; l++) vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[1], 0, NULL);
+    vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
     vkCmdEndRenderPass(cb);
     CHECK(vkEndCommandBuffer(cb));
     si.pCommandBuffers = &cb;
@@ -347,28 +365,43 @@ int main(int argc, char** argv) {
     // The last frame back, into the staging buffer (the render pass left it in TRANSFER_SRC_OPTIMAL).
     CHECK(vkResetCommandBuffer(up, 0));
     CHECK(vkBeginCommandBuffer(up, &bi));
+    VkImageMemoryBarrier rb = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                               .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                               .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                               .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                               .image = images[1], .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(up, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL,
+                         0, NULL, 1, &rb);
     vkCmdCopyImageToBuffer(up, images[1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, 1, &copy);
+    VkBufferMemoryBarrier hb = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_HOST_READ_BIT, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = staging, .size = VK_WHOLE_SIZE};
+    vkCmdPipelineBarrier(up, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &hb, 0, NULL);
     CHECK(vkEndCommandBuffer(up));
     si.pCommandBuffers = &up;
     CHECK(vkQueueSubmit(queue, 1, &si, fence));
     CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
     const uint8_t* got;
     CHECK(vkMapMemory(dev, staging_mem, 0, texels * 4, 0, (void**)&got));
-    const uint8_t* want = (const uint8_t*)pixels;
-    int max_diff = 0;
+    const uint8_t* base = (const uint8_t*)pixels;
+    double max_diff = 0;
     size_t off = 0;
     for (size_t i = 0; i < texels; i++) {
-        int px = 0;
+        double px = 0;
         for (int c = 0; c < 4; c++) {
-            int d = abs((int)got[i * 4 + c] - (int)want[i * 4 + c]);
+            // ONE, ONE_MINUS_SRC_ALPHA over the opaque layer.
+            double want = overlay[c] + base[i * 4 + c] * (255.0 - overlay[3]) / 255.0;
+            double d = fabs(got[i * 4 + c] - want);
             if (d > px) px = d;
         }
         if (px > max_diff) max_diff = px;
-        if (px > 1) off++;
+        if (px > 1.0) off++;
     }
     vkUnmapMemory(dev, staging_mem);
     printf("{\"device\": \"%s\", \"frag\": \"%s\", \"width\": %u, \"height\": %u, \"layers\": %u, \"frames\": %u, "
-           "\"ms_p10\": %.3f, \"ms_p50\": %.3f, \"ms_p90\": %.3f, \"max_diff\": %d, \"off_pixels\": %zu}\n",
+           "\"ms_p10\": %.3f, \"ms_p50\": %.3f, \"ms_p90\": %.3f, \"max_diff\": %.2f, \"off_pixels\": %zu}\n",
            props.deviceName, argv[2], width, height, layers, frames, t[frames / 10], t[frames / 2], t[frames * 9 / 10],
            max_diff, off);
     vkDeviceWaitIdle(dev);

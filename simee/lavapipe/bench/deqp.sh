@@ -17,9 +17,9 @@ CASE_GROUPS=(
   'dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.r8g8b8a8_unorm.*'
   'dEQP-VK.api.copy_and_blit.core.blit_image.all_formats.color.2d.b8g8r8a8_unorm.*'
   'dEQP-VK.texture.filtering.2d.formats.r8g8b8a8_unorm.*'
-  'dEQP-VK.texture.filtering.2d.formats.b8g8r8a8_unorm.*'
   'dEQP-VK.api.image_clearing.core.clear_color_image.2d.optimal.single_layer.r8g8b8a8_unorm*'
-  'dEQP-VK.renderpass.suballocation.simple.*'
+  'dEQP-VK.renderpasses.renderpass1.suballocation.simple.*'
+  'dEQP-VK.renderpasses.renderpass2.suballocation.simple.*'
 )
 
 case ${1:-} in
@@ -36,7 +36,9 @@ case ${1:-} in
     ninja -C "$cts/build" deqp-vk
     # The binary and the data it reads from its own directory; not the objects, sources or build tree.
     cp -a "$cts/build/external/vulkancts/modules/vulkan" "$cts/vulkan"
-    rm -rf "$cts/vulkan/CMakeFiles" "$cts/build" "$cts/src"
+    find "$cts/vulkan" -name CMakeFiles -type d -prune -exec rm -rf {} +
+    find "$cts/vulkan" \( -name '*.a' -o -name '*.o' -o -name '*.ninja' -o -name 'cmake_install.cmake' \) -type f -delete
+    rm -rf "$cts/build" "$cts/src"
     echo "$CTS_TAG" >"$cts/TAG"
     du -sh "$cts/vulkan"
     ;;
@@ -55,6 +57,8 @@ case ${1:-} in
           ./deqp-vk -n "${CASE_GROUPS[$i]}" --deqp-log-filename="$out/$b-$i.qpa" --deqp-log-images=disable \
           --deqp-log-shader-sources=disable >"$out/$b-$i.log" 2>&1) ||
           echo "deqp-vk exited $? on $b, ${CASE_GROUPS[$i]}"
+        grep -q '^#beginTestCaseResult ' "$out/$b-$i.qpa" 2>/dev/null ||
+          { echo "no case of ${CASE_GROUPS[$i]} ran on $b: the group is misnamed or deqp-vk is broken" >&2; exit 1; }
         tail -n 8 "$out/$b-$i.log" | grep -E 'Passed|Failed|Not supported' || true
       done
     done

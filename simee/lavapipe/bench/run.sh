@@ -50,11 +50,11 @@ for s in ("compositor", "texture"):
 lines.append("")
 bad = [r for r in rows if r["off_pixels"]]
 lines.append(f"Median over {len(m[('base', 'compositor')])} rounds of each run's median of "
-             f"{rows[0]['frames']} frames: {rows[0]['width']}x{rows[0]['height']}, {rows[0]['layers']} opaque layers, "
+             f"{rows[0]['frames']} frames: {rows[0]['width']}x{rows[0]['height']}, {rows[0]['layers']} opaque layers and a translucent one, "
              f"on {rows[0]['device']}. " + (f"{len(bad)} runs composed a frame that does not match its layer: "
              + ", ".join(f"{r['build']}/{r['shader']}" for r in bad) if bad else
-             f"Every composed frame matched its layer (max channel difference {max(r['max_diff'] for r in rows)})."))
+             f"Every composed frame matched the blend of its layers to 1 in 255 (largest channel error {max(r['max_diff'] for r in rows):.2f})."))
 open(sys.argv[2], "w").write("\n".join(lines) + "\n")
 print("\n".join(lines))
 EOF
-((failed == 0)) || { echo "a composed frame did not match its layer: results.jsonl has off_pixels" >&2; exit 1; }
+((failed == 0)) || { echo "a composed frame did not match its layers: results.jsonl has off_pixels" >&2; exit 1; }
