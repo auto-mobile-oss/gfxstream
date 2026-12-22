@@ -11,6 +11,10 @@ Android emulator and iOS simulator toolkit. simee downloads the release assets t
   android-review.googlesource.com, or why it isn't upstream. A patch upstream merges is dropped at
   the next rebase.
 
+lavapipe, the CPU Vulkan driver simee uses on Linux hosts without a GPU, is built in
+[auto-mobile-oss/mesa](https://github.com/auto-mobile-oss/mesa/tree/simee). Its releases up to
+`lavapipe-26.2.8-3` are here.
+
 ## Build
 
 `simee/build.sh` builds, checks the exports simee loads (`exports.txt`, `symbols-<os>.txt`) and
