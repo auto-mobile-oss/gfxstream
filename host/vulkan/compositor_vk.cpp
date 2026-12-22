@@ -1377,8 +1377,8 @@ void CompositorVk::buildCompositionVk(const CompositionRequestVk& compositionReq
             graphicsPipelineKey.textureOnly =
                 layer.props.composeMode == HWC2_COMPOSITION_DEVICE &&
                 layer.props.alpha == 1.0f && !graphicsPipelineKey.sampledImageFormat.IsYuv();
-            // Without blending, a tiling renderer such as llvmpipe also skips the clear and the
-            // layers that this one covers.
+            // In the tiles that such a layer fully covers, llvmpipe also skips the clear and the
+            // layers below.
             graphicsPipelineKey.opaque = graphicsPipelineKey.textureOnly &&
                                          layer.props.blendMode == HWC2_BLEND_MODE_NONE;
 
