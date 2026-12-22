@@ -592,6 +592,63 @@ TEST_F(CompositorVkTest, BlendPremultiplied) {
                               kDefaultSaveImageIfComparisonFailed);
 }
 
+TEST_F(CompositorVkTest, BlendNone) {
+    auto compositor = createCompositor();
+    ASSERT_NE(compositor, nullptr);
+
+    auto source =
+        createSourceImageFromPng(GetTestDataPath("256x256_android_with_transparency.png"));
+    ASSERT_NE(source, nullptr);
+
+    auto target = TargetImage::create(*k_vk, m_vkDevice, m_vkPhysicalDevice, m_compositorVkQueue,
+                                      m_vkCommandPool, source->m_width, source->m_height);
+    ASSERT_NE(target, nullptr);
+    fillImageWith(target.get(), kColorBlack);
+
+    CompositionRequestVk compositionRequest = {
+        .target = createImageTransitionInfo(target.get()),
+    };
+    compositionRequest.layers.emplace_back(CompositionRequestLayerVk{
+        .source = createImageTransitionInfo(source.get()),
+        .props =
+            {
+                .composeMode = HWC2_COMPOSITION_DEVICE,
+                .displayFrame =
+                    {
+                        .left = 0,
+                        .top = 0,
+                        .right = static_cast<int>(target->m_width),
+                        .bottom = static_cast<int>(target->m_height),
+                    },
+                .crop =
+                    {
+                        .left = 0,
+                        .top = 0,
+                        .right = static_cast<float>(source->m_width),
+                        .bottom = static_cast<float>(source->m_height),
+                    },
+                .blendMode = HWC2_BLEND_MODE_NONE,
+                .alpha = 1.0,
+                .color =
+                    {
+                        .r = 0,
+                        .g = 0,
+                        .b = 0,
+                        .a = 0,
+                    },
+                .transform = HWC_TRANSFORM_NONE,
+            },
+    });
+
+    auto compositionCompleteWaitable = compositor->compose(compositionRequest);
+    compositionCompleteWaitable.wait();
+
+    // The layer replaces the target's pixels, alpha included.
+    compareImageWithGoldenPng(target.get(),
+                              GetTestDataPath("256x256_android_with_transparency.png"),
+                              kDefaultSaveImageIfComparisonFailed);
+}
+
 TEST_F(CompositorVkTest, Crop) {
     auto compositor = createCompositor();
     ASSERT_NE(compositor, nullptr);

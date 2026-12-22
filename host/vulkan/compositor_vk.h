@@ -112,11 +112,15 @@ struct CompositorVkBase : public vk_util::MultiCrtp<CompositorVkBase,         //
         bool screenBlend;
         // The pipeline with the texture-only fragment shader, for an opaque-alpha device layer.
         bool textureOnly = false;
+        // Without blending, for a layer that HWC says replaces what is below it. Implies
+        // textureOnly.
+        bool opaque = false;
 
         bool operator==(const GraphicsPipelineKey& other) const {
             return renderTargetFormat == other.renderTargetFormat &&
                    sampledImageFormat == other.sampledImageFormat &&
-                   screenBlend == other.screenBlend && textureOnly == other.textureOnly;
+                   screenBlend == other.screenBlend && textureOnly == other.textureOnly &&
+                   opaque == other.opaque;
         }
     };
     struct GraphicsPipelineHash {
