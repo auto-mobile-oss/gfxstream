@@ -315,6 +315,11 @@ bool CompositorVk::setUpGraphicsPipeline(const VkShaderModule vertShaderMod,
         .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
     };
+    const VkPipelineColorBlendAttachmentState opaqueAttachment = {
+        .blendEnable = VK_FALSE,
+        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+    };
     VkPipelineColorBlendStateCreateInfo colorBlendStateCi = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .logicOpEnable = VK_FALSE,
@@ -354,9 +359,10 @@ bool CompositorVk::setUpGraphicsPipeline(const VkShaderModule vertShaderMod,
     for (GfxstreamFormat renderTargetFormat : kRenderTargetFormats) {
         graphicsPipelineCi.renderPass = m_vkRenderPasses[renderTargetFormat];
 
-        for (int blend = 0; blend < 2; blend++) {
-            colorBlendStateCi.pAttachments =
-                (blend == 1) ? &screenBlendAttachment : &alphaBlendAttachment;
+        for (int blend = 0; blend < (textureOnly ? 3 : 2); blend++) {
+            colorBlendStateCi.pAttachments = (blend == 2)   ? &opaqueAttachment
+                                             : (blend == 1) ? &screenBlendAttachment
+                                                            : &alphaBlendAttachment;
 
             VkPipeline pipeline = VK_NULL_HANDLE;
             VK_CHECK_RETURN(m_vk.vkCreateGraphicsPipelines(
@@ -367,6 +373,7 @@ bool CompositorVk::setUpGraphicsPipeline(const VkShaderModule vertShaderMod,
                 .sampledImageFormat = sampledImageFormat,
                 .screenBlend = (blend == 1),
                 .textureOnly = textureOnly,
+                .opaque = (blend == 2),
             };
             m_vkGraphicsVkPipelines[key] = pipeline;
         }
@@ -1370,6 +1377,10 @@ void CompositorVk::buildCompositionVk(const CompositionRequestVk& compositionReq
             graphicsPipelineKey.textureOnly =
                 layer.props.composeMode == HWC2_COMPOSITION_DEVICE &&
                 layer.props.alpha == 1.0f && !graphicsPipelineKey.sampledImageFormat.IsYuv();
+            // Without blending, a tiling renderer such as llvmpipe also skips the clear and the
+            // layers that this one covers.
+            graphicsPipelineKey.opaque = graphicsPipelineKey.textureOnly &&
+                                         layer.props.blendMode == HWC2_BLEND_MODE_NONE;
 
             descriptorSetContents.binding0.sampledImageId = sourceImage->id;
             descriptorSetContents.binding0.sampledImageView = sourceImage->imageView;
