@@ -1,0 +1,68 @@
+llvmpipe: keep shaders that lp_build_nir_aos() can't translate off the linear path
+
+llvmpipe_nir_fn_is_linear_compat() let these through:
+
+- textures with an offset, a LOD clamp or a comparator. textureOffset() crashed the compiler, because
+  visit_tex() takes the offset for an array;
+- an input that reaches the output or a multiply through a swizzling mov. The check for inputs looked
+  through vec2, vec3 and vec4 only. Interpolated inputs are always in BGRA order, so on RGBA color
+  buffers red and blue were swapped;
+- stores with a partial write mask, which overwrote the other channels too;
+- control flow without phis, which asserted.
+
+Reject them all. Only textures with bindless handles were rejected before.
+
+Tested by compiling small shaders with generate_variant() and comparing the linear path with the
+general path and with a reference that evaluates the NIR. The offset, the LOD clamp and the control
+flow crashed or asserted, and the swizzled input and the partial store were wrong; now all take the
+general path.
+
+Fixes: 34379a937ff ("gallivm/llvmpipe: add support for NIR to the linear/aos paths.")
+
+--- a/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
++++ b/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
+@@ -45,7 +45,8 @@
+ 
+    if (parent->type == nir_instr_type_alu) {
+       const nir_alu_instr *alu = nir_instr_as_alu(parent);
+-      if (alu->op == nir_op_vec2 ||
++      if (alu->op == nir_op_mov ||
++          alu->op == nir_op_vec2 ||
+           alu->op == nir_op_vec3 ||
+           alu->op == nir_op_vec4) {
+          /* Check if any of the components come from an FS input */
+@@ -215,6 +216,10 @@
+                                  nir_function_impl *impl,
+                                  struct lp_tgsi_info *info)
+ {
++   /* lp_build_nir_aos() has no control flow. */
++   if (nir_start_block(impl) != nir_impl_last_block(impl))
++      return false;
++
+    nir_foreach_block(block, impl) {
+       nir_foreach_instr_safe(instr, block) {
+          switch (instr->type) {
+@@ -275,6 +280,10 @@
+                if (is_fs_input(&intrin->src[1])) {
+                   return false;
+                }
++               /* The emitter always stores the whole vector. */
++               if (nir_intrinsic_write_mask(intrin) !=
++                   nir_component_mask(intrin->num_components))
++                  return false;
+             }
+             break;
+          }
+@@ -292,8 +301,10 @@
+                      //debug nir_print_shader((nir_shader *) shader, stdout);
+                      return false;
+                   }
+-               } else if (tex->src[i].src_type == nir_tex_src_texture_handle ||
+-                          tex->src[i].src_type == nir_tex_src_sampler_handle) {
++               } else {
++                  /* The linear samplers know no offset, LOD clamp, comparator
++                   * or bindless handle.
++                   */
+                   return false;
+                }
+             }

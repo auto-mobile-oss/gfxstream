@@ -1,0 +1,110 @@
+gallivm: read uniforms at their offset in lp_build_nir_aos()
+
+The linear path read every uniform and push constant from offset 0. The offset of a load_ubo is a
+load_const, and emit_load_const() converts each constant from a float in [0,1] to a ubyte. The
+integer 16 is a denormal float, so it became 0. emit_load_ubo() also repeated a vec3 every 3 lanes
+instead of 4, and dropped the first component of a vec2 on BGRA color buffers.
+
+A solid fill took the color of the first uniform instead of its own, and a vec3 color came out as
+vertical stripes, 4 pixels wide. In Vulkan (lavapipe) this is any fill whose color is not the first
+push constant.
+
+Take the offset from the NIR source, and lay vectors out one per pixel. The analysis now requires
+what the emitter reads: 32-bit floats, at a constant offset, within the constants that
+lp_fs_linear_run() converts. Those past the end of the buffer are zero, as on the general path.
+
+Tested by compiling small shaders with generate_variant() and comparing the linear path with the
+general path and with a reference that evaluates the NIR. Loads of 1 to 4 components at 12 offsets,
+on RGBA8 and BGRA8, were wrong in 182 of 192 cases; now all are within 1/255, which is
+lp_fs_linear_run() truncating uniforms.
+
+Fixes: 34379a937ff ("gallivm/llvmpipe: add support for NIR to the linear/aos paths.")
+
+--- a/src/gallium/auxiliary/gallivm/lp_bld_nir_aos.c
++++ b/src/gallium/auxiliary/gallivm/lp_bld_nir_aos.c
+@@ -231,7 +231,7 @@
+ static void
+ emit_load_ubo(struct lp_build_nir_aos_context *bld,
+               unsigned nc,
+-              LLVMValueRef offset,
++              unsigned offset,
+               LLVMValueRef result[NIR_MAX_VEC_COMPONENTS])
+ {
+    LLVMBuilderRef builder = bld->base.gallivm->builder;
+@@ -240,10 +240,8 @@
+    LLVMValueRef res;
+ 
+    res = bld->base.undef;
+-   offset = LLVMBuildExtractElement(builder, offset,
+-                                    lp_build_const_int32(gallivm, 0), "");
+-   assert(LLVMIsConstant(offset));
+-   unsigned offset_val = LLVMConstIntGetZExtValue(offset) >> 2;
++   /* consts_ptr has one ubyte for each float of the buffer. */
++   unsigned offset_val = offset >> 2;
+    for (unsigned chan = 0; chan < nc; ++chan) {
+       LLVMValueRef this_offset = lp_build_const_int32(gallivm,
+                                                       offset_val + chan);
+@@ -262,14 +260,11 @@
+ 
+    if (type.length > 4) {
+       LLVMValueRef shuffles[LP_MAX_VECTOR_LENGTH];
+-
+-      for (unsigned chan = 0; chan < nc; ++chan) {
+-         shuffles[chan] =
+-            lp_build_const_int32(bld->base.gallivm, chan);
+-      }
+ 
+-      for (unsigned i = nc; i < type.length; ++i) {
+-         shuffles[i] = shuffles[i % nc];
++      /* Repeat a scalar in every lane, and a vector in every pixel. */
++      for (unsigned i = 0; i < type.length; ++i) {
++         shuffles[i] =
++            lp_build_const_int32(bld->base.gallivm, nc == 1 ? 0 : i % 4);
+       }
+ 
+       res = LLVMBuildShuffleVector(builder, res, bld->base.undef,
+@@ -654,8 +649,11 @@
+                nir_intrinsic_instr *instr,
+                LLVMValueRef result[NIR_MAX_VEC_COMPONENTS])
+ {
+-   LLVMValueRef offset = get_src(bld, instr->src[1]);
+-   emit_load_ubo(bld, instr->def.num_components, offset, result);
++   /* Not get_src(): emit_load_const() makes colors of integers.
++    * llvmpipe_nir_fn_is_linear_compat() checked that this is a constant.
++    */
++   emit_load_ubo(bld, instr->def.num_components,
++                 nir_src_as_uint(instr->src[1]), result);
+ }
+ 
+ static void
+--- a/src/gallium/drivers/llvmpipe/lp_linear.c
++++ b/src/gallium/drivers/llvmpipe/lp_linear.c
+@@ -89,7 +89,8 @@
+    const struct lp_fragment_shader_variant_key *key = &variant->key;
+    bool rgba_order = (key->cbuf_format[0] == PIPE_FORMAT_R8G8B8A8_UNORM ||
+                       key->cbuf_format[0] == PIPE_FORMAT_R8G8B8X8_UNORM);
+-   uint8_t constants[LP_MAX_LINEAR_CONSTANTS * 4];
++   /* The shader can read past the end of the buffer, and gets zeros there. */
++   uint8_t constants[LP_MAX_LINEAR_CONSTANTS * 4] = {0};
+ 
+    LP_DBG(DEBUG_RAST, "%s\n", __func__);
+ 
+--- a/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
++++ b/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
+@@ -242,6 +242,16 @@
+                return false;
+ 
+             if (intrin->intrinsic == nir_intrinsic_load_ubo) {
++               /* The emitter reads up to four floats at a fixed offset, of the
++                * ones that lp_fs_linear_run() converts.
++                */
++               if (intrin->def.bit_size != 32 ||
++                   intrin->def.num_components > 4 ||
++                   !nir_src_is_const(intrin->src[1]) ||
++                   nir_src_as_uint(intrin->src[1]) % 4 ||
++                   nir_src_as_uint(intrin->src[1]) / 4 +
++                   intrin->def.num_components > LP_MAX_LINEAR_CONSTANTS * 4)
++                  return false;
+                if (!nir_src_is_const(intrin->src[0]))
+                   return false;
+                nir_load_const_instr *load =

@@ -9,11 +9,17 @@
 // Exit 3 when off_pixels is not 0.
 //
 //   quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N]
-//             [--dump OUT.rgba] [--bgra] [--fade] [--no-check] [--scaled]
+//             [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query] [--no-check] [--scaled]
 //
 // --dump writes the last frame, width * height * 4 bytes in the target's channel order, to OUT.rgba,
 // to compare between drivers. --bgra makes the target B8G8R8A8_UNORM; the textures stay RGBA8.
 // --fade blends every layer by a constant alpha instead (use it with --no-check).
+// --push gives the fragment shader 8 floats of push constants, each a different k / 255 (PUSH below);
+// alpha is the last (use it with --no-check, for a fragment shader that ignores the textures).
+// --query draws the render pass QUERY_PASSES times in a frame, inside one occlusion query, with a
+// barrier between them so that a driver that batches draws cannot join the passes. The JSON gains
+// samples and samples_want, every pixel of every quad. Vulkan allows a query that is not precise to
+// return any non-zero count; llvmpipe always counts. Exit 3 when they differ.
 // --no-check leaves out max_diff and off_pixels, for a fragment shader that changes the colors.
 //
 // --scaled times and draws bilinear filtering: the layer is a texture of hash noise SCALE (0.73)
@@ -24,7 +30,7 @@
 // The driver is whatever the Vulkan loader picks (VK_DRIVER_FILES). Build: cc -O2 quadbench.c
 // -lvulkan -lm. Exit 1 on any Vulkan error, 2 on bad arguments.
 
-#define _POSIX_C_SOURCE 199309L  // clock_gettime, CLOCK_MONOTONIC
+#define _POSIX_C_SOURCE 200112L  // clock_gettime, CLOCK_MONOTONIC; snprintf
 
 #include <math.h>
 #include <stdint.h>
@@ -109,6 +115,9 @@ static int cmp_double(const void* a, const void* b) {
     return x < y ? -1 : x > y;
 }
 
+// The first and last render passes hold the query's begin and end, so 3 leaves one with neither.
+#define QUERY_PASSES 3
+
 // The uniform block of compositor.vert and compositor.frag.
 struct ubo {
     float pos[16], tex[16], color[16];
@@ -119,17 +128,19 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--dump OUT.rgba] [--bgra] [--fade] [--no-check] [--scaled]\n");
+                        "[--dump OUT.rgba] [--bgra] [--fade] [--push] [--query] [--no-check] [--scaled]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20;
     const char* dump = NULL;
-    int scaled = 0, bgra = 0, fade = 0, check = 1;
+    int scaled = 0, bgra = 0, fade = 0, push = 0, query = 0, check = 1;
     for (int i = 3; i < argc; i += 2) {
         int flag = 1;
         if (!strcmp(argv[i], "--scaled")) scaled = 1;
         else if (!strcmp(argv[i], "--bgra")) bgra = 1;
         else if (!strcmp(argv[i], "--fade")) fade = 1;
+        else if (!strcmp(argv[i], "--push")) push = 1;
+        else if (!strcmp(argv[i], "--query")) query = 1;
         else if (!strcmp(argv[i], "--no-check")) check = 0;
         else flag = 0;
         if (flag) {
@@ -303,8 +314,11 @@ int main(int argc, char** argv) {
     VkFramebuffer fb;
     CHECK(vkCreateFramebuffer(dev, &fci, NULL, &fb));
 
+    const float PUSH[8] = {230 / 255.f, 26 / 255.f, 128 / 255.f, 77 / 255.f, 51 / 255.f, 102 / 255.f, 153 / 255.f, 1};
+    const VkPushConstantRange push_range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof PUSH};
     VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
-                                       .pSetLayouts = &dsl};
+                                       .pSetLayouts = &dsl, .pushConstantRangeCount = push ? 1 : 0,
+                                       .pPushConstantRanges = &push_range};
     VkPipelineLayout layout;
     CHECK(vkCreatePipelineLayout(dev, &plci, NULL, &layout));
     VkPipelineShaderStageCreateInfo stages[2] = {
@@ -389,24 +403,44 @@ int main(int argc, char** argv) {
     CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
     CHECK(vkResetFences(dev, 1, &fence));
 
+    VkQueryPoolCreateInfo qpci = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                  .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 1};
+    VkQueryPool qpool;
+    CHECK(vkCreateQueryPool(dev, &qpci, NULL, &qpool));
+
     // One composition, recorded once and submitted per frame.
     VkCommandBuffer cb = cbs_[1];
     CHECK(vkBeginCommandBuffer(cb, &bi));
+    if (query) {
+        vkCmdResetQueryPool(cb, qpool, 0, 1);
+        vkCmdBeginQuery(cb, qpool, 0, 0);
+    }
     VkClearValue clear = {.color = {.float32 = {0, 0, 0, 1}}};
     VkRenderPassBeginInfo rpbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb,
                                   .renderArea = sc, .clearValueCount = 1, .pClearValues = &clear};
-    vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     VkDeviceSize zero = 0;
-    vkCmdBindVertexBuffers(cb, 0, 1, &vbuf, &zero);
-    vkCmdBindIndexBuffer(cb, ibuf, 0, VK_INDEX_TYPE_UINT16);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[0], 0, NULL);
-    for (uint32_t l = 0; l < layers; l++) vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
-    if (!scaled) {
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[1], 0, NULL);
-        vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+    for (int pass = 0; pass < (query ? QUERY_PASSES : 1); pass++) {
+        if (pass) {
+            VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                  .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                  .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        }
+        vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindVertexBuffers(cb, 0, 1, &vbuf, &zero);
+        vkCmdBindIndexBuffer(cb, ibuf, 0, VK_INDEX_TYPE_UINT16);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[0], 0, NULL);
+        if (push) vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof PUSH, PUSH);
+        for (uint32_t l = 0; l < layers; l++) vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+        if (!scaled) {
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[1], 0, NULL);
+            vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+        }
+        vkCmdEndRenderPass(cb);
     }
-    vkCmdEndRenderPass(cb);
+    if (query) vkCmdEndQuery(cb, qpool, 0);
     CHECK(vkEndCommandBuffer(cb));
     si.pCommandBuffers = &cb;
 
@@ -419,6 +453,17 @@ int main(int argc, char** argv) {
         if (f >= warmup) t[f - warmup] = now_ms() - t0;
     }
     qsort(t, frames, sizeof t[0], cmp_double);
+
+    char counts[96] = "";
+    int wrong_count = 0;
+    if (query) {
+        uint64_t samples = 0, want = (uint64_t)width * height * (layers + !scaled) * QUERY_PASSES;
+        CHECK(vkGetQueryPoolResults(dev, qpool, 0, 1, sizeof samples, &samples, sizeof samples,
+                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        wrong_count = samples != want;
+        snprintf(counts, sizeof counts, ", \"samples\": %llu, \"samples_want\": %llu", (unsigned long long)samples,
+                 (unsigned long long)want);
+    }
 
     // The last frame back, into the staging buffer (the render pass left it in TRANSFER_SRC_OPTIMAL).
     CHECK(vkResetCommandBuffer(up, 0));
@@ -452,13 +497,13 @@ int main(int argc, char** argv) {
     }
     if (!check) {
         printf("{\"device\": \"%s\", \"frag\": \"%s\", \"width\": %u, \"height\": %u, \"src_width\": %u, "
-               "\"src_height\": %u, \"layers\": %u, \"frames\": %u, \"ms_p10\": %.3f, \"ms_p50\": %.3f, \"ms_p90\": %.3f}\n",
+               "\"src_height\": %u, \"layers\": %u, \"frames\": %u, \"ms_p10\": %.3f, \"ms_p50\": %.3f, \"ms_p90\": %.3f%s}\n",
                props.deviceName, argv[2], width, height, src_width, src_height, layers, frames, t[frames / 10],
-               t[frames / 2], t[frames * 9 / 10]);
+               t[frames / 2], t[frames * 9 / 10], counts);
         vkUnmapMemory(dev, staging_mem);
         vkDeviceWaitIdle(dev);
         free(pixels);
-        return 0;
+        return wrong_count ? 3 : 0;
     }
     const uint8_t* base = (const uint8_t*)pixels;
     double max_diff = 0;
@@ -476,10 +521,10 @@ int main(int argc, char** argv) {
     }
     vkUnmapMemory(dev, staging_mem);
     printf("{\"device\": \"%s\", \"frag\": \"%s\", \"width\": %u, \"height\": %u, \"layers\": %u, \"frames\": %u, "
-           "\"ms_p10\": %.3f, \"ms_p50\": %.3f, \"ms_p90\": %.3f, \"max_diff\": %.2f, \"off_pixels\": %zu}\n",
+           "\"ms_p10\": %.3f, \"ms_p50\": %.3f, \"ms_p90\": %.3f, \"max_diff\": %.2f, \"off_pixels\": %zu%s}\n",
            props.deviceName, argv[2], width, height, layers, frames, t[frames / 10], t[frames / 2], t[frames * 9 / 10],
-           max_diff, off);
+           max_diff, off, counts);
     vkDeviceWaitIdle(dev);
     free(pixels);
-    return off ? 3 : 0;
+    return off || wrong_count ? 3 : 0;
 }

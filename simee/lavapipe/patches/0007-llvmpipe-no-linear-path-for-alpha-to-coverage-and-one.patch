@@ -1,0 +1,23 @@
+llvmpipe: no linear path with alpha to coverage or alpha to one
+
+The linear path ignores both. The general path applies them to single-sample color buffers too, so
+with alpha to coverage the linear path drew texels with alpha 0 that should have been dropped, and
+with alpha to one it wrote the shader's alpha instead of 1.
+
+Use the general path for them. Neither is common enough to be worth code in the linear path.
+
+Tested by compiling small shaders with generate_variant() and comparing the linear path with the
+general path and with a reference that evaluates the NIR. 29 of 48 draws with either state were
+wrong; now all take the general path.
+
+--- a/src/gallium/drivers/llvmpipe/lp_state_fs.c
++++ b/src/gallium/drivers/llvmpipe/lp_state_fs.c
+@@ -3965,6 +3965,8 @@
+     * the linear path.
+     */
+    const bool linear_pipeline =
++         !key->blend.alpha_to_coverage &&
++         !key->blend.alpha_to_one &&
+          !key->stencil[0].enabled &&
+          !key->depth.enabled &&
+          !key->depth.depth_bounds_test &&

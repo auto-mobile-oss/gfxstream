@@ -1,0 +1,53 @@
+llvmpipe: reject framebuffer fetch / output reads on the linear NIR path
+
+Mesa main's commit b3f74d47c018, backported to 26.2.8 unchanged (merge request 46718). Drop this
+patch when the pin contains it.
+
+The linear path cannot load an output. A shader that reads the framebuffer, such as a lowered
+advanced blend, was taken for a linear one, and compiling it dereferenced a NULL value.
+
+Tested by compiling small shaders with generate_variant() and comparing the linear path with the
+general path and with a reference that evaluates the NIR. color = lastColor * uniform crashed; now
+it takes the general path.
+
+--- a/src/gallium/drivers/llvmpipe/lp_state_fs.c
++++ b/src/gallium/drivers/llvmpipe/lp_state_fs.c
+@@ -3971,6 +3971,7 @@
+          !key->depth.enabled &&
+          !key->depth.depth_bounds_test &&
+          !nir->info.fs.uses_discard &&
++         !nir->info.fs.uses_fbfetch_output &&
+          !key->blend.logicop_enable &&
+          (key->cbuf_format[0] == PIPE_FORMAT_B8G8R8A8_UNORM ||
+           key->cbuf_format[0] == PIPE_FORMAT_B8G8R8X8_UNORM ||
+--- a/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
++++ b/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
+@@ -257,10 +257,16 @@
+                nir_load_const_instr *load =
+                   nir_def_as_load_const(intrin->src[0].ssa);
+                if (load->value[0].u32 != 0 || load->def.num_components > 1)
++                  return false;
++            } else if (intrin->intrinsic == nir_intrinsic_load_deref) {
++               nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
++               if (!deref || deref->modes != nir_var_shader_in)
+                   return false;
+             } else if (intrin->intrinsic == nir_intrinsic_store_deref) {
++               nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
++               if (!deref || deref->modes != nir_var_shader_out)
++                  return false;
+                /*
+-                * Assume the store destination is the FS output color.
+                 * Check if the store src comes directly from a FS input.
+                 * If so, we cannot use the linear path since we don't have
+                 * code to convert VS outputs / FS inputs to ubyte with the
+@@ -378,7 +384,9 @@
+    if (util_bitcount64(shader->info.inputs_read) > LP_MAX_LINEAR_INPUTS)
+       return false;
+ 
+-   if (!shader->info.outputs_written || shader->info.fs.color_is_dual_source ||
++   if (!shader->info.outputs_written || shader->info.outputs_read ||
++       shader->info.fs.uses_fbfetch_output ||
++       shader->info.fs.color_is_dual_source ||
+        (shader->info.outputs_written & ~BITFIELD64_BIT(FRAG_RESULT_DATA0)))
+       return false;
+ 
