@@ -1,0 +1,23 @@
+name: opaque layers, host tests
+on:
+  push:
+    branches: ['bench/opaque-layers-tests']
+permissions:
+  contents: read
+jobs:
+  lavapipe:
+    uses: ./.github/workflows/presubmit_bazel.yml
+    with:
+      additional-bazel-args: --graphics_drivers=gles_angle_vulkan_lavapipe
+      cache-config: lavapipe
+      runner: ubuntu-22.04
+      build-targets: host:gfxstream_framebuffer_tests host/vulkan:gfxstream_compositorvk_tests
+      test-targets: host:gfxstream_framebuffer_tests host/vulkan:gfxstream_compositorvk_tests
+  swiftshader:
+    uses: ./.github/workflows/presubmit_bazel.yml
+    with:
+      additional-bazel-args: --graphics_drivers=gles_angle_vulkan_swiftshader
+      cache-config: swiftshader
+      runner: ubuntu-22.04
+      build-targets: host:gfxstream_framebuffer_tests host/vulkan:gfxstream_compositorvk_tests
+      test-targets: host:gfxstream_framebuffer_tests host/vulkan:gfxstream_compositorvk_tests
