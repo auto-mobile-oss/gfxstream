@@ -580,6 +580,8 @@ class VkEmulation {
         bool supportsExternalMemoryImport = false;
         bool supportsExternalMemoryExport = false;
         bool supportsDmaBuf = false;
+        // The driver has the dma-buf extension but can only import them.
+        bool dmaBufImportOnly = false;
         bool supportsDriverProperties = false;
         bool supportsExternalMemoryHostProps = false;
         bool supportsSwapchain = false;

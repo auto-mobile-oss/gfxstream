@@ -1048,6 +1048,7 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
             GFXSTREAM_INFO("%s can't export dma-bufs, so they aren't used.",
                            deviceInfos[i].physdevProps.deviceName);
             deviceInfos[i].supportsDmaBuf = false;
+            deviceInfos[i].dmaBufImportOnly = true;
         }
 #endif
 #endif
@@ -1890,6 +1891,10 @@ void VkEmulation::setFeatures(const gfxstream::host::FeatureSet& features) {
         configureAndroidHostMemoryTransport(
             &mFeatures, supportsExternalMemoryHostProperties(), canUseUdmabuf,
             hostCpuCacheCoherent);
+    }
+#elif defined(__linux__)
+    if (mDeviceInfo.dmaBufImportOnly) {
+        useSystemBlobWithoutDmaBufExport(&mFeatures, supportsExternalMemoryHostProperties());
     }
 #endif
 }

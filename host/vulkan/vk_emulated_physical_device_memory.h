@@ -29,6 +29,13 @@ void configureAndroidHostMemoryTransport(gfxstream::host::FeatureSet* features,
                                          bool supportsExternalMemoryHost, bool canUseUdmabuf,
                                          bool hostCpuCacheCoherent);
 
+// For a driver that can't export dma-bufs. Guest-mappable blobs then come from SharedMemory
+// (SystemBlob) instead of the driver's opaque fds, whose layout is private: lavapipe's begin with a
+// header, so a VMM that maps one shows the guest the wrong bytes. Does nothing for blobs that
+// aren't exported, or when the client chose how they are allocated.
+void useSystemBlobWithoutDmaBufExport(gfxstream::host::FeatureSet* features,
+                                      bool supportsExternalMemoryHost);
+
 // Returns `desiredPropertyFlags` when at least one memory type in `requiredMemoryTypeBits`
 // advertises any of `desiredPropertyFlags`; otherwise relaxes the filter to 0 so callers (such as
 // linear external ColorBuffers backed by a host-visible-only heap) still select a valid bit from

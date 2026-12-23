@@ -950,6 +950,37 @@ TEST(VkGuestMemoryUtilsTest, MemoryBudgetNullIsNoOp) {
     helper.clampMemoryBudgetToGuestHeapSizes(nullptr);
 }
 
+TEST(VkGuestMemoryUtilsTest, UseSystemBlobWithoutDmaBufExport) {
+    gfxstream::host::FeatureSet exported;
+    exported.ExternalBlob.setEnabled(true);
+    useSystemBlobWithoutDmaBufExport(&exported, /*supportsExternalMemoryHost=*/true);
+    EXPECT_TRUE(exported.SystemBlob.enabled());
+    EXPECT_TRUE(exported.ExternalBlob.enabled());
+
+    gfxstream::host::FeatureSet noHostMemory;
+    noHostMemory.ExternalBlob.setEnabled(true);
+    useSystemBlobWithoutDmaBufExport(&noHostMemory, /*supportsExternalMemoryHost=*/false);
+    EXPECT_FALSE(noHostMemory.SystemBlob.enabled());
+
+    // Blobs that are mapped in this process don't need it.
+    gfxstream::host::FeatureSet notExported;
+    useSystemBlobWithoutDmaBufExport(&notExported, /*supportsExternalMemoryHost=*/true);
+    EXPECT_FALSE(notExported.SystemBlob.enabled());
+
+    gfxstream::host::FeatureSet udmabuf;
+    udmabuf.ExternalBlob.setEnabled(true);
+    udmabuf.VulkanAllocateHostVisibleAsUdmabuf.setEnabled(true);
+    useSystemBlobWithoutDmaBufExport(&udmabuf, /*supportsExternalMemoryHost=*/true);
+    EXPECT_FALSE(udmabuf.SystemBlob.enabled());
+
+    gfxstream::host::FeatureSet overridden;
+    overridden.ExternalBlob.setEnabled(true);
+    ASSERT_TRUE(overridden.processFeatureString(
+        "SystemBlob:disabled", std::string(gfxstream::host::kRendererFeaturesOverrideReason)));
+    useSystemBlobWithoutDmaBufExport(&overridden, /*supportsExternalMemoryHost=*/true);
+    EXPECT_FALSE(overridden.SystemBlob.enabled());
+}
+
 TEST(VkGuestMemoryUtilsTest, ConfigureAndroidHostMemoryTransportSelectsSystemBlobWhenSupported) {
     gfxstream::host::FeatureSet features;
     features.VirtioGpuNext.setEnabled(true);
