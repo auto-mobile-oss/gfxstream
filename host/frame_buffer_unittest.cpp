@@ -2842,7 +2842,8 @@ TEST_F(FrameBufferTest, ComposePostsTargetColorBufferWhenNeedPostIsTrue) {
 #if !defined(CONFIG_AEMU)
 // Without a subwindow or post callback (the virtio-gpu / stream_renderer path
 // and every non-emulator target), compose(post=true) must only compose: it
-// never posts.
+// never posts. It does record the target as the last frame shown, unless the
+// frame is for another display.
 TEST_F(FrameBufferTest, ComposeWithNeedPostDoesNotPostWithoutPostCallback) {
     if (mUseSubWindow) {
         GTEST_SKIP() << "Subwindow mode posts directly to m_subWin without m_onPost";
@@ -2872,6 +2873,32 @@ TEST_F(FrameBufferTest, ComposeWithNeedPostDoesNotPostWithoutPostCallback) {
     EXPECT_TRUE(
         mFb->compose(static_cast<uint32_t>(composeBuf.size()), composeBuf.data(), /*post=*/true));
     EXPECT_FALSE(mFb->hasGuestPostedAFrame());
+
+    EXPECT_EQ(targetHandle, mFb->getLastPostedColorBuffer());
+
+    // Neither another display's frame nor one the guest doesn't post is shown here.
+    HandleType otherHandle =
+        mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, otherHandle);
+    EXPECT_EQ(0, mFb->openColorBuffer(otherHandle));
+    composeDev->targetHandle = otherHandle;
+    composeDev->displayId = 1;
+    EXPECT_TRUE(
+        mFb->compose(static_cast<uint32_t>(composeBuf.size()), composeBuf.data(), /*post=*/true));
+    EXPECT_EQ(targetHandle, mFb->getLastPostedColorBuffer());
+    composeDev->displayId = 0;
+    EXPECT_TRUE(
+        mFb->compose(static_cast<uint32_t>(composeBuf.size()), composeBuf.data(), /*post=*/false));
+    EXPECT_EQ(targetHandle, mFb->getLastPostedColorBuffer());
+    EXPECT_TRUE(
+        mFb->compose(static_cast<uint32_t>(composeBuf.size()), composeBuf.data(), /*post=*/true));
+    EXPECT_EQ(otherHandle, mFb->getLastPostedColorBuffer());
+
+    // Nor is a target that doesn't exist.
+    composeDev->targetHandle = 0;
+    mFb->compose(static_cast<uint32_t>(composeBuf.size()), composeBuf.data(), /*post=*/true);
+    EXPECT_EQ(otherHandle, mFb->getLastPostedColorBuffer());
+    mFb->closeColorBuffer(otherHandle);
 
     // The composition itself still happened.
     std::vector<uint8_t> readPixels(static_cast<size_t>(mWidth) * mHeight * 4, 0);
