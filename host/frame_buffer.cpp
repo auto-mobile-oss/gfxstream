@@ -3587,13 +3587,23 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
         AutoLock lock(m_lock);
         shouldPost = (m_subWin != (EGLNativeWindowType)0) || !m_onPost.empty();
         if (!shouldPost) {
+            // By the rules postImpl() follows: only a color buffer that exists, and
+            // only a frame for the main display.
+            HandleType target = 0;
+            std::optional<uint32_t> displayId;
             const auto* device = static_cast<const ComposeDevice*>(buffer);
             if (device->version == 1) {
-                m_lastPostedColorBuffer = device->targetHandle;
+                target = device->targetHandle;
+                displayId = resolveColorBufferDisplayId(target);
             } else if (device->version == 2) {
                 const auto* deviceV2 = static_cast<const ComposeDevice_v2*>(buffer);
-                if (shouldPostColorBufferToMainDisplay(deviceV2->displayId)) {
-                    m_lastPostedColorBuffer = deviceV2->targetHandle;
+                target = deviceV2->targetHandle;
+                displayId = deviceV2->displayId;
+            }
+            if (shouldPostColorBufferToMainDisplay(displayId)) {
+                AutoLock colorBufferMapLock(m_colorBufferMapLock);
+                if (m_colorbuffers.find(target) != m_colorbuffers.end()) {
+                    m_lastPostedColorBuffer = target;
                 }
             }
         }

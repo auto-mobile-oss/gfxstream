@@ -2893,6 +2893,11 @@ TEST_F(FrameBufferTest, ComposeWithNeedPostDoesNotPostWithoutPostCallback) {
     EXPECT_TRUE(
         mFb->compose(static_cast<uint32_t>(composeBuf.size()), composeBuf.data(), /*post=*/true));
     EXPECT_EQ(otherHandle, mFb->getLastPostedColorBuffer());
+
+    // Nor is a target that doesn't exist.
+    composeDev->targetHandle = 0;
+    mFb->compose(static_cast<uint32_t>(composeBuf.size()), composeBuf.data(), /*post=*/true);
+    EXPECT_EQ(otherHandle, mFb->getLastPostedColorBuffer());
     mFb->closeColorBuffer(otherHandle);
 
     // The composition itself still happened.
