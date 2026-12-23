@@ -1,0 +1,23 @@
+name: dmabuf export, host tests
+on:
+  push:
+    branches: ['bench/dmabuf-export']
+permissions:
+  contents: read
+jobs:
+  lavapipe:
+    uses: ./.github/workflows/presubmit_bazel.yml
+    with:
+      additional-bazel-args: --graphics_drivers=gles_angle_vulkan_lavapipe
+      cache-config: lavapipe
+      runner: ubuntu-22.04
+      build-targets: host/vulkan:gfxstream_emulatedphysicalmemory_tests host/vulkan:vk_common_operations_tests host/vulkan:gfxstream_vk_memory_allocation_helper_tests host/vulkan:gfxstream_vk_decoder_global_state_tests host:gfxstream_framebuffer_tests
+      test-targets: host/vulkan:gfxstream_emulatedphysicalmemory_tests host/vulkan:vk_common_operations_tests host/vulkan:gfxstream_vk_memory_allocation_helper_tests host/vulkan:gfxstream_vk_decoder_global_state_tests host:gfxstream_framebuffer_tests
+  swiftshader:
+    uses: ./.github/workflows/presubmit_bazel.yml
+    with:
+      additional-bazel-args: --graphics_drivers=gles_angle_vulkan_swiftshader
+      cache-config: swiftshader
+      runner: ubuntu-22.04
+      build-targets: host/vulkan:gfxstream_emulatedphysicalmemory_tests host/vulkan:vk_common_operations_tests host/vulkan:gfxstream_vk_memory_allocation_helper_tests host/vulkan:gfxstream_vk_decoder_global_state_tests host:gfxstream_framebuffer_tests
+      test-targets: host/vulkan:gfxstream_emulatedphysicalmemory_tests host/vulkan:vk_common_operations_tests host/vulkan:gfxstream_vk_memory_allocation_helper_tests host/vulkan:gfxstream_vk_decoder_global_state_tests host:gfxstream_framebuffer_tests
