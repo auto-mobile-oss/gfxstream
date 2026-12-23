@@ -449,10 +449,6 @@ void VkEmulation::appendExternalMemoryModeDeviceExtensions(
     }
 }
 
-// Vulkan driverVersions are bit-shift packs of their dotted versions
-// For example, nvidia driverversion 1934229504 unpacks to 461.40
-// note: while this is equivalent to VkPhysicalDeviceDriverProperties.driverInfo on NVIDIA,
-// on intel that value is simply "Intel driver".
 #if defined(__linux__) && !defined(__ANDROID__)
 // Whether memory allocated by the driver can be exported as a dma-buf. True when the driver can't
 // be asked (Vulkan 1.0 without VK_KHR_external_memory_capabilities).
@@ -477,6 +473,10 @@ static bool canExportDmaBuf(const VulkanDispatch* ivk, VkPhysicalDevice physical
 }
 #endif
 
+// Vulkan driverVersions are bit-shift packs of their dotted versions
+// For example, nvidia driverversion 1934229504 unpacks to 461.40
+// note: while this is equivalent to VkPhysicalDeviceDriverProperties.driverInfo on NVIDIA,
+// on intel that value is simply "Intel driver".
 static std::string decodeDriverVersion(uint32_t vendorId, uint32_t driverVersion) {
     std::stringstream result;
     switch (vendorId) {
