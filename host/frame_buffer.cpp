@@ -3576,7 +3576,9 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
     // the goldfish-gpu RenderLib consumer on API <= 36), or the classic AEMU
     // host (CONFIG_AEMU, where headless getScreenshot() also reads
     // m_lastPostedColorBuffer). The virtio-gpu / stream_renderer path has
-    // neither a subwindow nor a post callback, keeping compose-only behaviour.
+    // neither a subwindow nor a post callback: there the target is only recorded
+    // as the last frame shown, for a host that reads it with
+    // getLastPostedColorBuffer().
     bool shouldPost = false;
     if (needPost) {
 #ifdef CONFIG_AEMU
@@ -3584,6 +3586,17 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
 #else
         AutoLock lock(m_lock);
         shouldPost = (m_subWin != (EGLNativeWindowType)0) || !m_onPost.empty();
+        if (!shouldPost) {
+            const auto* device = static_cast<const ComposeDevice*>(buffer);
+            if (device->version == 1) {
+                m_lastPostedColorBuffer = device->targetHandle;
+            } else if (device->version == 2) {
+                const auto* deviceV2 = static_cast<const ComposeDevice_v2*>(buffer);
+                if (shouldPostColorBufferToMainDisplay(deviceV2->displayId)) {
+                    m_lastPostedColorBuffer = deviceV2->targetHandle;
+                }
+            }
+        }
 #endif
     }
     if (shouldPost) {
