@@ -429,6 +429,23 @@ void configureAndroidHostMemoryTransport(gfxstream::host::FeatureSet* features,
     }
 }
 
+void useSystemBlobWithoutDmaBufExport(gfxstream::host::FeatureSet* features,
+                                      bool supportsExternalMemoryHost) {
+    if (!features->ExternalBlob.enabled() || features->SystemBlob.enabled() ||
+        features->VulkanAllocateHostVisibleAsUdmabuf.enabled() ||
+        features->SystemBlob.getReason() == gfxstream::host::kRendererFeaturesOverrideReason) {
+        return;
+    }
+    if (!supportsExternalMemoryHost) {
+        GFXSTREAM_WARNING(
+            "The driver exports neither dma-bufs nor host memory: blobs the guest maps may show it "
+            "the wrong bytes.");
+        return;
+    }
+    features->SystemBlob.setEnabled(true);
+    features->SystemBlob.setReason("The driver can't export dma-bufs");
+}
+
 VkMemoryPropertyFlags FilterCompatibleMemoryPropertyFlags(
     const VkPhysicalDeviceMemoryProperties& memProps, uint32_t requiredMemoryTypeBits,
     VkMemoryPropertyFlags desiredPropertyFlags) {

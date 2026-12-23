@@ -449,6 +449,30 @@ void VkEmulation::appendExternalMemoryModeDeviceExtensions(
     }
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+// Whether memory allocated by the driver can be exported as a dma-buf. True when the driver can't
+// be asked (Vulkan 1.0 without VK_KHR_external_memory_capabilities).
+static bool canExportDmaBuf(const VulkanDispatch* ivk, VkPhysicalDevice physicalDevice) {
+    auto getProperties = ivk->vkGetPhysicalDeviceExternalBufferProperties
+                             ? ivk->vkGetPhysicalDeviceExternalBufferProperties
+                             : ivk->vkGetPhysicalDeviceExternalBufferPropertiesKHR;
+    if (!getProperties) {
+        return true;
+    }
+    const VkPhysicalDeviceExternalBufferInfo info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+    VkExternalBufferProperties properties = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
+    };
+    getProperties(physicalDevice, &info, &properties);
+    return properties.externalMemoryProperties.externalMemoryFeatures &
+           VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+}
+#endif
+
 // Vulkan driverVersions are bit-shift packs of their dotted versions
 // For example, nvidia driverversion 1934229504 unpacks to 461.40
 // note: while this is equivalent to VkPhysicalDeviceDriverProperties.driverInfo on NVIDIA,
@@ -1016,6 +1040,17 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
             vk_util::extensionSupported(deviceExts, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
             vk_util::extensionSupported(deviceExts, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
             !dmaBufBlockList;
+#if defined(__linux__) && !defined(__ANDROID__)
+        // The extension alone doesn't say that memory can be exported as a dma-buf, which every
+        // allocation asks for when supportsDmaBuf is set: lavapipe can only import one when it
+        // can't open /dev/udmabuf, and then fails those allocations.
+        if (deviceInfos[i].supportsDmaBuf && !canExportDmaBuf(ivk, physicalDevices[i])) {
+            GFXSTREAM_INFO("%s can't export dma-bufs, so they aren't used.",
+                           deviceInfos[i].physdevProps.deviceName);
+            deviceInfos[i].supportsDmaBuf = false;
+            deviceInfos[i].dmaBufImportOnly = true;
+        }
+#endif
 #endif
 
         deviceInfos[i].hasSamplerYcbcrConversionExtension =
@@ -1856,6 +1891,10 @@ void VkEmulation::setFeatures(const gfxstream::host::FeatureSet& features) {
         configureAndroidHostMemoryTransport(
             &mFeatures, supportsExternalMemoryHostProperties(), canUseUdmabuf,
             hostCpuCacheCoherent);
+    }
+#elif defined(__linux__)
+    if (mDeviceInfo.dmaBufImportOnly) {
+        useSystemBlobWithoutDmaBufExport(&mFeatures, supportsExternalMemoryHostProperties());
     }
 #endif
 }
