@@ -24,7 +24,6 @@
 #include "render_thread_info_gl.h"
 #include "gfxstream/containers/StaticMap.h"
 #include "gfxstream/host/stream_utils.h"
-#include "gfxstream/host/sync_device.h"
 #include "gfxstream/synchronization/Lock.h"
 
 namespace gfxstream {
@@ -186,7 +185,7 @@ void EmulatedEglFenceSync::incrementTimelineAndDeleteOldFences() {
 // static
 uint64_t EmulatedEglFenceSync::create(
         EGLDisplay display,
-        bool hasNativeFence,
+        bool heldByTimeline,
         bool destroyWhenSignaled) {
     // Assumes that there is a valid + current OpenGL context.
     assert(RenderThreadInfoGl::get());
@@ -200,9 +199,6 @@ uint64_t EmulatedEglFenceSync::create(
     // This MUST be present, or we get a deadlock effect.
     s_gles2.glFlush();
 
-    // Only the sync device's trigger wait moves the timeline on. Without the device nothing would
-    // ever drop the timeline's reference, and the guest's destroy would free nothing.
-    const bool heldByTimeline = hasNativeFence && gfxstream_sync_device_exists();
     auto* fence = new EmulatedEglFenceSync(display,
                                            sync,
                                            heldByTimeline,
