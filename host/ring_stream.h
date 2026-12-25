@@ -56,6 +56,11 @@ class RingStream final : public IOStream {
 
     void reloadRingConfig();
 
+    // Says that the guest is gone: nothing more will be written to the rings, and nobody reads
+    // replies. What the guest did send is still read. After that readRaw() returns nullptr instead
+    // of waiting for the rest of a transfer, and commitBuffer() doesn't wait for room.
+    void setGuestGone() { mGuestGone.store(true, std::memory_order_release); }
+
   protected:
     virtual void* allocBuffer(size_t minSize) override final;
     virtual int commitBuffer(size_t size) override final;
@@ -96,6 +101,7 @@ class RingStream final : public IOStream {
     size_t mTotalRecv = 0;
     bool mBenchmarkEnabled = false;
     std::atomic<bool> mShouldExit{false};
+    std::atomic<bool> mGuestGone{false};
     std::atomic<bool> mAbortedReadForSnapshot{false};
     mutable std::mutex mSnapshotStateMutex;
     bool mShouldExitForSnapshot = false;
