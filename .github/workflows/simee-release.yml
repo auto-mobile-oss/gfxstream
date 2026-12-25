@@ -5,10 +5,10 @@ name: simee release
 # artifacts; a `simee-*` tag also publishes a GitHub release with the tarballs and their SHA-256s.
 on:
   push:
-    branches: [simee]
+    branches: [simee, 'bench/**']
     tags: ['simee-*']
   pull_request:
-    branches: [simee]
+    branches: [simee, 'bench/**']
   workflow_dispatch:
 
 permissions:
