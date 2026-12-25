@@ -9941,7 +9941,7 @@ TEST_F(FrameBufferTest, FencesOfADeadProcessAreFreed) {
 
     mRenderThreadInfo->setProcessResources(nullptr);
     mFb->signalGuestProcessDead(kDeadPuid);
-    mFb->waitForAllPendingCleanups();
+    ASSERT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(30)));
 
     EXPECT_FALSE(exists(fence));
     EXPECT_FALSE(exists(native));
