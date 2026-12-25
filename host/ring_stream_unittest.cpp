@@ -2161,6 +2161,29 @@ TEST_F(RingStreamSequenceTest, NotIdleWhileTheReaderHoldsBytes) {
     EXPECT_FALSE(otherRunsEarly());
 }
 
+// The reader runs command 1, whose turn has ended.
+TEST_F(RingStreamSequenceTest, RunningCommandCountsOnlyWithBytesAfterIt) {
+    auto otherRunsEarlyAfterCommand1 = [this] {
+        SequenceOrder order;
+        order.counter()->store(1);
+        SequenceOrder::EarlyRun run;
+        SequenceOrder::Wait wait(order, &mOther, 3);
+        EXPECT_FALSE(wait.mayRunEarly(0, &run));
+        return wait.mayRunEarly(SequenceOrder::kFirstStallUs, &run);
+    };
+    mStream.setReaderEmpty();
+    guestWrites(16);
+    ASSERT_EQ(read(8), 8u);
+    mStream.onLastPacket(1);
+    EXPECT_FALSE(otherRunsEarlyAfterCommand1()) << "the stream itself holds the rest";
+    ASSERT_EQ(read(8), 8u);
+    mStream.onLastPacket(1);
+    EXPECT_TRUE(otherRunsEarlyAfterCommand1());
+    EXPECT_FALSE(otherRunsEarly()) << "command 1 hasn't had its turn";
+    guestWrites(8);
+    EXPECT_FALSE(otherRunsEarlyAfterCommand1()) << "the ring has unread bytes";
+}
+
 TEST(ReplyBufferZeroInitTest, ChannelStreamAllocBufferZeroInitializesReusedMemory) {
     // ChannelStream::allocBuffer does not touch mChannel; passing nullptr isolates allocBuffer.
     ChannelStream stream(nullptr, 256);

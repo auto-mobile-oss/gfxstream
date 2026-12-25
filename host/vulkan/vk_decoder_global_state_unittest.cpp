@@ -9272,6 +9272,149 @@ TEST(VkDecoderSeqnoBackoffTest, RunsBeforeANumberThatTheGuestHoldsBack) {
     EXPECT_FALSE(resources->getSequenceOrder()->hasEarly());
 }
 
+// Commands that end their turn before they are done, through the decoder. vkDeviceWaitIdle stays in
+// the driver until the test lets it go.
+class VkDecoderSequenceOrderTest : public VkDecoderGlobalStateTest {
+   protected:
+    // A render thread's stream, whose guest thread sends nothing but what the test decodes.
+    class Stream : public SequenceStream {
+       public:
+        explicit Stream(uint64_t process) {
+            join(process);
+            setReaderEmpty();
+            onNothingToRead();
+        }
+        ~Stream() override { leave(); }
+
+       protected:
+        bool hasUnread() const override { return false; }
+    };
+
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(VkDecoderGlobalStateTest::SetUp());
+        TearDown();
+        gfxstream::host::FeatureSet features;
+        features.GlDirectMem.setEnabled(true);
+        features.VulkanQueueSubmitWithCommands.setEnabled(true);
+        mVkEmu = VkEmulation::create(mVk, {}, features);
+        ASSERT_NE(mVkEmu, nullptr);
+        VkDecoderGlobalState::initialize(mVkEmu.get());
+        mState = VkDecoderGlobalState::get();
+        ASSERT_NE(mState, nullptr);
+        mThreadInfo = std::make_unique<RenderThreadInfoVk>();
+        mThreadInfo->ctx_id = 1;
+        ASSERT_NO_FATAL_FAILURE(createInstanceAndDevice());
+
+        mResources = ProcessResources::create();
+        sWaiting = 0;
+        sRelease = false;
+        VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+        ASSERT_NE(deviceVk, nullptr);
+        deviceVk->vkDeviceWaitIdle = [](VkDevice) -> VkResult {
+            ++sWaiting;
+            waitFor([] { return sRelease.load(); });
+            return VK_SUCCESS;
+        };
+    }
+
+    void TearDown() override {
+        sRelease = true;
+        VkDecoderGlobalStateTest::TearDown();
+    }
+
+    static bool waitFor(const std::function<bool()>& done) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!done()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    }
+
+    // Decodes one command on a thread of its own. The future is false if it had to be stopped.
+    std::future<bool> decode(Stream& stream, uint32_t opcode, uint32_t seqno, uint64_t argument) {
+        return std::async(std::launch::async, [this, &stream, opcode, seqno, argument] {
+            std::vector<uint8_t> packet(20, 0);
+            const uint32_t packetLen = 20;
+            std::memcpy(packet.data(), &opcode, sizeof(opcode));
+            std::memcpy(packet.data() + 4, &packetLen, sizeof(packetLen));
+            std::memcpy(packet.data() + 8, &seqno, sizeof(seqno));
+            std::memcpy(packet.data() + 12, &argument, sizeof(argument));
+            std::atomic<bool> shouldExit{false};
+            std::atomic<bool> done{false};
+            std::thread watchdog([&] {
+                if (!waitFor([&] { return done.load(); })) shouldExit = true;
+            });
+            VkDecoder decoder;
+            TrivialStream trivialStream;
+            GfxApiLogger logger;
+            const VkDecoderContext context = {
+                .processName = "seqno-order-test",
+                .gfxApiLogger = &logger,
+                .shouldExit = &shouldExit,
+                .sequenceStream = &stream,
+            };
+            const size_t consumed = decoder.decode(packet.data(), packet.size(), &trivialStream,
+                                                   mResources.get(), context);
+            done = true;
+            watchdog.join();
+            return consumed == packet.size();
+        });
+    }
+    std::future<bool> decodeWait(Stream& stream, uint32_t seqno) {
+        return decode(stream, OP_vkDeviceWaitIdle, seqno,
+                      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mBoxedDevice)));
+    }
+    std::future<bool> decodeOther(Stream& stream, uint32_t seqno) {
+        return decode(stream, OP_vkTraceAsyncGOOGLE, seqno, /*argument=*/seqno);
+    }
+
+    uint32_t count() { return mResources->getSequenceNumberPtr()->load(); }
+
+    std::unique_ptr<ProcessResources> mResources;
+    static inline std::atomic<int> sWaiting{0};
+    static inline std::atomic<bool> sRelease{false};
+};
+
+// Thread 1 waits for the GPU. Thread 2 took number 2 and waits for a lock of thread 3, whose
+// command 3 is what thread 1 waits for.
+TEST_F(VkDecoderSequenceOrderTest, CommandRunsEarlyWhileAnotherThreadWaitsForTheGpu) {
+    Stream stream1(9120);
+    Stream stream2(9120);
+    Stream stream3(9120);
+    std::future<bool> wait1 = decodeWait(stream1, 1);
+    ASSERT_TRUE(waitFor([] { return sWaiting == 1; }));
+    EXPECT_EQ(1u, count());
+
+    EXPECT_TRUE(decodeOther(stream3, 3).get());
+    EXPECT_FALSE(sRelease) << "thread 1 has to be still waiting";
+    EXPECT_EQ(1u, count());
+
+    sRelease = true;
+    EXPECT_TRUE(wait1.get());
+    EXPECT_TRUE(decodeOther(stream2, 2).get());
+    EXPECT_TRUE(decodeOther(stream2, 4).get());
+    EXPECT_EQ(4u, count());
+}
+
+// The wait itself runs early. When number 1 comes the order goes on, though the wait isn't over.
+TEST_F(VkDecoderSequenceOrderTest, EarlyWaitEndsItsTurnBeforeItWaits) {
+    Stream stream1(9121);
+    Stream stream2(9121);
+    std::future<bool> wait2 = decodeWait(stream2, 2);
+    ASSERT_TRUE(waitFor([] { return sWaiting == 1; }));
+    EXPECT_EQ(0u, count());
+
+    EXPECT_TRUE(decodeOther(stream1, 1).get());
+    EXPECT_TRUE(decodeOther(stream1, 3).get());
+    EXPECT_EQ(3u, count());
+    EXPECT_FALSE(sRelease) << "command 2 has to be still waiting";
+
+    sRelease = true;
+    EXPECT_TRUE(wait2.get());
+    EXPECT_FALSE(mResources->getSequenceOrder()->hasEarly());
+}
+
 class VkDecoderGlobalStateExportFenceRecycleTest : public VkDecoderGlobalStateTest {
    protected:
     struct DeviceRig {

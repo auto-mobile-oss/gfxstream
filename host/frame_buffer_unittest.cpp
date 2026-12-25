@@ -17,6 +17,7 @@
 
 #include "frame_buffer.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -3385,6 +3386,78 @@ TEST_F(FrameBufferTest, CleanupProcGLObjects) {
     EXPECT_TRUE(mFb->getEmulationGl()->hasContextsOrWindowSurfaces());
     mFb->drainGlRenderThreadResources();
     EXPECT_FALSE(mFb->getEmulationGl()->hasContextsOrWindowSurfaces());
+}
+
+// A snapshot has the commands that ran early only if there are any. Without them its format is the
+// one it had before they were kept.
+TEST_F(FrameBufferTest, SnapshotKeepsCommandsThatRanEarly) {
+    constexpr uint64_t kPuid = 0x1122334455667788ull;
+    constexpr uint64_t kHaveEarlyCommands = 1ull << 63;
+    mFb->createGraphicsProcessResources(kPuid);
+    mFb->getProcessResources(kPuid)->getSequenceNumberPtr()->store(7);
+
+    auto find = [this](const MemStream& part) {
+        const auto& all = mSnapshotStream->buffer();
+        const auto& bytes = part.buffer();
+        const auto it = std::search(all.begin(), all.end(), bytes.begin(), bytes.end());
+        return it == all.end() ? std::string::npos : static_cast<size_t>(it - all.begin());
+    };
+    auto load = [this](const MemStream& snapshot) {
+        mFb->bindContext(0, 0, 0);
+        MemStream stream{MemStream::Buffer(snapshot.buffer())};
+        return mFb->onLoad(&stream, mSnapshotTextureSaverLoader);
+    };
+
+    // The old format: how many processes, and the id and the count of each.
+    saveSnapshot();
+    MemStream oldPart;
+    oldPart.putBe64(1);
+    oldPart.putBe64(kPuid);
+    oldPart.putBe32(7);
+    ASSERT_NE(std::string::npos, find(oldPart));
+    ASSERT_TRUE(load(*mSnapshotStream));
+    auto resources = mFb->getProcessResources(kPuid);
+    ASSERT_NE(nullptr, resources);
+    EXPECT_EQ(7u, resources->getSequenceNumberPtr()->load());
+    EXPECT_FALSE(resources->getSequenceOrder()->hasEarly());
+
+    // Command 9 runs before 8.
+    {
+        SequenceStream stream;
+        stream.join(kPuid);
+        SequenceOrder::EarlyRun run;
+        SequenceOrder::Wait wait(*resources->getSequenceOrder(), &stream, 9);
+        EXPECT_FALSE(wait.mayRunEarly(0, &run));
+        ASSERT_TRUE(wait.mayRunEarly(SequenceOrder::kFirstStallUs, &run));
+        run.turns()->fetch_add(1);
+    }
+    saveSnapshot();
+    MemStream newPart;
+    newPart.putBe64(1 | kHaveEarlyCommands);
+    newPart.putBe64(kPuid);
+    newPart.putBe32(7);
+    newPart.putBe32(1);
+    newPart.putBe32(9);
+    const size_t firstAt = find(newPart);
+    newPart.putBe32(9);
+    ASSERT_NE(std::string::npos, firstAt);
+    ASSERT_EQ(firstAt, find(newPart));
+    resources.reset();
+    ASSERT_TRUE(load(*mSnapshotStream));
+    resources = mFb->getProcessResources(kPuid);
+    ASSERT_NE(nullptr, resources);
+    EXPECT_EQ(7u, resources->getSequenceNumberPtr()->load());
+    ASSERT_TRUE(resources->getSequenceOrder()->hasEarly());
+    resources->getSequenceNumberPtr()->store(8);
+    EXPECT_TRUE(resources->getSequenceOrder()->skipEarly());
+    EXPECT_EQ(9u, resources->getSequenceNumberPtr()->load());
+
+    // A file that says command 0 ran early at that count is refused, and a good one loads after it.
+    resources.reset();
+    MemStream::Buffer bytes = mSnapshotStream->buffer();
+    bytes[firstAt + newPart.buffer().size() - 5] = 0;
+    EXPECT_FALSE(load(MemStream(std::move(bytes))));
+    EXPECT_TRUE(load(*mSnapshotStream));
 }
 
 TEST_F(FrameBufferTest, SnapshotPreserves64BitGuestPuidAndProcCleanup) {

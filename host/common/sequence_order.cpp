@@ -15,7 +15,9 @@
 #include "gfxstream/host/sequence_order.h"
 
 #include <algorithm>
+#include <iterator>
 #include <unordered_map>
+#include <utility>
 
 namespace gfxstream {
 namespace host {
@@ -37,9 +39,6 @@ StreamRegistry& registry() {
 // still to come give less than kPassed, also around the wrap of the 32 bit numbers.
 uint32_t before(uint32_t number, uint32_t count) { return number - count - 1; }
 constexpr uint32_t kPassed = 1u << 31;
-
-// Every range but the last ends at a number that some guest thread still holds back.
-constexpr uint32_t kMaxSavedRanges = 1u << 16;
 
 }  // namespace
 
@@ -65,23 +64,6 @@ void SequenceStream::leave() {
     mProcess = 0;
 }
 
-bool SequenceStream::othersAreIdleOrWaiting() const {
-    StreamRegistry& all = registry();
-    std::lock_guard<std::mutex> lock(all.mutex);
-    if (!mProcess) return false;
-    for (const SequenceStream* stream : all.streams[mProcess]) {
-        if (stream == this || stream->mState.load(std::memory_order_seq_cst) == State::kWaiting) {
-            continue;
-        }
-        // In this order. If the reader takes the bytes in between, it says it is busy first.
-        if (stream->hasUnread() ||
-            stream->mState.load(std::memory_order_seq_cst) != State::kIdle) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool SequenceOrder::Wait::mayRunEarly(uint64_t nowUs, EarlyRun* run) {
     if (!mStream) return false;
     if (!mWaiting) mOrder.startWaiting(*this);
@@ -104,7 +86,7 @@ bool SequenceOrder::Wait::mayRunEarly(uint64_t nowUs, EarlyRun* run) {
 void SequenceOrder::startWaiting(Wait& wait) {
     std::lock_guard<std::mutex> lock(mMutex);
     mWaiting.push_back(wait.mNumber);
-    wait.mStream->mState.store(SequenceStream::State::kWaiting, std::memory_order_seq_cst);
+    wait.mStream->setState(SequenceStream::State::kWaiting);
     wait.mWaiting = true;
 }
 
@@ -115,8 +97,51 @@ void SequenceOrder::stopWaiting(Wait& wait) {
 
 void SequenceOrder::removeWaitingLocked(Wait& wait) {
     mWaiting.erase(std::find(mWaiting.begin(), mWaiting.end(), wait.mNumber));
-    wait.mStream->mState.store(SequenceStream::State::kBusy, std::memory_order_seq_cst);
+    wait.mStream->setState(SequenceStream::State::kBusy);
     wait.mWaiting = false;
+}
+
+bool SequenceOrder::othersHoldNothingLocked(const SequenceStream& mine) const {
+    using State = SequenceStream::State;
+    StreamRegistry& all = registry();
+    std::lock_guard<std::mutex> lock(all.mutex);
+    if (!mine.mProcess) return false;
+    for (const SequenceStream* stream : all.streams[mine.mProcess]) {
+        if (stream == &mine) continue;
+        // First the stream, then its reader: a reader that takes bytes says so before they are gone
+        // from the stream. If it did so after this look, they came too late to matter.
+        const bool unread = stream->hasUnread();
+        const uint64_t packed = stream->mState.load(std::memory_order_seq_cst);
+        switch (static_cast<State>(packed >> 32)) {
+            case State::kWaiting:
+                // Its number is higher, and so are those of what it holds after that.
+                break;
+            case State::kIdle:
+                if (unread) return false;
+                break;
+            case State::kRunning:
+                // A turn that has ended stays so, whatever the reader does by now.
+                if (unread || !turnHasEndedLocked(static_cast<uint32_t>(packed))) return false;
+                break;
+            case State::kBusy:
+                return false;
+        }
+    }
+    return true;
+}
+
+bool SequenceOrder::turnHasEndedLocked(uint32_t number) const {
+    if (before(number, mCounter.load(std::memory_order_seq_cst)) >= kPassed) return true;
+    if (isDoneLocked(number)) return true;
+    return std::any_of(mRunning.begin(), mRunning.end(), [number](const Early& e) {
+        return e.number == number && e.turns.load(std::memory_order_seq_cst) != 0;
+    });
+}
+
+bool SequenceOrder::isDoneLocked(uint32_t number) const {
+    return std::any_of(mDone.begin(), mDone.end(), [number](const Range& range) {
+        return number - range.first <= range.last - range.first;
+    });
 }
 
 bool SequenceOrder::tryRunEarly(Wait& wait, uint32_t count, EarlyRun* run) {
@@ -127,7 +152,14 @@ bool SequenceOrder::tryRunEarly(Wait& wait, uint32_t count, EarlyRun* run) {
     for (const uint32_t number : mWaiting) {
         if (before(number, count) < mine) return false;
     }
-    if (!wait.mStream->othersAreIdleOrWaiting()) return false;
+    // The guest gives each number once. If one comes twice, the second waits, as it does in order.
+    if (isDoneLocked(wait.mNumber) ||
+        std::any_of(mRunning.begin(), mRunning.end(),
+                    [&wait](const Early& e) { return e.number == wait.mNumber; })) {
+        return false;
+    }
+    if (mRunning.size() + mDone.size() >= kMaxEarlyRanges) return false;
+    if (!othersHoldNothingLocked(*wait.mStream)) return false;
     // If a lower number came and ran since `count` was read, it may be this command's turn.
     if (mCounter.load(std::memory_order_seq_cst) != count) return false;
 
@@ -151,8 +183,11 @@ void SequenceOrder::finish(Early* early) {
 }
 
 void SequenceOrder::addDoneLocked(uint32_t number) {
-    // The counter can't pass `number` while we hold the lock, and so not what is in mDone either.
+    // The counter can't pass `number` while we hold the lock, and so not what is in mDone either,
+    // unless the guest gave a number twice.
     const uint32_t count = mCounter.load(std::memory_order_seq_cst);
+    dropPassedLocked(count);
+    if (before(number, count) >= kPassed) return;
     auto next = std::find_if(mDone.begin(), mDone.end(), [&](const Range& range) {
         return before(range.first, count) > before(number, count);
     });
@@ -170,12 +205,24 @@ void SequenceOrder::addDoneLocked(uint32_t number) {
     }
 }
 
+void SequenceOrder::dropPassedLocked(uint32_t count) {
+    // There is something to drop only if the guest gave a number twice, and one of them ran early.
+    const auto ahead = std::find_if(mDone.begin(), mDone.end(), [count](const Range& range) {
+        return before(range.last, count) < kPassed;
+    });
+    mDone.erase(mDone.begin(), ahead);
+    if (!mDone.empty() && before(mDone.front().first, count) >= kPassed) {
+        mDone.front().first = count + 1;
+    }
+}
+
 bool SequenceOrder::skipEarlySlow() {
     std::lock_guard<std::mutex> lock(mMutex);
     bool moved = false;
     while (true) {
         uint32_t count = mCounter.load(std::memory_order_seq_cst);
         const uint32_t next = count + 1;
+        dropPassedLocked(count);
         if (!mDone.empty() && mDone.front().first == next) {
             // Nothing else moves the counter now: command `next` had its turn.
             if (!mCounter.compare_exchange_strong(count, mDone.front().last)) continue;
@@ -205,8 +252,10 @@ bool SequenceOrder::hasEarly() const {
     return !mDone.empty();
 }
 
-void SequenceOrder::saveEarly(gfxstream::Stream* stream) const {
+void SequenceOrder::saveEarly(gfxstream::Stream* stream) {
     std::lock_guard<std::mutex> lock(mMutex);
+    dropPassedLocked(mCounter.load(std::memory_order_seq_cst));
+    updateEarlyCountLocked();
     stream->putBe32(static_cast<uint32_t>(mDone.size()));
     for (const Range& range : mDone) {
         stream->putBe32(range.first);
@@ -216,14 +265,24 @@ void SequenceOrder::saveEarly(gfxstream::Stream* stream) const {
 
 bool SequenceOrder::loadEarly(gfxstream::Stream* stream) {
     std::lock_guard<std::mutex> lock(mMutex);
-    const uint32_t count = stream->getBe32();
-    if (count > kMaxSavedRanges) return false;
-    mDone.clear();
-    for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t count = mCounter.load(std::memory_order_seq_cst);
+    const uint32_t size = stream->getBe32();
+    if (stream->hasErrors() || size > kMaxEarlyRanges) return false;
+    std::vector<Range> done;
+    for (uint32_t i = 0; i < size; ++i) {
         const uint32_t first = stream->getBe32();
         const uint32_t last = stream->getBe32();
-        mDone.push_back(Range{first, last});
+        if (stream->hasErrors()) return false;
+        // Ahead of the counter, and with a missing number before each but the first.
+        if (before(first, count) > before(last, count) || before(last, count) >= kPassed) {
+            return false;
+        }
+        if (!done.empty() && before(first, count) <= before(done.back().last, count) + 1) {
+            return false;
+        }
+        done.push_back(Range{first, last});
     }
+    mDone = std::move(done);
     updateEarlyCountLocked();
     return true;
 }

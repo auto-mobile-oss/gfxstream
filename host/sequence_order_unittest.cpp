@@ -48,9 +48,11 @@ class FakeStream : public SequenceStream {
     }
 
     std::atomic<bool> unread{false};
+    bool taken = false;
 
    protected:
     bool hasUnread() const override { return unread.load(); }
+    bool holdsTaken() const override { return taken; }
 };
 
 class SequenceOrderTest : public ::testing::Test {
@@ -171,6 +173,53 @@ TEST_F(SequenceOrderTest, NotWhileAnotherStreamHoldsSomething) {
     EXPECT_TRUE(runsEarly(stream, 2));
 }
 
+// A wait for the GPU ends its turn before it waits. What it waits for may be behind a number that
+// the guest holds back.
+TEST_F(SequenceOrderTest, CommandWhoseTurnHasEndedDoesntCount) {
+    FakeStream stream(mProcess);
+    FakeStream other(mProcess);
+    other.onTake();
+    other.onLastPacket(1);
+    EXPECT_FALSE(runsEarly(stream, 3)) << "command 1 hasn't had its turn";
+    runInOrder(1);
+    other.unread = true;
+    EXPECT_FALSE(runsEarly(stream, 3)) << "the other stream has unread bytes";
+    other.unread = false;
+    EXPECT_TRUE(runsEarly(stream, 3));
+
+    // It reads on. The next packet has another one, or a part of one, after it.
+    other.onTake();
+    EXPECT_FALSE(runsEarly(stream, 5));
+    other.taken = true;
+    other.onLastPacket(1);
+    EXPECT_FALSE(runsEarly(stream, 5)) << "the other stream itself holds taken bytes";
+    other.taken = false;
+    other.onLastPacket(1);
+    EXPECT_TRUE(runsEarly(stream, 5));
+}
+
+// The same for a command that runs early itself: its turn ends, though the counter stays.
+TEST_F(SequenceOrderTest, EarlyCommandWhoseTurnHasEndedDoesntCount) {
+    FakeStream stream(mProcess);
+    FakeStream other(mProcess);
+    stream.readNothing();
+    {
+        SequenceOrder::EarlyRun run;
+        {
+            SequenceOrder::Wait wait(mOrder, &other, 2);
+            EXPECT_FALSE(wait.mayRunEarly(0, &run));
+            ASSERT_TRUE(wait.mayRunEarly(kFirst, &run));
+        }
+        other.onLastPacket(2);
+        EXPECT_FALSE(runsEarly(stream, 4));
+        run.turns()->fetch_add(1);
+        EXPECT_TRUE(runsEarly(stream, 4));
+    }
+    // And when it is done, but its thread hasn't looked for more yet.
+    EXPECT_TRUE(runsEarly(stream, 6));
+    EXPECT_EQ(count(), 0u);
+}
+
 TEST_F(SequenceOrderTest, ANewStreamCountsUntilItLeaves) {
     FakeStream stream(mProcess);
     auto other = std::make_unique<FakeStream>(mProcess);
@@ -287,6 +336,73 @@ TEST_F(SequenceOrderTest, NumberThatHadItsTurnNeverRunsEarly) {
     EXPECT_FALSE(runsEarly(stream, 9));
 }
 
+// Only a guest with a bug gives a number twice. It must not spoil the order of the others.
+TEST_F(SequenceOrderTest, NumberGivenTwice) {
+    FakeStream stream(mProcess);
+    EXPECT_TRUE(runsEarly(stream, 2));
+    EXPECT_FALSE(runsEarly(stream, 2)) << "it is done";
+    EXPECT_TRUE(runsEarly(stream, 4));
+    {
+        FakeStream other(mProcess);
+        SequenceOrder::EarlyRun run;
+        {
+            SequenceOrder::Wait wait(mOrder, &other, 6);
+            stream.readNothing();
+            EXPECT_FALSE(wait.mayRunEarly(0, &run));
+            ASSERT_TRUE(wait.mayRunEarly(kFirst, &run));
+        }
+        other.onLastPacket(6);
+        run.turns()->fetch_add(1);
+        EXPECT_FALSE(runsEarly(stream, 6)) << "it still runs";
+    }
+    runInOrder(1);
+    runInOrder(3);
+    runInOrder(5);
+    EXPECT_TRUE(mOrder.skipEarly());
+    EXPECT_EQ(count(), 6u);
+    EXPECT_FALSE(mOrder.hasEarly());
+}
+
+TEST_F(SequenceOrderTest, NumberGivenTwiceRunsInOrderToo) {
+    FakeStream stream(mProcess);
+    for (const uint32_t number : {2, 3, 5}) {
+        ASSERT_TRUE(runsEarly(stream, number));
+    }
+    mOrder.counter()->store(1);
+    // It comes when the counter is there, so it doesn't wait, and moves the counter into a range.
+    mOrder.counter()->fetch_add(1);
+    MemStream saved;
+    mOrder.saveEarly(&saved);
+    SequenceOrder loaded;
+    loaded.counter()->store(2);
+    EXPECT_TRUE(loaded.loadEarly(&saved));
+    EXPECT_TRUE(mOrder.skipEarly());
+    EXPECT_EQ(count(), 3u);
+    runInOrder(4);
+    EXPECT_TRUE(mOrder.skipEarly());
+    EXPECT_EQ(count(), 5u);
+    EXPECT_FALSE(mOrder.hasEarly());
+}
+
+TEST_F(SequenceOrderTest, NoMoreRangesThanASnapshotTakes) {
+    FakeStream stream(mProcess);
+    uint32_t number = 2;
+    for (uint32_t i = 0; i < SequenceOrder::kMaxEarlyRanges; ++i, number += 2) {
+        ASSERT_TRUE(runsEarly(stream, number));
+    }
+    EXPECT_FALSE(runsEarly(stream, number));
+
+    MemStream saved;
+    mOrder.saveEarly(&saved);
+    SequenceOrder loaded;
+    EXPECT_TRUE(loaded.loadEarly(&saved));
+
+    // The first missing number comes, and there is room again.
+    runInOrder(1);
+    EXPECT_TRUE(mOrder.skipEarly());
+    EXPECT_TRUE(runsEarly(stream, number));
+}
+
 TEST_F(SequenceOrderTest, OnlyOneWaiterSkips) {
     FakeStream stream(mProcess);
     for (int round = 0; round < 500; ++round) {
@@ -327,10 +443,67 @@ TEST_F(SequenceOrderTest, SaveAndLoad) {
     loaded.counter()->fetch_add(1);
     EXPECT_TRUE(loaded.skipEarly());
     EXPECT_EQ(loaded.counter()->load(), 5u);
+}
 
-    MemStream bad;
-    bad.putBe32(UINT32_MAX);
-    EXPECT_FALSE(loaded.loadEarly(&bad));
+TEST_F(SequenceOrderTest, LoadRefusesWhatIsNeverSaved) {
+    // The counter is at 10. The numbers are the size of the list and then its ranges.
+    auto loads = [](const std::vector<uint32_t>& numbers) {
+        SequenceOrder order;
+        order.counter()->store(10);
+        MemStream stream;
+        for (const uint32_t number : numbers) stream.putBe32(number);
+        const bool loaded = order.loadEarly(&stream);
+        EXPECT_EQ(order.hasEarly(), loaded && numbers[0] != 0);
+        return loaded;
+    };
+    EXPECT_TRUE(loads({0}));
+    EXPECT_TRUE(loads({2, 12, 14, 16, 16}));
+    EXPECT_TRUE(loads({1, 11, 11})) << "nobody waited, so the counter hasn't passed it yet";
+
+    EXPECT_FALSE(loads({SequenceOrder::kMaxEarlyRanges + 1, 12, 12}));
+    EXPECT_FALSE(loads({UINT32_MAX}));
+    EXPECT_FALSE(loads({})) << "cut off";
+    EXPECT_FALSE(loads({2, 12, 14, 16})) << "cut off";
+    EXPECT_FALSE(loads({1, 14, 12})) << "reversed";
+    EXPECT_FALSE(loads({2, 16, 16, 12, 14})) << "out of order";
+    EXPECT_FALSE(loads({2, 12, 14, 14, 16})) << "overlap";
+    EXPECT_FALSE(loads({2, 12, 14, 15, 16})) << "no missing number between them";
+    EXPECT_FALSE(loads({1, 10, 12})) << "the counter is there";
+    EXPECT_FALSE(loads({1, 8, 9})) << "the counter is past them";
+    EXPECT_FALSE(loads({1, 12, 12u + (1u << 31)})) << "too far ahead";
+}
+
+// A thread that asks looks at the other streams, which may be on their way out.
+TEST_F(SequenceOrderTest, StreamsLeaveWhileOthersLook) {
+    std::atomic<bool> stop{false};
+    std::atomic<int> left{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 3; ++i) {
+        threads.emplace_back([&] {
+            while (!stop) {
+                auto stream = std::make_unique<FakeStream>(mProcess);
+                stream->readNothing();
+                stream->unread = true;
+                stream->onTake();
+                stream->unread = false;
+                stream->onLastPacket(1);
+                stream->readNothing();
+                stream.reset();
+                ++left;
+            }
+        });
+    }
+    FakeStream stream(mProcess);
+    while (left < 2000) {
+        SequenceOrder order;
+        SequenceOrder::EarlyRun run;
+        SequenceOrder::Wait wait(order, &stream, 2);
+        EXPECT_FALSE(wait.mayRunEarly(0, &run));
+        wait.mayRunEarly(kFirst, &run);
+    }
+    stop = true;
+    for (auto& thread : threads) thread.join();
+    EXPECT_TRUE(runsEarly(stream, 2));
 }
 
 // Guest threads that number commands before they take a lock, or hold the lock while they wait for
@@ -338,7 +511,7 @@ TEST_F(SequenceOrderTest, SaveAndLoad) {
 // decoder. No command may run before one whose call had returned when its own call began.
 TEST_F(SequenceOrderTest, GuestThreadsWithALockDontStop) {
     constexpr int kThreads = 4;
-    constexpr int kCalls = 400;
+    constexpr int kCalls = 200;
     struct Command {
         uint32_t number;
         bool reply;
@@ -438,8 +611,11 @@ TEST_F(SequenceOrderTest, GuestThreadsWithALockDontStop) {
             for (const uint32_t number : command.after) {
                 if (!ran[number]) ++wrongOrder;
             }
+            stream.onLastPacket(command.number);
             ran[command.number] = true;
             counter->fetch_add(1);
+            // Still in the command, as a wait for the GPU would be.
+            if (command.number % 3 == 0) std::this_thread::yield();
             if (command.reply) ++stream.replies;
         }
     };

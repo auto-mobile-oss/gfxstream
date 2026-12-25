@@ -4872,7 +4872,8 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
             std::unique_ptr<GuestProcessResources> processResources = GuestProcessResources::create();
             processResources->getSequenceNumberPtr()->store(sequenceNumber);
             if (haveEarlyCommands && !processResources->getSequenceOrder()->loadEarly(stream)) {
-                GFXSTREAM_ERROR("snapshot load: bad list of commands that ran early");
+                GFXSTREAM_ERROR("%s:%d - bad list of commands that ran early in snapshot", __func__,
+                                __LINE__);
                 return false;
             }
             {

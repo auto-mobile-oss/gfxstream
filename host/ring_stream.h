@@ -80,6 +80,7 @@ class RingStream final : public IOStream, public host::SequenceStream {
     virtual void* getDmaForReading(uint64_t guest_paddr) override final;
     virtual void unlockDma(uint64_t guest_paddr) override final;
     bool hasUnread() const override;
+    bool holdsTaken() const override { return mReadBufferLeft != 0; }
 
     void onSave(gfxstream::Stream* stream) override;
     unsigned char* onLoad(gfxstream::Stream* stream) override;

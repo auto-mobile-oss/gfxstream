@@ -36,10 +36,14 @@
 // hasn't returned, so nothing else the application or the driver does can rely on it having run.
 //
 // A missing number is known to be unsent when no other stream of the process holds anything that
-// hasn't run: each is either empty, with its reader holding no bytes, or its reader waits here with
-// a higher number. If the call of some lower K did return before this command's call began, then
-// K's bytes were in their stream before this command's were in ours. We have read ours, so K is
-// seen in its stream, or in the hands of a reader that isn't idle, or it has run.
+// hasn't had its turn. Each reader either waits here with a higher number, or its stream is empty
+// and it holds no bytes but those of a command whose turn has ended. Such a command may still run,
+// as a wait for the GPU does, and what it waits for may be this command.
+//
+// If the call of some lower K did return before this command's call began, then K's bytes were in
+// their stream before this command's were in ours. We have read ours, so K is seen in its stream,
+// or in the hands of a reader, or it has had its turn. What a reader takes after we looked at its
+// stream came later than that.
 //
 // Time decides nothing about safety. It only keeps the check away from ordinary waits.
 
@@ -67,39 +71,50 @@ class SequenceStream {
     void setReaderEmpty() { mReaderEmpty = true; }
     // The stream has nothing to read.
     void onNothingToRead() {
-        if (mReaderEmpty && mState.load(std::memory_order_relaxed) != State::kIdle) {
-            mState.store(State::kIdle, std::memory_order_seq_cst);
-        }
+        if (mReaderEmpty) setState(State::kIdle);
     }
     // The reader is about to take bytes. Must come before they are gone from the stream: other
     // threads look at the stream first and at the reader second.
     void onTake() {
         mReaderEmpty = false;
-        if (mState.load(std::memory_order_relaxed) != State::kBusy) {
-            mState.store(State::kBusy, std::memory_order_seq_cst);
-        }
+        setState(State::kBusy);
+    }
+    // The reader is about to run command `number`, and holds no bytes after it.
+    void onLastPacket(uint32_t number) {
+        if (!holdsTaken()) setState(State::kRunning, number);
     }
 
    protected:
     // Whether the guest has written something that wasn't taken yet. Called by any thread. A stream
     // that can't tell says yes, and then no command of the process runs early.
     virtual bool hasUnread() const { return true; }
+    // Whether the stream itself keeps bytes that were taken and that the reader hasn't got yet.
+    // Called by the reader's thread.
+    virtual bool holdsTaken() const { return false; }
 
    private:
     friend class SequenceOrder;
     enum class State : uint32_t {
-        // Holds bytes, or runs a command.
+        // Holds bytes that may be a command that hasn't had its turn.
         kBusy,
         // Holds nothing, and found nothing when it last looked.
         kIdle,
         // Is one of SequenceOrder::mWaiting. Changes to and from this under its lock.
         kWaiting,
+        // Holds one command, which has its turn or had it.
+        kRunning,
     };
 
-    // Whether every other stream of this one's process is idle or waits for its turn.
-    bool othersAreIdleOrWaiting() const;
+    void setState(State state, uint32_t number = 0) {
+        const uint64_t packed = static_cast<uint64_t>(state) << 32 | number;
+        if (mState.load(std::memory_order_relaxed) != packed) {
+            mState.store(packed, std::memory_order_seq_cst);
+        }
+    }
 
-    std::atomic<State> mState{State::kBusy};
+    // A State, and below it the number of the command if that is kRunning. In one, so that the
+    // number is always that state's.
+    std::atomic<uint64_t> mState{0};
     bool mReaderEmpty = false;
     // 0 is no process. Written under the registry's lock.
     uint64_t mProcess = 0;
@@ -114,6 +129,10 @@ class SequenceOrder {
     // checks, short enough that a freeze isn't noticed.
     static constexpr uint64_t kFirstStallUs = 50 * 1000;
     static constexpr uint64_t kNextStallUs = 1000;
+    // How many ranges of numbers may have run early that the counter hasn't passed. At that many no
+    // more commands run early. Each needs a guest thread that holds a number back, so an ordinary
+    // process has a few. The value is a choice: it bounds the memory, and the size of a snapshot.
+    static constexpr uint32_t kMaxEarlyRanges = 1024;
 
     SequenceOrder() = default;
     DISALLOW_COPY_ASSIGN_AND_MOVE(SequenceOrder);
@@ -180,8 +199,10 @@ class SequenceOrder {
 
     // Whether a command ran early that the counter hasn't passed.
     bool hasEarly() const;
-    // Saves and loads which commands ran early. No command may be waiting or running.
-    void saveEarly(gfxstream::Stream* stream) const;
+    // Saves and loads which commands ran early. No command may be waiting or running. The counter
+    // is to be set before the load, which returns false and changes nothing if the list can't be
+    // one that was saved at that count.
+    void saveEarly(gfxstream::Stream* stream);
     bool loadEarly(gfxstream::Stream* stream);
 
    private:
@@ -206,6 +227,11 @@ class SequenceOrder {
     void finish(Early* early);
 
     void removeWaitingLocked(Wait& wait) REQUIRES(mMutex);
+    // Whether no stream but `mine` holds a command that hasn't had its turn, unless it waits here.
+    bool othersHoldNothingLocked(const SequenceStream& mine) const REQUIRES(mMutex);
+    bool turnHasEndedLocked(uint32_t number) const REQUIRES(mMutex);
+    bool isDoneLocked(uint32_t number) const REQUIRES(mMutex);
+    void dropPassedLocked(uint32_t count) REQUIRES(mMutex);
     void addDoneLocked(uint32_t number) REQUIRES(mMutex);
     void updateEarlyCountLocked() REQUIRES(mMutex);
 

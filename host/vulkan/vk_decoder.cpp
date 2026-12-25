@@ -202,6 +202,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     }
                 }
                 m_prevSeqno = seqno;
+                if (context.sequenceStream && ptr + packetLen == end) {
+                    context.sequenceStream->onLastPacket(seqno);
+                }
             }
         }
 
