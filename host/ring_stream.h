@@ -105,8 +105,9 @@ class RingStream final : public IOStream {
     uint32_t mBufSize = 0;
 
     // The number of times this RingStream should attempt reading
-    // before going to sleep.
-    static const uint32_t kMaxUnavailableReads = 8;
+    // before going to sleep. Each attempt polls for 6 us, so two of them poll for
+    // about as long as going to sleep and being woken takes.
+    static const uint32_t kMaxUnavailableReads = 2;
     uint32_t mUnavailableReadCount = 0;
 
     size_t mXmits = 0;
