@@ -31,6 +31,8 @@
 #include "gfxstream/BumpPool.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
 #include "gfxstream/host/features.h"
+#include "vulkan/buffer_vk.h"
+#include "vulkan/color_buffer_vk.h"
 #include "vulkan/render_thread_info_vk.h"
 #include "vulkan/vk_decoder_global_state.h"
 #include "vulkan/vk_snapshot_handles.h"
@@ -160,6 +162,28 @@ TEST_F(VkEmulationBufferTransferTest, TreatsZeroSizeTransfersAsNoOp) {
     EXPECT_FALSE(mVkEmu->updateBufferFromBytes(kBufferHandle, kBufferSize + 1, 0, &byte));
 
     mVkEmu->teardownVkBuffer(kBufferHandle);
+}
+
+// The guest sizes these blobs from its own buffer or image, so the host's size is not reported.
+TEST_F(VkEmulationBufferTransferTest, ExportedBlobsReportNoSize) {
+    if (mVkEmu->getExternalMemoryMode() != ExternalMemory::Mode::OpaqueFd ||
+        !mVkEmu->supportsExternalMemoryImport()) {
+        GTEST_SKIP() << "The driver exports no file descriptors.";
+    }
+
+    auto buffer = BufferVk::create(*mVkEmu, /*handle=*/20, /*size=*/4096, /*vulkanOnly=*/true);
+    ASSERT_NE(buffer, nullptr);
+    auto bufferBlob = buffer->exportBlob();
+    ASSERT_TRUE(bufferBlob.has_value());
+    EXPECT_EQ(bufferBlob->size, 0u);
+
+    auto colorBuffer = ColorBufferVk::create(
+        *mVkEmu, /*handle=*/21, /*width=*/64, /*height=*/64, GfxstreamFormat::R8G8B8A8_UNORM,
+        /*vulkanOnly=*/true, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, /*mipLevels=*/1);
+    ASSERT_NE(colorBuffer, nullptr);
+    auto colorBufferBlob = colorBuffer->exportBlob();
+    ASSERT_TRUE(colorBufferBlob.has_value());
+    EXPECT_EQ(colorBufferBlob->size, 0u);
 }
 
 TEST_F(VkEmulationBufferTransferTest, RejectsUndersizedDepthStencilColorBufferTransfers) {

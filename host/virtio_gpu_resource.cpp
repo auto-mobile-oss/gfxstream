@@ -200,6 +200,23 @@ int fillExportHandle(struct stream_renderer_handle* outHandle, BlobDescriptorTyp
     return 0;
 }
 
+// Whether a blob of `blobSize` bytes lies within the pages of its allocation. Both sizes are
+// rounded up to whole pages: guests round a blob's size up and allocations are mapped in whole
+// pages.
+bool BlobFitsAllocation(uint32_t resourceId, uint64_t blobSize, uint64_t allocationSize,
+                        uint32_t pageSize) {
+    const auto pageCount = [pageSize](uint64_t size) {
+        return size / pageSize + (size % pageSize != 0 ? 1 : 0);
+    };
+    if (pageCount(blobSize) <= pageCount(allocationSize)) {
+        return true;
+    }
+    GFXSTREAM_ERROR("Blob resource %u of %" PRIu64
+                    " bytes is larger than its allocation of %" PRIu64 " bytes.",
+                    resourceId, blobSize, allocationSize);
+    return false;
+}
+
 }  // namespace
 
 /*static*/
@@ -326,7 +343,7 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
         ManagedDescriptor managedHandle(static_cast<DescriptorType>(handle->os_handle));
         ExternalObjectManager::get()->addBlobDescriptorInfo(
             contextId, createBlobArgs->blob_id, std::move(managedHandle), handle->handle_type, 0,
-            std::nullopt);
+            std::nullopt, createBlobArgs->size, /*memoryId=*/0);
 #else
         GFXSTREAM_ERROR("Failed to create blob: unimplemented external blob.");
         return std::nullopt;
@@ -340,6 +357,12 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
                 contextId, createBlobArgs->blob_id);
         }
         if (descriptorInfoOpt) {
+            if (descriptorInfoOpt->size != 0 &&
+                !BlobFitsAllocation(resourceId, createBlobArgs->size, descriptorInfoOpt->size,
+                                    pageSize)) {
+                resource.Destroy();
+                return std::nullopt;
+            }
             resource.mBlobMemory.emplace(
                 std::make_shared<BlobDescriptorInfo>(std::move(*descriptorInfoOpt)));
         } else {
@@ -347,6 +370,11 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
                 ExternalObjectManager::get()->removeMapping(contextId, createBlobArgs->blob_id);
             if (!memoryMappingOpt) {
                 GFXSTREAM_ERROR("Failed to create blob: no external blob descriptor or mapping.");
+                return std::nullopt;
+            }
+            if (!BlobFitsAllocation(resourceId, createBlobArgs->size, memoryMappingOpt->size,
+                                    pageSize)) {
+                resource.Destroy();
                 return std::nullopt;
             }
             resource.mBlobMemory.emplace(std::move(*memoryMappingOpt));
@@ -1183,7 +1211,7 @@ std::optional<VirtioGpuResourceSnapshot> VirtioGpuResource::Snapshot() const {
 }
 
 /*static*/ std::optional<VirtioGpuResource> VirtioGpuResource::Restore(
-    const VirtioGpuResourceSnapshot& resourceSnapshot) {
+    uint32_t pageSize, const VirtioGpuResourceSnapshot& resourceSnapshot) {
     VirtioGpuResource resource = {};
     resource.mId = resourceSnapshot.id();
     resource.mResourceType = static_cast<VirtioGpuResourceType>(resourceSnapshot.type());
@@ -1232,6 +1260,11 @@ std::optional<VirtioGpuResourceSnapshot> VirtioGpuResource::Snapshot() const {
                 GFXSTREAM_ERROR("Failed to restore resource: failed to find blob descriptor info.");
                 return std::nullopt;
             }
+            if (resource.mCreateBlobArgs && descriptorInfoOpt->size != 0 &&
+                !BlobFitsAllocation(resource.mId, resource.mCreateBlobArgs->size,
+                                    descriptorInfoOpt->size, pageSize)) {
+                return std::nullopt;
+            }
 
             resource.mBlobMemory.emplace(
                 std::make_shared<BlobDescriptorInfo>(std::move(*descriptorInfoOpt)));
@@ -1243,6 +1276,11 @@ std::optional<VirtioGpuResourceSnapshot> VirtioGpuResource::Snapshot() const {
             auto memoryMappingOpt = ExternalObjectManager::get()->removeMapping(
                 snapshotDescriptorInfo.context_id(), snapshotDescriptorInfo.blob_id());
             if (memoryMappingOpt) {
+                if (resource.mCreateBlobArgs &&
+                    !BlobFitsAllocation(resource.mId, resource.mCreateBlobArgs->size,
+                                        memoryMappingOpt->size, pageSize)) {
+                    return std::nullopt;
+                }
                 resource.mBlobMemory.emplace(std::move(*memoryMappingOpt));
             }
         }
@@ -1261,6 +1299,7 @@ std::optional<VirtioGpuResourceSnapshot> VirtioGpuResource::Snapshot() const {
                 std::memset(resource.mOrphanedBlobMemory->addr, 0, resource.mCreateBlobArgs->size);
                 resource.mBlobMemory.emplace(HostMemInfo{
                     .addr = resource.mOrphanedBlobMemory->addr,
+                    .size = resource.mCreateBlobArgs->size,
                     .caching = STREAM_RENDERER_MAP_CACHE_CACHED,
                 });
             }

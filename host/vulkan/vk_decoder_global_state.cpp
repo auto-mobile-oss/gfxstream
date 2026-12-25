@@ -1153,8 +1153,9 @@ class VkDecoderGlobalState::Impl {
                     if (existingBlobId) {
                         ExternalObjectManager::get()->removeMapping(*ctxIdOpt, existingBlobId);
                     }
-                    ExternalObjectManager::get()->addMapping(*ctxIdOpt, blobIdToRestore,
-                                                             it->second.ptr, it->second.caching);
+                    ExternalObjectManager::get()->addMapping(
+                        *ctxIdOpt, blobIdToRestore, it->second.ptr, it->second.size,
+                        it->second.caching, (uint64_t)it->first);
                 }
             }
 
@@ -5934,7 +5935,8 @@ class VkDecoderGlobalState::Impl {
 
         ManagedDescriptor descriptor(handle);
         ExternalObjectManager::get()->addSyncDescriptorInfo(
-            virtioGpuContextId, syncId, std::move(descriptor), /*streamHandleType*/ 0);
+            virtioGpuContextId, syncId, std::move(descriptor), /*streamHandleType*/ 0,
+            getCurrentProcessResources().get());
         return VK_SUCCESS;
     }
 
@@ -9631,6 +9633,9 @@ class VkDecoderGlobalState::Impl {
 
     void destroyMemoryWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
                                         VkDeviceMemory memory, MemoryInfo& memoryInfo) {
+        // No blob may be created from this memory once it is freed.
+        ExternalObjectManager::get()->removeMemoryRecords((uint64_t)memory);
+
         if (memoryInfo.directMapped) {
             // if direct mapped, we leave it up to the guest address space driver
             // to control the unmapping of kvm slot on the host side
@@ -10113,6 +10118,8 @@ class VkDecoderGlobalState::Impl {
     VkResult vkGetBlobInternal(Boxed<VkDevice> boxed_device, VkDeviceMemory memory, uint64_t hostBlobId) {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
+        const std::shared_ptr<const ProcessResources> processResources =
+            getCurrentProcessResources();
 
         std::lock_guard<std::mutex> lock(mMutex);
 
@@ -10129,9 +10136,8 @@ class VkDecoderGlobalState::Impl {
         auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
         if (!deviceInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-        if (hostBlobId) {
-            info->hostmemId = hostBlobId;
-        } else {
+        const bool hasHostmemId = hostBlobId != 0;
+        if (!hasHostmemId) {
             hostBlobId = info->blobId;
         }
 
@@ -10152,15 +10158,16 @@ class VkDecoderGlobalState::Impl {
             // handles.
             ExternalObjectManager::get()->addBlobDescriptorInfo(
                 virtioGpuContextId, hostBlobId,
-                ManagedDescriptor(info->sharedMemory->releaseHandle()),
-                STREAM_HANDLE_TYPE_MEM_SHM, info->caching, std::nullopt);
+                ManagedDescriptor(info->sharedMemory->releaseHandle()), STREAM_HANDLE_TYPE_MEM_SHM,
+                info->caching, std::nullopt, info->size, (uint64_t)memory, processResources.get());
         } else if (getFeatures().ExternalBlob.enabled() || info->boundColorBuffer.has_value()) {
             // A ColorBuffer's memory must always be exported for scanout, regardless of
             // ExternalBlob (which only governs the map_blob transport for non-scanout memory).
 #ifdef __APPLE__
             if (m_vkEmulation &&
                 m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::Metal) {
-                GFXSTREAM_FATAL("ExternalBlob feature is not supported with external memory metal");
+                GFXSTREAM_ERROR("Exporting a blob is not supported with external memory metal.");
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
 #endif
 
@@ -10195,10 +10202,13 @@ class VkDecoderGlobalState::Impl {
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
             auto& exportedMemory = *exportedMemoryOpt;
+            // The guest sizes a color buffer's blob from its own image, not from the host's.
+            const uint64_t checkedSize = info->boundColorBuffer.has_value() ? 0 : info->size;
             ExternalObjectManager::get()->addBlobDescriptorInfo(
                 virtioGpuContextId, hostBlobId, std::move(exportedMemory.descriptor),
                 exportedMemory.streamHandleType, info->caching,
-                std::optional<VulkanInfo>(vulkanInfo));
+                std::optional<VulkanInfo>(vulkanInfo), checkedSize, (uint64_t)memory,
+                processResources.get());
         } else {
             if (!info->needUnmap) {
                 VkResult mapResult = vk->vkMapMemory(device, memory, 0, info->size, 0, &info->ptr);
@@ -10227,8 +10237,15 @@ class VkDecoderGlobalState::Impl {
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
             ExternalObjectManager::get()->addMapping(virtioGpuContextId, hostBlobId,
-                                                     (void*)(uintptr_t)alignedHva, info->caching);
+                                                     (void*)(uintptr_t)alignedHva, info->size,
+                                                     info->caching, (uint64_t)memory,
+                                                     processResources.get());
             info->virtioGpuMapped = true;
+            info->hostmemId = hostBlobId;
+        }
+
+        // Not before the export succeeded: loading a snapshot maps memory that has this id.
+        if (hasHostmemId) {
             info->hostmemId = hostBlobId;
         }
 
