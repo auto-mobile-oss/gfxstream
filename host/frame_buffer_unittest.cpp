@@ -38,6 +38,7 @@
 #include "gfxstream/host/guest_operations.h"
 #include "gfxstream/host/hwc2.h"
 #include "gfxstream/host/mem_stream.h"
+#include "gfxstream/host/sync_device.h"
 #include "gfxstream/host/testing/GLSnapshotTesting.h"
 #include "gfxstream/host/testing/GLTestUtils.h"
 #include "gfxstream/host/testing/OSWindow.h"
@@ -9710,6 +9711,50 @@ TEST_F(FrameBufferTest, DuplicateRcDestroySyncKhrDoesNotOverRelease) {
     mFb->destroyEmulatedEglWindowSurface(surface);
 }
 
+// Answers that a sync device exists, as with the goldfish sync device, until it goes out of scope.
+class ScopedSyncDevice {
+  public:
+    ScopedSyncDevice() : mBefore(gfxstream_sync_device_exists) {
+        set_gfxstream_sync_device_exists([] { return true; });
+    }
+    ~ScopedSyncDevice() { set_gfxstream_sync_device_exists(mBefore); }
+
+  private:
+    gfxstream_sync_device_exists_t mBefore;
+};
+
+// Without a sync device nothing moves the timeline on, so the guest's destroy has to free a native
+// fence.
+TEST_F(FrameBufferTest, NativeFenceWithoutSyncDeviceIsFreedByGuestDestroy) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    renderControl_decoder_context_t rcDec = {};
+    initRenderControlContext(&rcDec);
+
+    ASSERT_FALSE(gfxstream_sync_device_exists());
+    for (const bool destroyWhenSignaled : {false, true}) {
+        uint64_t handle = 0;
+        mFb->createEmulatedEglFenceSync(EGL_SYNC_NATIVE_FENCE_ANDROID, destroyWhenSignaled,
+                                        &handle);
+        ASSERT_NE(0u, handle);
+        EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(handle) != nullptr);
+        rcDec.rcDestroySyncKHR(handle);
+        EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(handle) == nullptr);
+    }
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
 // Native fences owned by Timeline must not be over-released when guest destroys race
 // with sweep(), must not steal an active waiter's reference on sweep(), and must still
 // be released by Timeline::sweep() after FenceRegistry::onLoad() clears pre-load handles.
@@ -9718,6 +9763,7 @@ TEST_F(FrameBufferTest, NativeFenceTimelineSweepAcrossSnapshotAndDuplicateDestro
         GTEST_SKIP() << "GL emulation not enabled.";
     }
 
+    ScopedSyncDevice syncDevice;
     HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
     ASSERT_NE((HandleType)0, ctx);
     HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
@@ -9805,6 +9851,7 @@ TEST_F(FrameBufferTest, ConcurrentCreateAndSpeculativeDestroyDoesNotRace) {
         GTEST_SKIP() << "GL emulation not enabled.";
     }
 
+    ScopedSyncDevice syncDevice;
     HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
     ASSERT_NE((HandleType)0, ctx);
     HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);

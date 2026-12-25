@@ -176,7 +176,7 @@ class EmulatedEglFenceSync {
   private:
     EmulatedEglFenceSync(EGLDisplay display,
                          EGLSyncKHR sync,
-                         bool hasNativeFence,
+                         bool heldByTimeline,
                          bool destroyWhenSignaled);
 
     uint64_t mHandle = 0;

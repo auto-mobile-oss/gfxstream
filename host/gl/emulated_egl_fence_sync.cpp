@@ -24,6 +24,7 @@
 #include "render_thread_info_gl.h"
 #include "gfxstream/containers/StaticMap.h"
 #include "gfxstream/host/stream_utils.h"
+#include "gfxstream/host/sync_device.h"
 #include "gfxstream/synchronization/Lock.h"
 
 namespace gfxstream {
@@ -199,9 +200,12 @@ uint64_t EmulatedEglFenceSync::create(
     // This MUST be present, or we get a deadlock effect.
     s_gles2.glFlush();
 
+    // Only the sync device's trigger wait moves the timeline on. Without the device nothing would
+    // ever drop the timeline's reference, and the guest's destroy would free nothing.
+    const bool heldByTimeline = hasNativeFence && gfxstream_sync_device_exists();
     auto* fence = new EmulatedEglFenceSync(display,
                                            sync,
-                                           hasNativeFence,
+                                           heldByTimeline,
                                            destroyWhenSignaled);
 
     // Publish the handle only after |fence| is completely initialized (including
@@ -209,7 +213,7 @@ uint64_t EmulatedEglFenceSync::create(
     // holding FenceRegistry::mLock, so once registerFence() returns, |fence|
     // must not be touched unless we still hold Timeline's separate reference.
     const uint64_t handle = sFenceRegistry()->registerFence(fence, &fence->mHandle);
-    if (hasNativeFence) {
+    if (heldByTimeline) {
         // |fence| started with mCount == 2 (guest ref + Timeline ref), and
         // releaseGuestRef() can drop at most the guest ref, so |fence| stays
         // alive until Timeline::sweep() drops its ref.
@@ -220,10 +224,10 @@ uint64_t EmulatedEglFenceSync::create(
 
 EmulatedEglFenceSync::EmulatedEglFenceSync(EGLDisplay display,
                                            EGLSyncKHR sync,
-                                           bool hasNativeFence,
+                                           bool heldByTimeline,
                                            bool destroyWhenSignaled)
     : mDestroyWhenSignaled(destroyWhenSignaled),
-      mCount(hasNativeFence ? 2 : 1),
+      mCount(heldByTimeline ? 2 : 1),
       mDisplay(display),
       mSync(sync) {}
 
