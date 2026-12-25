@@ -490,6 +490,13 @@ intptr_t RenderThread::main() {
     const SnapshotObjects snapshotObjects = {
         tInfo.get(), &checksumCalc, &stream, mRingStream.get(), &readBuf, &processResources,
     };
+    // The stream outlives this function and `processResources` doesn't, so forget it on every exit.
+    struct GuestProcessScope {
+        RingStream* stream;
+        ~GuestProcessScope() {
+            if (stream) stream->setGuestProcess(nullptr);
+        }
+    } guestProcessScope{mRingStream.get()};
     if (mRingStream) {
         mRingStream->setGuestProcess(&processResources);
     }
