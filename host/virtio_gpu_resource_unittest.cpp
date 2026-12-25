@@ -35,6 +35,7 @@
 #include "gfxstream/host/address_space_graphics.h"
 #include "gfxstream/host/address_space_operations.h"
 #include "gfxstream/host/external_object_manager.h"
+#include "gfxstream/host/process_resources.h"
 #include "render-utils/address_space_operations.h"
 #include "virtgpu_gfxstream_protocol.h"
 #include "virtio_gpu_format_utils.h"
@@ -289,6 +290,7 @@ class StubSnapshotRenderer final : public gfxstream::Renderer {
     int resumeAllCalls = 0;
     int saveCalls = 0;
     std::function<void()> onSave;
+    std::function<void()> onProcessCleanup;
 
     RenderChannelPtr createRenderChannel(Stream*, uint32_t) override { return nullptr; }
     void* addressSpaceGraphicsConsumerCreate(const AsgConsumerCreateInfo&, Stream*) override {
@@ -328,7 +330,11 @@ class StubSnapshotRenderer final : public gfxstream::Renderer {
     }
     void setMultiDisplayColorBuffer(uint32_t, uint32_t) override {}
     void onGuestGraphicsProcessCreate(uint64_t) override {}
-    void cleanupProcGLObjects(uint64_t) override {}
+    void cleanupProcGLObjects(uint64_t) override {
+        if (onProcessCleanup) {
+            onProcessCleanup();
+        }
+    }
     bool waitForProcessCleanup() override { return true; }
     AndroidVirtioGpuOps* getVirtioGpuOps() override { return nullptr; }
     void stop(bool) override {}
@@ -581,19 +587,25 @@ TEST(VirtioGpuFrontendContextTest, DestroyContextRemovesItsBlobRecords) {
     constexpr uint32_t kOtherCtxId = 53u;
     uint8_t backing = 0;
 
+    auto* manager = ExternalObjectManager::get();
+    auto renderer = std::make_shared<StubSnapshotRenderer>();
+    // A render thread can record until this marks its process dead.
+    renderer->onProcessCleanup = [&] {
+        manager->addMapping(kCtxId, 2, &backing, 4096, 0, /*memoryId=*/1);
+    };
+
     VirtioGpuFrontend frontend;
-    ASSERT_EQ(frontend.init(std::make_shared<StubSnapshotRenderer>(), nullptr, FeatureSet{},
-                            [](void*, stream_renderer_fence*) {}),
+    ASSERT_EQ(frontend.init(renderer, nullptr, FeatureSet{}, [](void*, stream_renderer_fence*) {}),
               0);
     const std::string name = "test";
     ASSERT_EQ(frontend.createContext(kCtxId, name.size(), name.c_str(), 0), 0);
 
-    auto* manager = ExternalObjectManager::get();
     manager->addMapping(kCtxId, 1, &backing, 4096, 0, /*memoryId=*/1);
     manager->addMapping(kOtherCtxId, 1, &backing, 4096, 0, /*memoryId=*/2);
     ASSERT_EQ(frontend.destroyContext(kCtxId), 0);
 
     EXPECT_FALSE(manager->removeMapping(kCtxId, 1).has_value());
+    EXPECT_FALSE(manager->removeMapping(kCtxId, 2).has_value());
     EXPECT_TRUE(manager->removeMapping(kOtherCtxId, 1).has_value());
 }
 #endif  // GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
@@ -912,6 +924,50 @@ TEST(ExternalObjectManagerTest, RemoveContextRecordsRemovesOnlyThatContextsRecor
     EXPECT_TRUE(manager->removeMapping(kOtherCtxId, 1).has_value());
     EXPECT_TRUE(manager->removeBlobDescriptorInfo(kOtherCtxId, 2).has_value());
     EXPECT_TRUE(manager->removeSyncDescriptorInfo(kOtherCtxId, 3).has_value());
+}
+
+TEST(ExternalObjectManagerTest, DeadProcessRecordsNothing) {
+    constexpr uint32_t kCtxId = 69u;
+    constexpr ExternalHandleType kHandle = 0x1234;
+    constexpr ExternalHandleType kOldHandle = 0x5678;
+    uint8_t backing[2] = {};
+    auto* manager = ExternalObjectManager::get();
+    const auto record = [&](const ProcessResources* process, uint8_t* addr,
+                            ExternalHandleType handle, uint32_t syncType, uint64_t memoryId) {
+        manager->addMapping(kCtxId, 1, addr, 4096, 0, memoryId, process);
+        manager->addBlobDescriptorInfo(kCtxId, 2, handle, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0,
+                                       std::nullopt, 4096, memoryId, process);
+        manager->addSyncDescriptorInfo(kCtxId, 3, ManagedDescriptor(), syncType, process);
+    };
+
+    // What the old process recorded while alive goes with its context.
+    const auto oldProcess = ProcessResources::create();
+    record(oldProcess.get(), &backing[0], kOldHandle, /*syncType=*/1, /*memoryId=*/1);
+    oldProcess->setGuestProcessDead();
+    manager->removeContextRecords(kCtxId);
+    EXPECT_FALSE(manager->removeMapping(kCtxId, 1).has_value());
+    EXPECT_FALSE(manager->removeBlobDescriptorInfo(kCtxId, 2).has_value());
+    EXPECT_FALSE(manager->removeSyncDescriptorInfo(kCtxId, 3).has_value());
+
+    // What it records afterwards is refused.
+    record(oldProcess.get(), &backing[0], kOldHandle, /*syncType=*/1, /*memoryId=*/1);
+    EXPECT_FALSE(manager->removeMapping(kCtxId, 1).has_value());
+    EXPECT_FALSE(manager->removeBlobDescriptorInfo(kCtxId, 2).has_value());
+    EXPECT_FALSE(manager->removeSyncDescriptorInfo(kCtxId, 3).has_value());
+
+    // It leaves the records of a new process with the same context id as they are.
+    const auto newProcess = ProcessResources::create();
+    record(newProcess.get(), &backing[1], kHandle, /*syncType=*/2, /*memoryId=*/2);
+    record(oldProcess.get(), &backing[0], kOldHandle, /*syncType=*/1, /*memoryId=*/1);
+    auto mapping = manager->removeMapping(kCtxId, 1);
+    ASSERT_TRUE(mapping.has_value());
+    EXPECT_EQ(mapping->addr, &backing[1]);
+    auto blob = manager->removeBlobDescriptorInfo(kCtxId, 2);
+    ASSERT_TRUE(blob.has_value());
+    EXPECT_EQ(std::get<ExternalHandleType>(blob->descriptorInfo.descriptor), kHandle);
+    auto sync = manager->removeSyncDescriptorInfo(kCtxId, 3);
+    ASSERT_TRUE(sync.has_value());
+    EXPECT_EQ(sync->streamHandleType, 2u);
 }
 
 }  // namespace

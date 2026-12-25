@@ -138,6 +138,8 @@ struct BlobDescriptorInfo {
 
 using SyncDescriptorInfo = GenericDescriptorInfo;
 
+class ProcessResources;
+
 class ExternalObjectManager {
    public:
     ExternalObjectManager() = default;
@@ -150,26 +152,32 @@ class ExternalObjectManager {
     // A blob id has one record, the newest: adding one replaces a mapping or descriptor made from
     // another allocation. A second record of the same allocation is dropped, as its descriptor may
     // already have been handed over with the first.
+    //
+    // `process` is the guest process the calling render thread decodes for, or null if the caller
+    // is not a render thread. Nothing is recorded once that process is marked dead: its context id
+    // may already belong to another process. This applies to syncs too.
     void addMapping(uint32_t ctx_id, uint64_t blobId, void* addr, uint64_t size, uint32_t caching,
-                    uint64_t memoryId);
+                    uint64_t memoryId, const ProcessResources* process = nullptr);
     std::optional<HostMemInfo> removeMapping(uint32_t ctx_id, uint64_t blobId);
 
     void addBlobDescriptorInfo(uint32_t ctx_id, uint64_t blobId, BlobDescriptorValueType descriptor,
                                uint32_t streamHandleType, uint32_t caching,
                                std::optional<VulkanInfo> vulkanInfoOpt, uint64_t size,
-                               uint64_t memoryId);
+                               uint64_t memoryId, const ProcessResources* process = nullptr);
     std::optional<BlobDescriptorInfo> removeBlobDescriptorInfo(uint32_t ctx_id, uint64_t blobId);
 
     // Replaces what is recorded for the sync id.
     void addSyncDescriptorInfo(uint32_t ctx_id, uint64_t syncId, ManagedDescriptor descriptor,
-                               uint32_t streamHandleType);
+                               uint32_t streamHandleType,
+                               const ProcessResources* process = nullptr);
     std::optional<SyncDescriptorInfo> removeSyncDescriptorInfo(uint32_t ctx_id, uint64_t syncId);
 
     // Removes the mappings and blob descriptors made from the allocation `memoryId`. Must be called
     // before the allocation is freed. Records already taken by a resource are not affected.
     void removeMemoryRecords(uint64_t memoryId);
 
-    // Removes everything recorded so far for the context `ctx_id`.
+    // Removes everything recorded so far for the context `ctx_id`. Its process must be marked dead
+    // before, so that a render thread still finishing can't record more.
     void removeContextRecords(uint32_t ctx_id);
 
    private:

@@ -6285,6 +6285,25 @@ TEST_F(VkDecoderGlobalStateBlobRecordTest, FreeMemoryRemovesItsBlobRecords) {
     EXPECT_TRUE(manager->removeMapping(contextId, otherBlobId).has_value());
 }
 
+TEST_F(VkDecoderGlobalStateBlobRecordTest, DeadProcessRecordsNoBlob) {
+    constexpr VkDeviceSize kMemorySize = 4096;
+    alignas(4096) static uint8_t backing[kMemorySize];
+    const uint32_t contextId = mThreadInfo->ctx_id;
+    auto* manager = ExternalObjectManager::get();
+    const std::shared_ptr<const ProcessResources> process = ProcessResources::create();
+    mThreadInfo->m_processResources = process;
+
+    const VkDeviceMemory memory = allocateMockMemory(kMemorySize, backing, /*createUnmapped=*/true);
+    const uint64_t blobId = mNextBlobId;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
+                                                     mBoxedDevice, memory));
+    EXPECT_TRUE(manager->removeMapping(contextId, blobId).has_value());
+
+    process->setGuestProcessDead();
+    mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, memory);
+    EXPECT_FALSE(manager->removeMapping(contextId, blobId).has_value());
+}
+
 TEST_F(VkDecoderGlobalStateBlobRecordTest, DestroyDeviceRemovesItsBlobRecords) {
     constexpr VkDeviceSize kMemorySize = 4096;
     alignas(4096) static uint8_t backing[kMemorySize];
@@ -7800,7 +7819,6 @@ TEST(VkDecoderAsyncResetsTest, DecodesReplyLessResetOpcodes) {
     EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
 }
 
-#if defined(__linux__)
 // Reads (boxedMemRaw -> (hostmemId, blobId)) from a VkDecoderGlobalState::save() snapshot stream.
 std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> parseSavedMemoryBlobIds(
     gfxstream::host::MemStream& stream) {
@@ -7834,7 +7852,41 @@ std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> parseSavedMemoryBlob
     }
     return result;
 }
-#endif
+
+TEST_F(VkDecoderGlobalStateBlobRecordTest, FailedExportLeavesNoHostmemIdInSnapshot) {
+    constexpr VkDeviceSize kMemorySize = 4096;
+    alignas(4096) static uint8_t backing[kMemorySize];
+    const VkDeviceMemory memory = allocateMockMemory(kMemorySize, backing, /*createUnmapped=*/true);
+    const uint64_t blobId = mNextBlobId;
+    const uint64_t boxedMemRaw = unboxed_to_boxed_non_dispatchable_VkDeviceMemory(memory).toRaw();
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
+    ASSERT_NE(deviceVk, nullptr);
+    const auto mapMemory = deviceVk->vkMapMemory;
+    deviceVk->vkMapMemory = [](VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize,
+                               VkMemoryMapFlags,
+                               void**) -> VkResult { return VK_ERROR_MEMORY_MAP_FAILED; };
+    uint64_t address = 0;
+    uint64_t size = 0;
+    uint64_t hostmemId = 0;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY, mState->on_vkGetMemoryHostAddressInfoGOOGLE(
+                                               &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                               memory, &address, &size, &hostmemId));
+    ASSERT_NE(0u, hostmemId);
+    gfxstream::host::MemStream failedStream;
+    ASSERT_TRUE(mState->save(&failedStream));
+    EXPECT_EQ(std::make_pair(uint64_t{0}, blobId),
+              parseSavedMemoryBlobIds(failedStream)[boxedMemRaw]);
+
+    deviceVk->vkMapMemory = mapMemory;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkGetMemoryHostAddressInfoGOOGLE(
+                              &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, memory, &address,
+                              &size, &hostmemId));
+    gfxstream::host::MemStream exportedStream;
+    ASSERT_TRUE(mState->save(&exportedStream));
+    EXPECT_EQ(std::make_pair(hostmemId, blobId),
+              parseSavedMemoryBlobIds(exportedStream)[boxedMemRaw]);
+}
 
 TEST(VkDecoderGlobalStateCoherentEmulationTest,
      FlushesOnSubmitAndInvalidatesOnWaitsForTrackedDriverMappedMemory) {

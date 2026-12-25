@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "gfxstream/host/process_resources.h"
+
 namespace gfxstream {
 namespace host {
 
@@ -49,6 +51,10 @@ typename Map::node_type extractOlder(Map& map, const typename Map::key_type& key
     return map.extract(found);
 }
 
+// Called with the lock held. A process is marked dead before `removeContextRecords()` takes the
+// lock, so a record is either refused here or removed there.
+bool isDead(const ProcessResources* process) { return process && process->isGuestProcessDead(); }
+
 }  // namespace
 
 static ExternalObjectManager* sMapping() {
@@ -60,7 +66,8 @@ static ExternalObjectManager* sMapping() {
 ExternalObjectManager* ExternalObjectManager::get() { return sMapping(); }
 
 void ExternalObjectManager::addMapping(uint32_t ctxId, uint64_t blobId, void* addr, uint64_t size,
-                                       uint32_t caching, uint64_t memoryId) {
+                                       uint32_t caching, uint64_t memoryId,
+                                       const ProcessResources* process) {
     struct HostMemInfo info = {
         .addr = addr,
         .size = size,
@@ -71,6 +78,9 @@ void ExternalObjectManager::addMapping(uint32_t ctxId, uint64_t blobId, void* ad
     auto key = std::make_pair(ctxId, blobId);
     decltype(mBlobDescriptorInfos)::node_type olderDescriptor;
     std::lock_guard<std::mutex> lock(mMutex);
+    if (isDead(process)) {
+        return;
+    }
     olderDescriptor = extractOlder(mBlobDescriptorInfos, key, memoryId);
     extractOlder(mHostMemInfos, key, memoryId);
     mHostMemInfos.try_emplace(key, info);
@@ -93,7 +103,8 @@ void ExternalObjectManager::addBlobDescriptorInfo(uint32_t ctxId, uint64_t blobI
                                                   BlobDescriptorValueType descriptor,
                                                   uint32_t streamHandleType, uint32_t caching,
                                                   std::optional<VulkanInfo> vulkanInfoOpt,
-                                                  uint64_t size, uint64_t memoryId) {
+                                                  uint64_t size, uint64_t memoryId,
+                                                  const ProcessResources* process) {
     struct BlobDescriptorInfo info = {
         .descriptorInfo =
             {
@@ -109,6 +120,9 @@ void ExternalObjectManager::addBlobDescriptorInfo(uint32_t ctxId, uint64_t blobI
     auto key = std::make_pair(ctxId, blobId);
     decltype(mBlobDescriptorInfos)::node_type olderDescriptor;
     std::lock_guard<std::mutex> lock(mMutex);
+    if (isDead(process)) {
+        return;
+    }
     olderDescriptor = extractOlder(mBlobDescriptorInfos, key, memoryId);
     extractOlder(mHostMemInfos, key, memoryId);
     // Leaves `info` as it is if there is a record of the same allocation.
@@ -131,7 +145,8 @@ std::optional<BlobDescriptorInfo> ExternalObjectManager::removeBlobDescriptorInf
 
 void ExternalObjectManager::addSyncDescriptorInfo(uint32_t ctxId, uint64_t syncId,
                                                   ManagedDescriptor descriptor,
-                                                  uint32_t streamHandleType) {
+                                                  uint32_t streamHandleType,
+                                                  const ProcessResources* process) {
     SyncDescriptorInfo info = {
         .descriptor = std::move(descriptor),
         .streamHandleType = streamHandleType,
@@ -140,6 +155,9 @@ void ExternalObjectManager::addSyncDescriptorInfo(uint32_t ctxId, uint64_t syncI
     auto key = std::make_pair(ctxId, syncId);
     decltype(mSyncDescriptorInfos)::node_type older;
     std::lock_guard<std::mutex> lock(mMutex);
+    if (isDead(process)) {
+        return;
+    }
     older = mSyncDescriptorInfos.extract(key);
     mSyncDescriptorInfos.try_emplace(key, std::move(info));
 }

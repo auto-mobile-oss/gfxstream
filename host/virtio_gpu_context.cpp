@@ -45,9 +45,9 @@ int VirtioGpuContext::Destroy(const address_space_device_control_ops& asgOps) {
 
     mRenderer->cleanupProcGLObjects(mId);
 
-    // Blobs and syncs that no resource took. A render thread whose ring was detached before may
-    // still be finishing and record more: a later context with this id replaces those when it uses
-    // their blob or sync ids.
+    // Blobs and syncs that no resource took. This must follow cleanupProcGLObjects(), which marks
+    // the process dead: a render thread whose ring was detached before may still be finishing, and
+    // what it records from then on is refused.
     ExternalObjectManager::get()->removeContextRecords(mId);
 
     return 0;
