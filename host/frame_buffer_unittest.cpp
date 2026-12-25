@@ -10035,6 +10035,145 @@ TEST_F(FrameBufferTest, NativeFenceWithVirtioGpuNativeSyncIsFreedByTimeline) {
     mFb->destroyEmulatedEglWindowSurface(surface);
 }
 
+// Counts the host driver's waits for fences and flushes on this thread, until it goes out of scope.
+class ScopedWaitCounter {
+  public:
+    ScopedWaitCounter() {
+        sCounter = this;
+        sWaitSync = GLDispatch::glWaitSync;
+        sFlush = GLDispatch::glFlush;
+        GLDispatch::glWaitSync = [](GLsync sync, GLbitfield flags, GLuint64 timeout) {
+            if (sCounter) {
+                ++sCounter->waits;
+                sCounter->mostUnflushed = std::max(sCounter->mostUnflushed, ++sCounter->unflushed);
+            }
+            sWaitSync(sync, flags, timeout);
+        };
+        GLDispatch::glFlush = [] {
+            if (sCounter) {
+                ++sCounter->flushes;
+                sCounter->unflushed = 0;
+            }
+            sFlush();
+        };
+    }
+    ~ScopedWaitCounter() {
+        GLDispatch::glWaitSync = sWaitSync;
+        GLDispatch::glFlush = sFlush;
+        sCounter = nullptr;
+    }
+
+    unsigned int waits = 0;
+    unsigned int flushes = 0;
+    unsigned int unflushed = 0;
+    unsigned int mostUnflushed = 0;
+
+  private:
+    static inline thread_local ScopedWaitCounter* sCounter = nullptr;
+    static inline decltype(GLDispatch::glWaitSync) sWaitSync = nullptr;
+    static inline decltype(GLDispatch::glFlush) sFlush = nullptr;
+};
+
+// A context that does nothing but bind color buffers, or wait for fences, still submits its waits:
+// the driver may keep every fence alive until it does.
+TEST_F(FrameBufferTest, ContextThatOnlyWaitsForFencesFlushes) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    constexpr unsigned int kMax = GLEScontext::kMaxWaitsPerFlush;
+    constexpr unsigned int kWaits = 3 * kMax;
+
+    HandleType cb = mFb->createColorBuffer(mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+
+    for (const auto version : {gl::GLESApi_CM, gl::GLESApi_3_0}) {
+        SCOPED_TRACE(version);
+        HandleType ctx = mFb->createEmulatedEglContext(0, 0, version);
+        ASSERT_NE((HandleType)0, ctx);
+        ASSERT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+        // Gives the color buffer a fence.
+        std::vector<uint8_t> pixels(mWidth * mHeight * 4, 0x7f);
+        ASSERT_TRUE(mFb->updateColorBuffer(cb, 0, 0, mWidth, mHeight,
+                                           GfxstreamFormat::R8G8B8A8_UNORM, pixels.data()));
+
+        GLuint texture = 0;
+        if (version == gl::GLESApi_CM) {
+            auto& gl1 = mRenderThreadInfo->m_glInfo->m_glDec;
+            gl1.glGenTextures(1, &texture);
+            gl1.glBindTexture(GL_TEXTURE_2D, texture);
+        } else {
+            auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
+            gl2.glGenTextures(1, &texture);
+            gl2.glBindTexture(GL_TEXTURE_2D, texture);
+        }
+
+        if (mFb->getEmulationGl()->isFastBlitSupported()) {
+            ScopedWaitCounter counter;
+            for (unsigned int i = 0; i < kWaits; ++i) {
+                ASSERT_TRUE(mFb->bindColorBufferToTexture(cb));
+            }
+            EXPECT_EQ(kWaits, counter.waits);
+            EXPECT_EQ(kMax, counter.mostUnflushed);
+            EXPECT_EQ(3u, counter.flushes);
+        }
+
+        uint64_t handle = 0;
+        mFb->createEmulatedEglFenceSync(EGL_SYNC_FENCE_KHR, /*destroyWhenSignaled=*/false, &handle);
+        ASSERT_NE(0u, handle);
+        {
+            auto fence = gl::EmulatedEglFenceSync::acquireFromHandle(handle);
+            ASSERT_TRUE(fence != nullptr);
+            ScopedWaitCounter counter;
+            for (unsigned int i = 0; i < kWaits; ++i) {
+                fence->waitAsync();
+            }
+            EXPECT_EQ(kWaits, counter.waits);
+            EXPECT_EQ(kMax, counter.mostUnflushed);
+            EXPECT_EQ(3u, counter.flushes);
+            fence->releaseGuestRef();
+        }
+
+        EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+        mFb->destroyEmulatedEglContext(ctx);
+    }
+
+    mFb->destroyEmulatedEglWindowSurface(surface);
+    mFb->closeColorBuffer(cb);
+}
+
+// A guest's own fence may not be flushed yet, so a wait for it doesn't submit anything.
+TEST_F(FrameBufferTest, GuestWaitSyncDoesNotFlush) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    ASSERT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
+    GLsync sync = gl2.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    ASSERT_NE(nullptr, sync);
+    {
+        ScopedWaitCounter counter;
+        for (unsigned int i = 0; i < 2 * GLEScontext::kMaxWaitsPerFlush; ++i) {
+            gl2.glWaitSync(sync, 0, GL_TIMEOUT_IGNORED);
+        }
+        EXPECT_EQ(2 * GLEScontext::kMaxWaitsPerFlush, counter.waits);
+        EXPECT_EQ(0u, counter.flushes);
+    }
+    gl2.glDeleteSync(sync);
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
 // Native fences owned by Timeline must not be over-released when guest destroys race
 // with sweep(), must not steal an active waiter's reference on sweep(), and must still
 // be released by Timeline::sweep() after FenceRegistry::onLoad() clears pre-load handles.

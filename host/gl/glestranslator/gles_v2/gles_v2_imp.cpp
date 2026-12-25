@@ -93,6 +93,7 @@ namespace gles2 {
 static GLsync internal_glFenceSync(GLenum condition, GLbitfield flags);
 static GLenum internal_glClientWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeout);
 static void internal_glWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeout);
+static void internal_waitForFlushedFence(GLsync wait_on, GLbitfield flags, GLuint64 timeout);
 static void internal_glDeleteSync(GLsync to_delete);
 static void internal_glGetSynciv(GLsync sync, GLenum pname, GLsizei bufsize, GLsizei *length, GLint *values);
 
@@ -121,7 +122,7 @@ static GLESiface s_glesIface = {
 
     .fenceSync = (FUNCPTR_FENCE_SYNC)translator::gles2::internal_glFenceSync,
     .clientWaitSync = (FUNCPTR_CLIENT_WAIT_SYNC)translator::gles2::internal_glClientWaitSync,
-    .waitSync = (FUNCPTR_WAIT_SYNC)translator::gles2::internal_glWaitSync,
+    .waitSync = (FUNCPTR_WAIT_SYNC)translator::gles2::internal_waitForFlushedFence,
     .deleteSync = (FUNCPTR_DELETE_SYNC)translator::gles2::internal_glDeleteSync,
     .preSaveTexture = preSaveTexture,
     .postSaveTexture = postSaveTexture,
@@ -4731,7 +4732,7 @@ GL_APICALL void GL_APIENTRY glEGLImageTargetTexture2DOES(GLenum target, GLeglIma
                 texData->sourceEGLImage = imagehndl;
                 if (img->sync) {
                     // insert gpu side fence to make sure we are done with any blit ops.
-                    ctx->dispatcher().glWaitSync(img->sync, 0, GL_TIMEOUT_IGNORED);
+                    ctx->waitForFlushedFence(img->sync);
                 }
                 if (!imagehndl) {
                     fprintf(stderr, "glEGLImageTargetTexture2DOES with empty handle\n");
@@ -4769,7 +4770,7 @@ GL_APICALL void GL_APIENTRY glEGLImageTargetTexture2DOES(GLenum target, GLeglIma
                     SaveableTexturePtr(img->saveableTexture));
             if (img->sync) {
                 // insert gpu side fence to make sure we are done with any blit ops.
-                ctx->dispatcher().glWaitSync(img->sync, 0, GL_TIMEOUT_IGNORED);
+                ctx->waitForFlushedFence(img->sync);
             }
             if (!imagehndl) {
                 fprintf(stderr, "glEGLImageTargetTexture2DOES with empty handle\n");
