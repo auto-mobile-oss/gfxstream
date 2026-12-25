@@ -37,6 +37,7 @@
 #include "gfxstream/host/mem_stream.h"
 #include "gfxstream/host/process_resources.h"
 #include "gfxstream/host/ring_buffer.h"
+#include "gfxstream/host/sequence_order.h"
 #include "gfxstream/host/stream_utils.h"
 #include "render-utils/address_space_operations.h"
 #include "render-utils/snapshot_operations.h"
@@ -2090,6 +2091,97 @@ TEST(RingStreamGuestGoneTest, ReplyDoesNotWaitForRoom) {
     ASSERT_NE(stream.alloc(kReply), nullptr);
     EXPECT_TRUE(ReturnsOnceGuestIsGone(
         stream, [&] { stream.flush(); }, [&] { *guest.host_state = ASG_HOST_STATE_EXIT; }));
+}
+
+// What the render threads of a guest process's other streams learn from a RingStream.
+class RingStreamSequenceTest : public ::testing::Test {
+   protected:
+    RingStreamSequenceTest()
+        : mRingStorage(kAsgConsumerRingStorageSize, 0),
+          mAuxBuffer(kTestSmallAuxBufSize, 0),
+          mStream(MakeCreateInfo(mRingStorage.data(), mAuxBuffer.data(), kTestSmallAuxBufSize,
+                                 kTestSmallFlushInterval),
+                  256),
+          mGuest(AttachGuestContext(mRingStorage.data(), mAuxBuffer.data(), kTestSmallAuxBufSize)) {
+        mStream.join(kProcess);
+        mOther.join(kProcess);
+    }
+
+    void guestWrites(uint32_t size) {
+        const asg_type1_xfer xfer = {.offset = 0, .size = size};
+        ASSERT_EQ(ring_buffer_write(mGuest.to_host, &xfer, sizeof(xfer), 1), 1);
+    }
+
+    size_t read(size_t size) {
+        char buf[64];
+        return mStream.read(buf, size);
+    }
+
+    // Whether a command of the other stream may run while a lower number is missing.
+    bool otherRunsEarly() {
+        SequenceOrder order;
+        SequenceOrder::EarlyRun run;
+        SequenceOrder::Wait wait(order, &mOther, 2);
+        EXPECT_FALSE(wait.mayRunEarly(0, &run));
+        return wait.mayRunEarly(SequenceOrder::kFirstStallUs, &run);
+    }
+
+    static constexpr uint64_t kProcess = 1ull << 40;
+    std::vector<char> mRingStorage;
+    std::vector<char> mAuxBuffer;
+    RingStream mStream;
+    asg_context mGuest;
+    SequenceStream mOther;
+};
+
+TEST_F(RingStreamSequenceTest, IdleOnlyWithNothingUnread) {
+    EXPECT_FALSE(otherRunsEarly()) << "nobody has read yet";
+    mStream.setReaderEmpty();
+    ASSERT_EQ(read(8), 0u);
+    EXPECT_TRUE(otherRunsEarly());
+
+    __atomic_store_n(&mGuest.ring_config->transfer_size, 64, __ATOMIC_RELEASE);
+    EXPECT_FALSE(otherRunsEarly()) << "a large transfer was announced";
+    __atomic_store_n(&mGuest.ring_config->transfer_size, 0, __ATOMIC_RELEASE);
+    EXPECT_TRUE(otherRunsEarly());
+
+    guestWrites(8);
+    EXPECT_FALSE(otherRunsEarly()) << "the ring has unread bytes";
+}
+
+TEST_F(RingStreamSequenceTest, NotIdleWhileTheReaderHoldsBytes) {
+    mStream.setReaderEmpty();
+    guestWrites(16);
+    ASSERT_EQ(read(4), 4u);
+    EXPECT_FALSE(otherRunsEarly()) << "the stream itself holds the rest";
+    ASSERT_EQ(read(12), 12u);
+    EXPECT_FALSE(otherRunsEarly()) << "the reader has yet to use them";
+    // It waits for the rest of a packet.
+    ASSERT_EQ(read(4), 0u);
+    EXPECT_FALSE(otherRunsEarly());
+}
+
+// The reader runs command 1, whose turn has ended.
+TEST_F(RingStreamSequenceTest, RunningCommandCountsOnlyWithBytesAfterIt) {
+    auto otherRunsEarlyAfterCommand1 = [this] {
+        SequenceOrder order;
+        order.counter()->store(1);
+        SequenceOrder::EarlyRun run;
+        SequenceOrder::Wait wait(order, &mOther, 3);
+        EXPECT_FALSE(wait.mayRunEarly(0, &run));
+        return wait.mayRunEarly(SequenceOrder::kFirstStallUs, &run);
+    };
+    mStream.setReaderEmpty();
+    guestWrites(16);
+    ASSERT_EQ(read(8), 8u);
+    mStream.onLastPacket(1);
+    EXPECT_FALSE(otherRunsEarlyAfterCommand1()) << "the stream itself holds the rest";
+    ASSERT_EQ(read(8), 8u);
+    mStream.onLastPacket(1);
+    EXPECT_TRUE(otherRunsEarlyAfterCommand1());
+    EXPECT_FALSE(otherRunsEarly()) << "command 1 hasn't had its turn";
+    guestWrites(8);
+    EXPECT_FALSE(otherRunsEarlyAfterCommand1()) << "the ring has unread bytes";
 }
 
 TEST(ReplyBufferZeroInitTest, ChannelStreamAllocBufferZeroInitializesReusedMemory) {

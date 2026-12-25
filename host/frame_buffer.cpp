@@ -138,6 +138,9 @@ static FrameBuffer* sFrameBuffer = NULL;
 
 // Limit number of resources for validation and consistency checks
 static constexpr uint32_t kNumMaxProcessResources = 5000;
+// Set in the number of saved process resources if each is followed by its commands that ran early.
+// Only then, so that the format stays the same without any.
+static constexpr uint64_t kProcessResourcesHaveEarlyCommands = 1ull << 63;
 static constexpr uint32_t kNumMaxColorBuffers = 16000;
 
 // Host display ID the guest HWC uses for the outer screen of a foldable
@@ -4562,10 +4565,15 @@ bool FrameBuffer::Impl::onSave(Stream* stream,
             return false;
         }
         GFXSTREAM_DEBUG("snapshot save: save %zu process owned resources", procResourceCount);
-        stream->putBe64(procResourceCount);
+        const bool haveEarlyCommands =
+            std::any_of(m_guestProcessResources.begin(), m_guestProcessResources.end(),
+                        [](const auto& e) { return e.second->getSequenceOrder()->hasEarly(); });
+        stream->putBe64(procResourceCount |
+                        (haveEarlyCommands ? kProcessResourcesHaveEarlyCommands : 0));
         for (const auto& element : m_guestProcessResources) {
             stream->putBe64(element.first);
             stream->putBe32(element.second->getSequenceNumberPtr()->load());
+            if (haveEarlyCommands) element.second->getSequenceOrder()->saveEarly(stream);
         }
     }
 
@@ -4851,6 +4859,8 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
     // load process owned resources
     {
         uint64_t resourceCount = stream->getBe64();
+        const bool haveEarlyCommands = resourceCount & kProcessResourcesHaveEarlyCommands;
+        resourceCount &= ~kProcessResourcesHaveEarlyCommands;
         if (resourceCount > kNumMaxProcessResources) {
             GFXSTREAM_ERROR("%s:%d - too many process resources in snapshot: %" PRIu64, __func__,
                             __LINE__, resourceCount);
@@ -4861,6 +4871,11 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
             uint32_t sequenceNumber = stream->getBe32();
             std::unique_ptr<GuestProcessResources> processResources = GuestProcessResources::create();
             processResources->getSequenceNumberPtr()->store(sequenceNumber);
+            if (haveEarlyCommands && !processResources->getSequenceOrder()->loadEarly(stream)) {
+                GFXSTREAM_ERROR("%s:%d - bad list of commands that ran early in snapshot", __func__,
+                                __LINE__);
+                return false;
+            }
             {
                 std::lock_guard<std::mutex> lockGuestProcessResources(m_guestProcessResourcesLock);
                 m_guestProcessResources.emplace(puid, std::move(processResources));
