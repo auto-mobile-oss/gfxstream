@@ -3238,7 +3238,12 @@ static void destroyContextInsideLargeTransfer(uint32_t ctxId, bool ringDetached)
     // announced before another small packet: the read that follows the packet is the one that starts
     // inside a large transfer and waits for its bytes.
     __atomic_store_n(&guestCtx.ring_config->transfer_size, 64, __ATOMIC_RELEASE);
-    ASSERT_TRUE(seqno_drain_test::PerformAsgHandshake(notify, guestCtx, writeOffset));
+    // Without the flags that only open a connection.
+    const uint32_t getRendererVersion[] = {OP_rcGetRendererVersion, 8};
+    seqno_drain_test::SendAsgBytes(notify, guestCtx, writeOffset, getRendererVersion,
+                                   sizeof(getRendererVersion));
+    ASSERT_TRUE(seqno_drain_test::WaitAsgReplyBytes(guestCtx, sizeof(GLint),
+                                                    seqno_drain_test::kWaitTimeout));
     std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
 
     // The RenderThread must not wait for the rest until the 5 s graceful drain times out.
