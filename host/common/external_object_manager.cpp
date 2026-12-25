@@ -13,10 +13,22 @@
 // limitations under the License.
 #include "gfxstream/host/external_object_manager.h"
 
+#include <iterator>
 #include <utility>
 
 namespace gfxstream {
 namespace host {
+
+namespace {
+
+template <typename Map, typename Predicate>
+void eraseIf(Map& map, Predicate predicate) {
+    for (auto it = map.begin(); it != map.end();) {
+        it = predicate(*it) ? map.erase(it) : std::next(it);
+    }
+}
+
+}  // namespace
 
 static ExternalObjectManager* sMapping() {
     static ExternalObjectManager* s = new ExternalObjectManager;
@@ -26,11 +38,13 @@ static ExternalObjectManager* sMapping() {
 // static
 ExternalObjectManager* ExternalObjectManager::get() { return sMapping(); }
 
-void ExternalObjectManager::addMapping(uint32_t ctxId, uint64_t blobId, void* addr,
-                                       uint32_t caching) {
+void ExternalObjectManager::addMapping(uint32_t ctxId, uint64_t blobId, void* addr, uint64_t size,
+                                       uint32_t caching, uint64_t memoryId) {
     struct HostMemInfo info = {
         .addr = addr,
+        .size = size,
         .caching = caching,
+        .memoryId = memoryId,
     };
 
     auto key = std::make_pair(ctxId, blobId);
@@ -54,7 +68,8 @@ std::optional<HostMemInfo> ExternalObjectManager::removeMapping(uint32_t ctxId, 
 void ExternalObjectManager::addBlobDescriptorInfo(uint32_t ctxId, uint64_t blobId,
                                                   BlobDescriptorValueType descriptor,
                                                   uint32_t streamHandleType, uint32_t caching,
-                                                  std::optional<VulkanInfo> vulkanInfoOpt) {
+                                                  std::optional<VulkanInfo> vulkanInfoOpt,
+                                                  uint64_t size, uint64_t memoryId) {
     struct BlobDescriptorInfo info = {
         .descriptorInfo =
             {
@@ -63,6 +78,8 @@ void ExternalObjectManager::addBlobDescriptorInfo(uint32_t ctxId, uint64_t blobI
             },
         .caching = caching,
         .vulkanInfoOpt = vulkanInfoOpt,
+        .size = size,
+        .memoryId = memoryId,
     };
 
     auto key = std::make_pair(ctxId, blobId);
@@ -109,6 +126,26 @@ std::optional<SyncDescriptorInfo> ExternalObjectManager::removeSyncDescriptorInf
     }
 
     return std::nullopt;
+}
+
+void ExternalObjectManager::removeMemoryRecords(uint64_t memoryId) {
+    if (memoryId == 0) {
+        return;
+    }
+    const auto madeFromMemory = [memoryId](const auto& entry) {
+        return entry.second.memoryId == memoryId;
+    };
+    std::lock_guard<std::mutex> lock(mMutex);
+    eraseIf(mHostMemInfos, madeFromMemory);
+    eraseIf(mBlobDescriptorInfos, madeFromMemory);
+}
+
+void ExternalObjectManager::removeContextRecords(uint32_t ctxId) {
+    const auto inContext = [ctxId](const auto& entry) { return entry.first.first == ctxId; };
+    std::lock_guard<std::mutex> lock(mMutex);
+    eraseIf(mHostMemInfos, inContext);
+    eraseIf(mBlobDescriptorInfos, inContext);
+    eraseIf(mSyncDescriptorInfos, inContext);
 }
 
 }  // namespace host

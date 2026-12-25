@@ -1246,7 +1246,7 @@ int VirtioGpuFrontend::restoreFrontend(const char* directory) {
         mContexts.emplace(contextId, std::move(*contextOpt));
     }
     for (const auto& [resourceId, resourceSnapshot] : snapshot.resources()) {
-        auto resourceOpt = VirtioGpuResource::Restore(resourceSnapshot);
+        auto resourceOpt = VirtioGpuResource::Restore(mPageSize, resourceSnapshot);
         if (!resourceOpt) {
             GFXSTREAM_ERROR("Failed to restore resource %d", resourceId);
             return -1;

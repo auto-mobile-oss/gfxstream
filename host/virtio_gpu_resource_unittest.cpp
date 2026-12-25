@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -30,6 +32,7 @@
 #include "gfxstream/virtio-gpu-gfxstream-renderer.h"
 #include "gfxstream/host/address_space_graphics.h"
 #include "gfxstream/host/address_space_operations.h"
+#include "gfxstream/host/external_object_manager.h"
 #include "render-utils/address_space_operations.h"
 #include "virtgpu_gfxstream_protocol.h"
 #include "virtio_gpu_format_utils.h"
@@ -246,7 +249,7 @@ TEST(VirtioGpuResourceSecurityTest, RejectsUndersizedLinearBackingOnBufferAndCol
     bufCreate->set_depth(1);
     bufCreate->set_array_size(1);
 
-    auto bufResOpt = VirtioGpuResource::Restore(bufSnap);
+    auto bufResOpt = VirtioGpuResource::Restore(4096, bufSnap);
     ASSERT_TRUE(bufResOpt.has_value());
     bufResOpt->AttachIov(&iov, 1);
     EXPECT_EQ(bufResOpt->TransferRead(0, &tinyBox, std::nullopt), -EINVAL);
@@ -269,7 +272,7 @@ TEST(VirtioGpuResourceSecurityTest, RejectsUndersizedLinearBackingOnBufferAndCol
     cbCreate->set_depth(1);
     cbCreate->set_array_size(1);
 
-    auto cbResOpt = VirtioGpuResource::Restore(cbSnap);
+    auto cbResOpt = VirtioGpuResource::Restore(4096, cbSnap);
     ASSERT_TRUE(cbResOpt.has_value());
     cbResOpt->AttachIov(&iov, 1);
     EXPECT_EQ(cbResOpt->TransferRead(0, &tinyBox, std::nullopt), -EINVAL);
@@ -512,7 +515,7 @@ TEST(VirtioGpuResourceSecurityTest, ValidatesUnattachedColorBufferTransferReadCa
     cbCreate->set_depth(1);
     cbCreate->set_array_size(1);
 
-    auto cbResOpt = VirtioGpuResource::Restore(cbSnap);
+    auto cbResOpt = VirtioGpuResource::Restore(4096, cbSnap);
     ASSERT_TRUE(cbResOpt.has_value());
 
     std::vector<uint8_t> fullBuf(4 * 4 * 4, 0);
@@ -543,6 +546,54 @@ TEST(VirtioGpuResourceSecurityTest, ValidatesUnattachedColorBufferTransferReadCa
     // Valid caller iovs without an initialized FrameBuffer must return -EINVAL rather than crash
     EXPECT_EQ(cbResOpt->TransferRead(0, &validBox, fullIovs), -EINVAL);
 }
+
+TEST(VirtioGpuResourceBlobSizeTest, RestoreChecksBlobSizeAgainstMapping) {
+    constexpr uint32_t kCtxId = 51u;
+    uint8_t backing = 0;
+
+    snapshot::VirtioGpuResourceSnapshot snap;
+    snap.set_id(3001);
+    snap.set_type(static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::BLOB));
+    snap.mutable_create_blob_args()->set_id(1);
+    snap.mutable_create_blob_args()->set_size(8192);
+    snap.mutable_external_memory_mapping()->set_context_id(kCtxId);
+    snap.mutable_external_memory_mapping()->set_blob_id(1);
+
+    ExternalObjectManager::get()->addMapping(kCtxId, 1, &backing, 4096,
+                                             STREAM_RENDERER_MAP_CACHE_CACHED, /*memoryId=*/1);
+    EXPECT_FALSE(VirtioGpuResource::Restore(4096, snap).has_value());
+
+    ExternalObjectManager::get()->addMapping(kCtxId, 1, &backing, 8192,
+                                             STREAM_RENDERER_MAP_CACHE_CACHED, /*memoryId=*/1);
+    auto resource = VirtioGpuResource::Restore(4096, snap);
+    ASSERT_TRUE(resource.has_value());
+    void* address = nullptr;
+    uint64_t size = 0;
+    EXPECT_EQ(resource->Map(&address, &size), 0);
+    EXPECT_EQ(address, &backing);
+    EXPECT_EQ(size, 8192u);
+}
+
+TEST(VirtioGpuFrontendContextTest, DestroyContextRemovesItsBlobRecords) {
+    constexpr uint32_t kCtxId = 52u;
+    constexpr uint32_t kOtherCtxId = 53u;
+    uint8_t backing = 0;
+
+    VirtioGpuFrontend frontend;
+    ASSERT_EQ(frontend.init(std::make_shared<StubSnapshotRenderer>(), nullptr, FeatureSet{},
+                            [](void*, stream_renderer_fence*) {}),
+              0);
+    const std::string name = "test";
+    ASSERT_EQ(frontend.createContext(kCtxId, name.size(), name.c_str(), 0), 0);
+
+    auto* manager = ExternalObjectManager::get();
+    manager->addMapping(kCtxId, 1, &backing, 4096, 0, /*memoryId=*/1);
+    manager->addMapping(kOtherCtxId, 1, &backing, 4096, 0, /*memoryId=*/2);
+    ASSERT_EQ(frontend.destroyContext(kCtxId), 0);
+
+    EXPECT_FALSE(manager->removeMapping(kCtxId, 1).has_value());
+    EXPECT_TRUE(manager->removeMapping(kOtherCtxId, 1).has_value());
+}
 #endif  // GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
 
 TEST(VirtioGpuFrontendCapsTest, VulkanCapsetAdvertisesAsyncResetsByDefault) {
@@ -564,7 +615,8 @@ TEST(VirtioGpuResourceBlobOwnershipTest, UnifiedBlobDescriptorHandlesOwnedFdsAnd
     // Non-owning AHB handle passes through ExportBlob without closing and can be exported again.
     constexpr ExternalHandleType kDummyAhb = 0x12345678LL;
     ExternalObjectManager::get()->addBlobDescriptorInfo(
-        kCtxId, 1001u, kDummyAhb, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0, std::nullopt);
+        kCtxId, 1001u, kDummyAhb, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0, std::nullopt, 4096,
+        /*memoryId=*/0);
     struct stream_renderer_create_blob ahbBlobArgs = {
         .blob_mem = STREAM_BLOB_MEM_HOST3D,
         .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
@@ -586,7 +638,7 @@ TEST(VirtioGpuResourceBlobOwnershipTest, UnifiedBlobDescriptorHandlesOwnedFdsAnd
     close(pipeFds[1]);
     ExternalObjectManager::get()->addBlobDescriptorInfo(
         kCtxId, 1002u, ManagedDescriptor(pipeFds[0]), STREAM_HANDLE_TYPE_MEM_DMABUF, 0,
-        std::nullopt);
+        std::nullopt, 4096, /*memoryId=*/0);
     struct stream_renderer_create_blob fdBlobArgs = {
         .blob_mem = STREAM_BLOB_MEM_HOST3D,
         .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
@@ -610,7 +662,7 @@ TEST(VirtioGpuResourceBlobOwnershipTest, UnifiedBlobDescriptorHandlesOwnedFdsAnd
     {
         ExternalObjectManager::get()->addBlobDescriptorInfo(
             kCtxId, 1003u, ManagedDescriptor(leakFds[0]), STREAM_HANDLE_TYPE_MEM_SHM, 0,
-            std::nullopt);
+            std::nullopt, 4096, /*memoryId=*/0);
         struct stream_renderer_create_blob unexportedBlobArgs = {
             .blob_mem = STREAM_BLOB_MEM_HOST3D,
             .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
@@ -624,6 +676,149 @@ TEST(VirtioGpuResourceBlobOwnershipTest, UnifiedBlobDescriptorHandlesOwnedFdsAnd
     EXPECT_EQ(fcntl(leakFds[0], F_GETFD), -1);
     EXPECT_EQ(errno, EBADF);
 #endif
+}
+
+std::optional<VirtioGpuResource> CreateHostBlob(uint32_t contextId, uint64_t blobId, uint64_t size,
+                                                uint32_t pageSize = 4096) {
+    const struct stream_renderer_create_blob args = {
+        .blob_mem = STREAM_BLOB_MEM_HOST3D,
+        .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+        .blob_id = blobId,
+        .size = size,
+    };
+    return VirtioGpuResource::Create(FeatureSet{}, pageSize, contextId, /*resourceId=*/4001u,
+                                     nullptr, &args, nullptr);
+}
+
+TEST(VirtioGpuResourceBlobSizeTest, MappedBlobMustFitItsAllocation) {
+    constexpr uint32_t kCtxId = 61u;
+    uint8_t backing = 0;
+
+    struct Case {
+        uint64_t allocationSize;
+        uint64_t blobSize;
+        uint32_t pageSize;
+        bool created;
+    };
+    const Case cases[] = {
+        {8192, 4096, 4096, true},
+        {8192, 8192, 4096, true},
+        // Both sizes round up to the same number of pages.
+        {5000, 8192, 4096, true},
+        {4096, 16384, 16384, true},
+        {8192, 8193, 4096, false},
+        {4096, 8192, 4096, false},
+        {16384, 16385, 16384, false},
+        {8192, std::numeric_limits<uint64_t>::max(), 4096, false},
+        {0, 1, 4096, false},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(::testing::Message() << "allocation " << c.allocationSize << ", blob "
+                                          << c.blobSize << ", page " << c.pageSize);
+        ExternalObjectManager::get()->addMapping(kCtxId, 1, &backing, c.allocationSize,
+                                                 STREAM_RENDERER_MAP_CACHE_CACHED, /*memoryId=*/1);
+        auto resource = CreateHostBlob(kCtxId, 1, c.blobSize, c.pageSize);
+        ASSERT_EQ(resource.has_value(), c.created);
+        if (resource) {
+            void* address = nullptr;
+            uint64_t size = 0;
+            EXPECT_EQ(resource->Map(&address, &size), 0);
+            EXPECT_EQ(address, &backing);
+            EXPECT_EQ(size, c.blobSize);
+        }
+    }
+}
+
+TEST(VirtioGpuResourceBlobSizeTest, DescriptorBlobMustFitItsAllocation) {
+    constexpr uint32_t kCtxId = 62u;
+    constexpr ExternalHandleType kHandle = 0x1234;
+    auto* manager = ExternalObjectManager::get();
+
+    manager->addBlobDescriptorInfo(kCtxId, 1, kHandle, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0,
+                                   std::nullopt, 4096, /*memoryId=*/1);
+    EXPECT_FALSE(CreateHostBlob(kCtxId, 1, 8192).has_value());
+
+    manager->addBlobDescriptorInfo(kCtxId, 1, kHandle, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0,
+                                   std::nullopt, 8192, /*memoryId=*/1);
+    EXPECT_TRUE(CreateHostBlob(kCtxId, 1, 8192).has_value());
+
+    // A descriptor whose allocation size is not known is not checked.
+    manager->addBlobDescriptorInfo(kCtxId, 1, kHandle, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0,
+                                   std::nullopt, /*size=*/0, /*memoryId=*/1);
+    EXPECT_TRUE(CreateHostBlob(kCtxId, 1, 8192).has_value());
+
+#if !defined(_WIN32)
+    // A refused blob closes the descriptor.
+    int fds[2] = {-1, -1};
+    ASSERT_EQ(pipe(fds), 0);
+    close(fds[1]);
+    manager->addBlobDescriptorInfo(kCtxId, 1, ManagedDescriptor(fds[0]), STREAM_HANDLE_TYPE_MEM_SHM,
+                                   0, std::nullopt, 4096, /*memoryId=*/1);
+    EXPECT_FALSE(CreateHostBlob(kCtxId, 1, 8192).has_value());
+    EXPECT_EQ(fcntl(fds[0], F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+#endif
+}
+
+TEST(ExternalObjectManagerTest, RemoveMemoryRecordsRemovesOnlyThatMemorysRecords) {
+    constexpr uint32_t kCtxId = 63u;
+    constexpr uint64_t kMemory = 0x7001;
+    constexpr uint64_t kOtherMemory = 0x7002;
+    constexpr ExternalHandleType kHandle = 0x1234;
+    uint8_t backing[2] = {};
+    auto* manager = ExternalObjectManager::get();
+
+    // Several blobs of one allocation, one of them already taken by a resource.
+    manager->addMapping(kCtxId, 1, &backing[0], 4096, 0, kMemory);
+    manager->addMapping(kCtxId, 2, &backing[0], 4096, 0, kMemory);
+    manager->addBlobDescriptorInfo(kCtxId, 3, kHandle, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0,
+                                   std::nullopt, 4096, kMemory);
+    manager->addMapping(kCtxId, 4, &backing[1], 4096, 0, kOtherMemory);
+    manager->addBlobDescriptorInfo(kCtxId, 5, kHandle, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0,
+                                   std::nullopt, 4096, /*memoryId=*/0);
+    auto taken = CreateHostBlob(kCtxId, 1, 4096);
+    ASSERT_TRUE(taken.has_value());
+
+    manager->removeMemoryRecords(kMemory);
+    manager->removeMemoryRecords(0);
+
+    EXPECT_FALSE(CreateHostBlob(kCtxId, 2, 4096).has_value());
+    EXPECT_FALSE(CreateHostBlob(kCtxId, 3, 4096).has_value());
+    EXPECT_TRUE(CreateHostBlob(kCtxId, 4, 4096).has_value());
+    EXPECT_TRUE(CreateHostBlob(kCtxId, 5, 4096).has_value());
+    void* address = nullptr;
+    EXPECT_EQ(taken->Map(&address, nullptr), 0);
+    EXPECT_EQ(address, &backing[0]);
+
+    // The id can be used again for another allocation.
+    manager->addMapping(kCtxId, 2, &backing[1], 4096, 0, kOtherMemory);
+    auto reused = CreateHostBlob(kCtxId, 2, 4096);
+    ASSERT_TRUE(reused.has_value());
+    EXPECT_EQ(reused->Map(&address, nullptr), 0);
+    EXPECT_EQ(address, &backing[1]);
+}
+
+TEST(ExternalObjectManagerTest, RemoveContextRecordsRemovesOnlyThatContextsRecords) {
+    constexpr uint32_t kCtxId = 64u;
+    constexpr uint32_t kOtherCtxId = 65u;
+    constexpr ExternalHandleType kHandle = 0x1234;
+    uint8_t backing = 0;
+    auto* manager = ExternalObjectManager::get();
+
+    for (const uint32_t ctxId : {kCtxId, kOtherCtxId}) {
+        manager->addMapping(ctxId, 1, &backing, 4096, 0, /*memoryId=*/1);
+        manager->addBlobDescriptorInfo(ctxId, 2, kHandle, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0,
+                                       std::nullopt, 4096, /*memoryId=*/1);
+        manager->addSyncDescriptorInfo(ctxId, 3, ManagedDescriptor(), 0);
+    }
+    manager->removeContextRecords(kCtxId);
+
+    EXPECT_FALSE(manager->removeMapping(kCtxId, 1).has_value());
+    EXPECT_FALSE(manager->removeBlobDescriptorInfo(kCtxId, 2).has_value());
+    EXPECT_FALSE(manager->removeSyncDescriptorInfo(kCtxId, 3).has_value());
+    EXPECT_TRUE(manager->removeMapping(kOtherCtxId, 1).has_value());
+    EXPECT_TRUE(manager->removeBlobDescriptorInfo(kOtherCtxId, 2).has_value());
+    EXPECT_TRUE(manager->removeSyncDescriptorInfo(kOtherCtxId, 3).has_value());
 }
 
 }  // namespace

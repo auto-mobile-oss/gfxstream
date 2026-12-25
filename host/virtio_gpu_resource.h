@@ -108,7 +108,7 @@ class VirtioGpuResource {
     std::optional<gfxstream::host::snapshot::VirtioGpuResourceSnapshot> Snapshot() const;
 
     static std::optional<VirtioGpuResource> Restore(
-        const gfxstream::host::snapshot::VirtioGpuResourceSnapshot& snapshot);
+        uint32_t pageSize, const gfxstream::host::snapshot::VirtioGpuResourceSnapshot& snapshot);
 #endif
 
    private:
