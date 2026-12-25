@@ -409,9 +409,11 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                 spinStart = std::chrono::steady_clock::now();
                 spinning = true;
             }
+            // A pause takes from about 1 ns to 50 ns depending on the processor, so ask the clock
+            // after a few of them: 256 on a recent Intel processor are twice the whole slice.
             bool dataArrived = false;
-            for (int outer = 0; outer < 8; ++outer) {
-                for (int i = 0; i < 32; ++i) {
+            do {
+                for (int i = 0; i < 16; ++i) {
                     cpuPause();
                 }
                 if (ring_buffer_available_read(mContext.to_host, 0) ||
@@ -420,9 +422,8 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                     dataArrived = true;
                     break;
                 }
-            }
-            if (dataArrived ||
-                std::chrono::steady_clock::now() - spinStart < kSpinSliceDuration) {
+            } while (std::chrono::steady_clock::now() - spinStart < kSpinSliceDuration);
+            if (dataArrived) {
                 continue;
             }
             spinning = false;
