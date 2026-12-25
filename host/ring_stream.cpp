@@ -222,7 +222,8 @@ int RingStream::commitBuffer(size_t size) {
 
         // Check if the guest process crashed.
         if (!avail) {
-            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT) {
+            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT ||
+                mGuestGone.load(std::memory_order_acquire)) {
                 return sent;
             } else {
                 ring_buffer_yield();
@@ -283,6 +284,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
     const uint32_t maxSpins = 30;
     uint32_t spins = 0;
     bool inLargeXfer = true;
+    bool triedSinceGuestGone = false;
 
     *(mContext.host_state) = ASG_HOST_STATE_CAN_CONSUME;
 
@@ -310,6 +312,17 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
         if (mShouldExit.load(std::memory_order_acquire)) {
             mAbortedReadForSnapshot.store(false, std::memory_order_release);
             return nullptr;
+        }
+
+        // A guest killed inside a large transfer leaves transfer_size set and the rings empty, and
+        // the loop below waits for the rest without ever asking onUnavailableRead(). Once the guest
+        // is gone, one more pass reads what it left; a pass that finds nothing is the end.
+        if (mGuestGone.load(std::memory_order_acquire)) {
+            if (triedSinceGuestGone) {
+                mAbortedReadForSnapshot.store(false, std::memory_order_release);
+                return nullptr;
+            }
+            triedSinceGuestGone = true;
         }
 
         ringAvailable =

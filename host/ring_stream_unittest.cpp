@@ -15,9 +15,12 @@
 #include "ring_stream.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -1990,6 +1993,75 @@ TEST(ReplyBufferZeroInitTest, RingStreamAllocAndAllocBufferZeroInitializeReusedM
     for (size_t i = 0; i < 128; ++i) {
         EXPECT_EQ(rawBuf[i], 0u) << "RingStream::allocBuffer leaked stale byte at index " << i;
     }
+}
+
+// Runs `wait` on a thread, says that the guest is gone and returns whether `wait` came back. If it
+// didn't, `rescue` ends it, so that a failure doesn't hang the test.
+bool ReturnsOnceGuestIsGone(RingStream& stream, const std::function<void()>& wait,
+                            const std::function<void()>& rescue) {
+    auto done = std::async(std::launch::async, wait);
+    EXPECT_EQ(done.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout)
+        << "didn't wait for the guest at all";
+    stream.setGuestGone();
+    const bool returned = done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    if (!returned) rescue();
+    done.wait();
+    return returned;
+}
+
+TEST(RingStreamGuestGoneTest, ReadEndsInsideAnUnfinishedLargeTransfer) {
+    std::vector<char> ringStorage(kAsgConsumerRingStorageSize, 0);
+    std::vector<char> auxBuffer(kTestSmallAuxBufSize, 0);
+    auto info = MakeCreateInfo(ringStorage.data(), auxBuffer.data(), kTestSmallAuxBufSize,
+                               kTestSmallFlushInterval);
+    RingStream stream(info, 256);
+    auto guest = AttachGuestContext(ringStorage.data(), auxBuffer.data(), kTestSmallAuxBufSize);
+
+    // The guest announces 64 bytes and writes none of them.
+    __atomic_store_n(&guest.ring_config->transfer_size, 64, __ATOMIC_RELEASE);
+    char buf[64];
+    size_t got = sizeof(buf);
+    EXPECT_TRUE(ReturnsOnceGuestIsGone(
+        stream, [&] { got = stream.read(buf, sizeof(buf)); },
+        [&] { __atomic_store_n(&guest.ring_config->transfer_size, 0, __ATOMIC_RELEASE); }));
+    EXPECT_EQ(got, 0u);
+}
+
+TEST(RingStreamGuestGoneTest, WhatTheGuestSentIsReadFirst) {
+    std::vector<char> ringStorage(kAsgConsumerRingStorageSize, 0);
+    std::vector<char> auxBuffer(kTestSmallAuxBufSize, 0);
+    auto info = MakeCreateInfo(ringStorage.data(), auxBuffer.data(), kTestSmallAuxBufSize,
+                               kTestSmallFlushInterval);
+    RingStream stream(info, 256);
+    auto guest = AttachGuestContext(ringStorage.data(), auxBuffer.data(), kTestSmallAuxBufSize);
+
+    // The guest announces 64 bytes and writes 16 of them.
+    __atomic_store_n(&guest.ring_config->transfer_size, 64, __ATOMIC_RELEASE);
+    const char sent[17] = "0123456789abcdef";
+    ASSERT_EQ(ring_buffer_view_write(guest.to_host_large_xfer.ring, &guest.to_host_large_xfer.view,
+                                     sent, 16, 1),
+              1);
+    stream.setGuestGone();
+
+    char buf[64] = {};
+    ASSERT_EQ(stream.read(buf, sizeof(buf)), 16u);
+    EXPECT_EQ(std::memcmp(buf, sent, 16), 0);
+    EXPECT_EQ(stream.read(buf, sizeof(buf)), 0u);
+}
+
+TEST(RingStreamGuestGoneTest, ReplyDoesNotWaitForRoom) {
+    std::vector<char> ringStorage(kAsgConsumerRingStorageSize, 0);
+    std::vector<char> auxBuffer(kTestSmallAuxBufSize, 0);
+    auto info = MakeCreateInfo(ringStorage.data(), auxBuffer.data(), kTestSmallAuxBufSize,
+                               kTestSmallFlushInterval);
+    RingStream stream(info, 256);
+    auto guest = AttachGuestContext(ringStorage.data(), auxBuffer.data(), kTestSmallAuxBufSize);
+
+    // Twice what the reply ring holds, and nobody reads it.
+    constexpr size_t kReply = 2 * kTestSmallAuxBufSize;
+    ASSERT_NE(stream.alloc(kReply), nullptr);
+    EXPECT_TRUE(ReturnsOnceGuestIsGone(
+        stream, [&] { stream.flush(); }, [&] { *guest.host_state = ASG_HOST_STATE_EXIT; }));
 }
 
 TEST(ReplyBufferZeroInitTest, ChannelStreamAllocBufferZeroInitializesReusedMemory) {

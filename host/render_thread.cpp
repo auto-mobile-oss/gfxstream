@@ -325,6 +325,9 @@ bool RenderThread::saveSnapshot(const SnapshotObjects& objects) {
 
 void RenderThread::waitForFinished() {
     mDecodersShouldStop.store(true, std::memory_order_relaxed);
+    if (mRingStream) {
+        mRingStream->setGuestGone();
+    }
     AutoLock lock(mLock);
     while (!mFinished.load(std::memory_order_relaxed)) {
         mFinishedSignal.wait(&lock);
