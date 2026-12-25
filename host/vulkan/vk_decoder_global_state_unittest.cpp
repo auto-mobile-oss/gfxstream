@@ -55,6 +55,7 @@
 #include "gfxstream/host/gfxstream_format.h"
 #include "gfxstream/host/global_state.h"
 #include "gfxstream/host/process_resources.h"
+#include "gfxstream/host/sequence_order.h"
 #include "gfxstream/host/vm_operations.h"
 #include "gfxstream/system/System.h"
 #include "gfxstream/testing/TestUtils.h"
@@ -9198,6 +9199,77 @@ TEST(VkDecoderSeqnoBackoffTest, WaitsWithSleepBackoffAndResumesWhenSeqnoAdvances
     // 10ms of thread CPU time (whereas an unbounded sched_yield loop burns ~30ms of CPU time).
     EXPECT_LT(threadCpuTimeUs.load(), 10'000ULL);
 #endif
+}
+
+// The decoder uses SequenceOrder. vk_decoder.cpp is generated, and generating it again without that
+// would lose it.
+TEST(VkDecoderSeqnoBackoffTest, RunsBeforeANumberThatTheGuestHoldsBack) {
+    ASSERT_TRUE(gfxstream::testing::SetupGraphicsTestEnvironment())
+        << "Failed to configure graphics test environment";
+    VulkanDispatch* vk =
+        vkDispatch(!gfxstream::testing::IsGraphicsTestEnvironmentProvidingVulkanDriver());
+    ASSERT_NE(vk, nullptr);
+
+    gfxstream::host::FeatureSet features;
+    features.GlDirectMem.setEnabled(true);
+    features.VulkanQueueSubmitWithCommands.setEnabled(true);
+    gfxstream::base::setEnvironmentVariable("ANDROID_EMU_VK_NO_CLEANUP", "1");
+    auto vkEmu = VkEmulation::create(vk, {}, features);
+    ASSERT_NE(vkEmu, nullptr);
+
+    VkDecoderGlobalState::initialize(vkEmu.get());
+    struct StateResetGuard {
+        ~StateResetGuard() { VkDecoderGlobalState::reset(); }
+    } stateResetGuard;
+
+    auto resources = ProcessResources::create();
+    ASSERT_NE(nullptr, resources);
+    std::atomic<uint32_t>* seqnoPtr = resources->getSequenceNumberPtr();
+
+    std::atomic<bool> shouldExit{false};
+    // The process's only stream, so nothing else can hold the missing number.
+    SequenceStream stream;
+    stream.join(/*process=*/9119);
+    VkDecoder decoder;
+    TrivialStream trivialStream;
+    GfxApiLogger logger;
+    const VkDecoderContext context = {
+        .processName = "seqno-early-test",
+        .gfxApiLogger = &logger,
+        .shouldExit = &shouldExit,
+        .sequenceStream = &stream,
+    };
+    auto decodeTraceAsync = [&](uint32_t seqno) {
+        std::vector<uint8_t> packet(20, 0);
+        const uint32_t opcode = OP_vkTraceAsyncGOOGLE;
+        const uint32_t packetLen = 20;
+        std::memcpy(packet.data(), &opcode, sizeof(opcode));
+        std::memcpy(packet.data() + 4, &packetLen, sizeof(packetLen));
+        std::memcpy(packet.data() + 8, &seqno, sizeof(seqno));
+        // Ends a decoder that would wait for good.
+        auto done = std::make_shared<std::promise<void>>();
+        std::thread watchdog([&shouldExit, finished = done->get_future()]() {
+            if (finished.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+                shouldExit.store(true, std::memory_order_relaxed);
+            }
+        });
+        const size_t consumed =
+            decoder.decode(packet.data(), packet.size(), &trivialStream, resources.get(), context);
+        done->set_value();
+        watchdog.join();
+        return consumed;
+    };
+
+    // Number 1 is missing. 2 and 3 run, and the counter stays.
+    ASSERT_EQ(20u, decodeTraceAsync(2));
+    ASSERT_EQ(20u, decodeTraceAsync(3));
+    EXPECT_EQ(0u, seqnoPtr->load());
+    // 1 runs when it comes, and 4 is next.
+    ASSERT_EQ(20u, decodeTraceAsync(1));
+    EXPECT_EQ(1u, seqnoPtr->load());
+    ASSERT_EQ(20u, decodeTraceAsync(4));
+    EXPECT_EQ(4u, seqnoPtr->load());
+    EXPECT_FALSE(resources->getSequenceOrder()->hasEarly());
 }
 
 class VkDecoderGlobalStateExportFenceRecycleTest : public VkDecoderGlobalStateTest {

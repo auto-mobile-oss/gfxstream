@@ -31,6 +31,7 @@
 
 #include "gfxstream/Compiler.h"
 #include "gfxstream/ThreadAnnotations.h"
+#include "gfxstream/host/sequence_order.h"
 
 namespace gfxstream {
 namespace host {
@@ -38,14 +39,15 @@ namespace host {
 class ProcessResources {
    public:
     // We only allow ProcessResources to be created on the heap, because the pointer to
-    // mSequenceNumber shouldn't change until ProcessResources is destroyed.
+    // the sequence number shouldn't change until ProcessResources is destroyed.
     static std::unique_ptr<ProcessResources> create() {
         return std::unique_ptr<ProcessResources>(new ProcessResources());
     }
     DISALLOW_COPY_ASSIGN_AND_MOVE(ProcessResources);
 
     ~ProcessResources() = default;
-    std::atomic<uint32_t>* getSequenceNumberPtr() const { return &mSequenceNumber; }
+    std::atomic<uint32_t>* getSequenceNumberPtr() const { return mSequenceOrder.counter(); }
+    SequenceOrder* getSequenceOrder() const { return &mSequenceOrder; }
 
     void setGuestProcessDead(bool dead = true) const {
         mGuestProcessDead.store(dead, std::memory_order_relaxed);
@@ -192,8 +194,8 @@ class ProcessResources {
     }
 
    private:
-    ProcessResources() : mSequenceNumber(0) {}
-    mutable std::atomic<uint32_t> mSequenceNumber;
+    ProcessResources() = default;
+    mutable SequenceOrder mSequenceOrder;
     mutable std::atomic<bool> mGuestProcessDead{false};
     mutable std::atomic<bool> mSnapshottable{true};
     mutable std::mutex mMetadataMutex;

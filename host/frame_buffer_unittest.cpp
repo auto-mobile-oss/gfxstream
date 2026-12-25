@@ -38,6 +38,7 @@
 #include "gfxstream/host/guest_operations.h"
 #include "gfxstream/host/hwc2.h"
 #include "gfxstream/host/mem_stream.h"
+#include "gfxstream/host/sequence_order.h"
 #include "gfxstream/host/testing/GLSnapshotTesting.h"
 #include "gfxstream/host/testing/GLTestUtils.h"
 #include "gfxstream/host/testing/OSWindow.h"
@@ -2852,6 +2853,10 @@ TEST_F(RenderThreadDeadlockTest, AsgDestroyDrainsOutOfOrderVkPacketForLiveProces
     // Declared after endpoints so ASG RenderThreads stop before backing memory is freed.
     seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
 
+    // A stream that can't tell keeps the process's commands from running before their turn.
+    SequenceStream cantTell;
+    cantTell.join(kCtxId);
+
     ASSERT_TRUE(exitingThread.performHandshake());
     ASSERT_TRUE(siblingThread.performHandshake());
 
@@ -2915,6 +2920,59 @@ TEST_F(RenderThreadDeadlockTest, AsgDestroyDrainsOutOfOrderVkPacketForLiveProces
     EXPECT_EQ(3u, seqnoPtr->load(std::memory_order_acquire));
 }
 
+// One guest thread holds a number back while another waits for the reply to a later command.
+TEST_F(RenderThreadDeadlockTest, CommandRunsBeforeOneThatTheGuestHoldsBack) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
+    }
+
+    constexpr uint32_t kCtxId = 12377;
+    constexpr size_t kReplySize = sizeof(uint32_t) + sizeof(VkResult);
+    fb->createGraphicsProcessResources(kCtxId);
+    auto renderer = std::make_shared<RendererImpl>();
+    seqno_drain_test::InstallRendererConsumer(renderer);
+    auto ops = GetAsgOperations();
+
+    seqno_drain_test::AsgTestEndpoint waiting(ops, kCtxId, "waits-for-reply");
+    seqno_drain_test::AsgTestEndpoint holding(ops, kCtxId, "holds-back");
+    seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
+    ASSERT_TRUE(waiting.performHandshake());
+    ASSERT_TRUE(holding.performHandshake());
+    auto* seqnoPtr = fb->getProcessResources(kCtxId)->getSequenceNumberPtr();
+    ASSERT_EQ(0u, seqnoPtr->load());
+
+    // Half of command 1 was sent, so its thread isn't idle and command 2 has to wait.
+    const auto seqno1 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/1, /*traceId=*/501);
+    const auto seqno2 = seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(/*seqno=*/2);
+    holding.sendBytes(seqno1.data(), 12);
+    ASSERT_TRUE(holding.waitToHostDrained(seqno_drain_test::kWaitTimeout));
+    waiting.sendBytes(seqno2.data(), static_cast<uint32_t>(seqno2.size()));
+    EXPECT_FALSE(waiting.waitReplyBytes(kReplySize, std::chrono::milliseconds(200)));
+    EXPECT_EQ(0u, seqnoPtr->load());
+    holding.sendBytes(seqno1.data() + 12, static_cast<uint32_t>(seqno1.size()) - 12);
+    ASSERT_TRUE(waiting.waitReplyBytes(kReplySize, seqno_drain_test::kWaitTimeout));
+
+    // Nothing of command 3 was sent, so command 4 runs.
+    const auto seqno3 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/3, /*traceId=*/503);
+    const auto seqno4 = seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(/*seqno=*/4);
+    waiting.sendBytes(seqno4.data(), static_cast<uint32_t>(seqno4.size()));
+    ASSERT_TRUE(waiting.waitReplyBytes(kReplySize, seqno_drain_test::kWaitTimeout));
+    EXPECT_EQ(2u, seqnoPtr->load());
+
+    // Command 3 runs when it comes, and the order goes on after 4.
+    const auto seqno5 = seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(/*seqno=*/5);
+    holding.sendBytes(seqno3.data(), static_cast<uint32_t>(seqno3.size()));
+    waiting.sendBytes(seqno5.data(), static_cast<uint32_t>(seqno5.size()));
+    ASSERT_TRUE(waiting.waitReplyBytes(kReplySize, seqno_drain_test::kWaitTimeout));
+    const auto deadline = std::chrono::steady_clock::now() + seqno_drain_test::kWaitTimeout;
+    while (seqnoPtr->load() != 5u && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(5u, seqnoPtr->load());
+}
+
 TEST_F(RenderThreadDeadlockTest, AsgDestroyUnblocksPromptlyWhenGuestProcessDies) {
     auto fb = FrameBuffer::getFB();
     ASSERT_NE(nullptr, fb);
@@ -2930,6 +2988,10 @@ TEST_F(RenderThreadDeadlockTest, AsgDestroyUnblocksPromptlyWhenGuestProcessDies)
 
     seqno_drain_test::AsgTestEndpoint stuckThread(ops, kCtxId, "dying-proc-thread");
     seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
+
+    // A stream that can't tell keeps the process's commands from running before their turn.
+    SequenceStream cantTell;
+    cantTell.join(kCtxId);
 
     ASSERT_TRUE(stuckThread.performHandshake());
 
@@ -3054,6 +3116,10 @@ TEST_F(RenderThreadDeadlockTest, RenderThreadWaitForFinishedGracefullyTimesOutWi
     }
     ASSERT_NE(nullptr, thread);
 
+    // A stream that can't tell keeps the process's commands from running before their turn.
+    SequenceStream cantTell;
+    cantTell.join(kCtxId);
+
     asg_context guestCtx = seqno_drain_test::AttachAsgView(asgMemory.data());
     uint32_t writeOffset = 0;
     auto notify = [&asg]() {
@@ -3137,6 +3203,10 @@ TEST_F(RenderThreadDeadlockTest, VirtioGpuContextDestroyUnblocksStuckAsgHandlePr
         VirtioGpuContext::Create(renderer, kCtxId, "ctx-destroy-seqno", /*capsetId=*/0);
     ASSERT_TRUE(contextOpt.has_value());
     seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
+
+    // A stream that can't tell keeps the process's commands from running before their turn.
+    SequenceStream cantTell;
+    cantTell.join(kCtxId);
 
     ASSERT_EQ(0, contextOpt->CreateAddressSpaceGraphicsInstance(ops, *resourceOpt));
     const auto asgIt = contextOpt->AsgInstances().find(kResourceId);
