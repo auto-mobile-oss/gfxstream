@@ -192,7 +192,6 @@ std::optional<BlobDescriptorInfo> ColorBufferVk::exportBlob() {
                 },
             .caching = 0,
             .vulkanInfoOpt = mVkEmulation.getVulkanInfo(memoryTypeIndex),
-            .size = info->size,
         };
     } else {
         return std::nullopt;

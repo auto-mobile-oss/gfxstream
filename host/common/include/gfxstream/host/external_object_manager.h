@@ -129,7 +129,8 @@ struct BlobDescriptorInfo {
     BlobDescriptorType descriptorInfo;
     uint32_t caching;
     std::optional<VulkanInfo> vulkanInfoOpt;
-    // Size in bytes of the allocation behind the descriptor, or 0 if it is not known.
+    // Size in bytes of the allocation behind the descriptor, or 0 if a blob's size can't be checked
+    // against it: it is not known, or the guest sizes the blob from an image or buffer of its own.
     uint64_t size = 0;
     // The allocation behind the descriptor, see `removeMemoryRecords()`.
     uint64_t memoryId = 0;
@@ -145,6 +146,10 @@ class ExternalObjectManager {
 
     // `memoryId` names the allocation a record was made from (the host VkDeviceMemory), or is 0 for
     // a record that no allocation in this process backs. One allocation can have several records.
+    //
+    // A blob id has one record, the newest: adding one replaces a mapping or descriptor made from
+    // another allocation. A second record of the same allocation is dropped, as its descriptor may
+    // already have been handed over with the first.
     void addMapping(uint32_t ctx_id, uint64_t blobId, void* addr, uint64_t size, uint32_t caching,
                     uint64_t memoryId);
     std::optional<HostMemInfo> removeMapping(uint32_t ctx_id, uint64_t blobId);
@@ -155,6 +160,7 @@ class ExternalObjectManager {
                                uint64_t memoryId);
     std::optional<BlobDescriptorInfo> removeBlobDescriptorInfo(uint32_t ctx_id, uint64_t blobId);
 
+    // Replaces what is recorded for the sync id.
     void addSyncDescriptorInfo(uint32_t ctx_id, uint64_t syncId, ManagedDescriptor descriptor,
                                uint32_t streamHandleType);
     std::optional<SyncDescriptorInfo> removeSyncDescriptorInfo(uint32_t ctx_id, uint64_t syncId);
@@ -163,7 +169,7 @@ class ExternalObjectManager {
     // before the allocation is freed. Records already taken by a resource are not affected.
     void removeMemoryRecords(uint64_t memoryId);
 
-    // Removes everything recorded for the context `ctx_id`.
+    // Removes everything recorded so far for the context `ctx_id`.
     void removeContextRecords(uint32_t ctx_id);
 
    private:

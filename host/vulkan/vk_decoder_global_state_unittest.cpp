@@ -2258,6 +2258,79 @@ TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
     EXPECT_EQ(VK_IMAGE_USAGE_SAMPLED_BIT | kTransferUsage, sLastCreatedUsage);
 }
 
+#if defined(__APPLE__)
+TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest, GetBlobOfColorBufferFailsWithMetalMemory) {
+    if (mVkEmu->getExternalMemoryMode() != ExternalMemory::Mode::Metal) {
+        GTEST_SKIP() << "The driver has no Metal external memory.";
+    }
+    VkDevice boxedDevice = registerRig();
+    ASSERT_NE(VK_NULL_HANDLE, boxedDevice);
+
+    constexpr uint32_t kCbHandle = 4102;
+    constexpr uint64_t kBlobId = 603;
+    ASSERT_TRUE(mVkEmu->createVkColorBuffer(64, 64, GfxstreamFormat::R8G8B8A8_UNORM, kCbHandle,
+                                            /*vulkanOnly=*/false,
+                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, /*mipLevels=*/1));
+    struct CbCleanup {
+        VkEmulation* emu;
+        uint32_t handle;
+        ~CbCleanup() { emu->teardownVkColorBuffer(handle); }
+    } cbCleanup{mVkEmu.get(), kCbHandle};
+    auto cbInfoOpt = mVkEmu->getColorBufferInfo(kCbHandle);
+    ASSERT_TRUE(cbInfoOpt.has_value());
+
+    VulkanDispatch* deviceVk = dispatch_VkDevice(Boxed<VkDevice>(boxedDevice));
+    ASSERT_NE(deviceVk, nullptr);
+    deviceVk->vkSetDebugUtilsObjectNameEXT = nullptr;
+    deviceVk->vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo*,
+                                    const VkAllocationCallbacks*,
+                                    VkDeviceMemory* pMemory) -> VkResult {
+        *pMemory = reinterpret_cast<VkDeviceMemory>(0xe300'0000ULL);
+        return VK_SUCCESS;
+    };
+    deviceVk->vkFreeMemory = [](VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {};
+    deviceVk->vkUnmapMemory = [](VkDevice, VkDeviceMemory) {};
+
+    VkCreateBlobGOOGLE blobCi = {
+        .sType = VK_STRUCTURE_TYPE_CREATE_BLOB_GOOGLE,
+        .blobMem = STREAM_BLOB_MEM_HOST3D,
+        .blobId = kBlobId,
+    };
+    VkImportColorBufferGOOGLE importCb = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_COLOR_BUFFER_GOOGLE,
+        .pNext = &blobCi,
+        .colorBuffer = kCbHandle,
+    };
+    VkMemoryAllocateInfo allocCi = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &importCb,
+        .allocationSize = cbInfoOpt->memory.size,
+        .memoryTypeIndex = 0,
+    };
+    VkDeviceMemory boxedMem = VK_NULL_HANDLE;
+    ASSERT_EQ(VK_SUCCESS, mState->on_vkAllocateMemory(&mPool, kInvalidSnapshotApiCallHandle,
+                                                      boxedDevice, &allocCi, nullptr, &boxedMem));
+    VkDeviceMemory memory = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(boxedMem));
+
+    auto* manager = ExternalObjectManager::get();
+    const uint32_t contextId = mThreadInfo->ctx_id;
+    EXPECT_EQ(
+        VK_ERROR_OUT_OF_HOST_MEMORY,
+        mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle, boxedDevice, memory));
+    EXPECT_FALSE(manager->removeBlobDescriptorInfo(contextId, kBlobId).has_value());
+    EXPECT_FALSE(manager->removeMapping(contextId, kBlobId).has_value());
+
+    uint64_t address = 0;
+    uint64_t size = 0;
+    uint64_t hostmemId = 0;
+    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY, mState->on_vkGetMemoryHostAddressInfoGOOGLE(
+                                               &mPool, kInvalidSnapshotApiCallHandle, boxedDevice,
+                                               memory, &address, &size, &hostmemId));
+    EXPECT_FALSE(manager->removeBlobDescriptorInfo(contextId, hostmemId).has_value());
+    EXPECT_FALSE(manager->removeMapping(contextId, hostmemId).has_value());
+}
+#endif
+
 TEST_F(VkDecoderGlobalStateSnapshotImageFlagsTest,
        ShadowImageBindReplacesOptimalWithLinearWhenSnapshotsEnabled) {
     VkDevice boxedDevice = registerRig();
@@ -8468,8 +8541,9 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
     // Regular host-visible blob lazily maps on vkGetBlobGOOGLE and enters per-device tracking.
     ASSERT_EQ(VK_SUCCESS, state->on_vkGetBlobGOOGLE(&pool, kInvalidSnapshotApiCallHandle,
                                                     boxedDevice, blobMem));
-    EXPECT_TRUE(
-        ExternalObjectManager::get()->removeBlobDescriptorInfo(kContextId, 601u).has_value());
+    auto blobInfo = ExternalObjectManager::get()->removeBlobDescriptorInfo(kContextId, 601u);
+    ASSERT_TRUE(blobInfo.has_value());
+    EXPECT_GE(blobInfo->size, allocCi1.allocationSize);
     EXPECT_EQ((std::vector<VkDeviceMemory>{blobMem}), sMappedMemories);
 
     sFlushedMemories.clear();
@@ -8481,8 +8555,10 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
     sMappedMemories.clear();
     ASSERT_EQ(VK_SUCCESS, state->on_vkGetBlobGOOGLE(&pool, kInvalidSnapshotApiCallHandle,
                                                     boxedDevice, cbMem));
-    EXPECT_TRUE(
-        ExternalObjectManager::get()->removeBlobDescriptorInfo(kContextId, 602u).has_value());
+    auto cbBlobInfo = ExternalObjectManager::get()->removeBlobDescriptorInfo(kContextId, 602u);
+    ASSERT_TRUE(cbBlobInfo.has_value());
+    // The host image's size says nothing about the guest's.
+    EXPECT_EQ(0u, cbBlobInfo->size);
     EXPECT_TRUE(sMappedMemories.empty());
 
     sFlushedMemories.clear();

@@ -20,6 +20,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -742,7 +744,7 @@ TEST(VirtioGpuResourceBlobSizeTest, DescriptorBlobMustFitItsAllocation) {
                                    std::nullopt, 8192, /*memoryId=*/1);
     EXPECT_TRUE(CreateHostBlob(kCtxId, 1, 8192).has_value());
 
-    // A descriptor whose allocation size is not known is not checked.
+    // A descriptor recorded without a size is not checked.
     manager->addBlobDescriptorInfo(kCtxId, 1, kHandle, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0,
                                    std::nullopt, /*size=*/0, /*memoryId=*/1);
     EXPECT_TRUE(CreateHostBlob(kCtxId, 1, 8192).has_value());
@@ -797,6 +799,97 @@ TEST(ExternalObjectManagerTest, RemoveMemoryRecordsRemovesOnlyThatMemorysRecords
     EXPECT_EQ(reused->Map(&address, nullptr), 0);
     EXPECT_EQ(address, &backing[1]);
 }
+
+TEST(ExternalObjectManagerTest, NewestBlobRecordReplacesAnotherAllocations) {
+    constexpr uint32_t kCtxId = 66u;
+    constexpr uint64_t kMemory = 0x7001;
+    constexpr uint64_t kOtherMemory = 0x7002;
+    constexpr ExternalHandleType kHandle = 0x1234;
+    constexpr ExternalHandleType kOtherHandle = 0x5678;
+    uint8_t backing[2] = {};
+    auto* manager = ExternalObjectManager::get();
+    const auto addDescriptor = [&](ExternalHandleType handle, uint64_t memoryId) {
+        manager->addBlobDescriptorInfo(kCtxId, 1, handle, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0,
+                                       std::nullopt, 4096, memoryId);
+    };
+    const auto takeDescriptor = [&]() -> std::optional<ExternalHandleType> {
+        auto info = manager->removeBlobDescriptorInfo(kCtxId, 1);
+        if (!info) {
+            return std::nullopt;
+        }
+        return std::get<ExternalHandleType>(info->descriptorInfo.descriptor);
+    };
+
+    // A mapping after a mapping.
+    manager->addMapping(kCtxId, 1, &backing[0], 4096, 0, kMemory);
+    manager->addMapping(kCtxId, 1, &backing[1], 8192, 0, kOtherMemory);
+    auto mapping = manager->removeMapping(kCtxId, 1);
+    ASSERT_TRUE(mapping.has_value());
+    EXPECT_EQ(mapping->addr, &backing[1]);
+    EXPECT_EQ(mapping->size, 8192u);
+    EXPECT_FALSE(manager->removeMapping(kCtxId, 1).has_value());
+
+    // A descriptor after a descriptor, of an allocation in this process or not.
+    addDescriptor(kHandle, kMemory);
+    addDescriptor(kOtherHandle, kOtherMemory);
+    EXPECT_EQ(takeDescriptor(), kOtherHandle);
+    addDescriptor(kHandle, /*memoryId=*/0);
+    addDescriptor(kOtherHandle, /*memoryId=*/0);
+    EXPECT_EQ(takeDescriptor(), kOtherHandle);
+    EXPECT_EQ(takeDescriptor(), std::nullopt);
+
+    // One kind after the other.
+    addDescriptor(kHandle, kMemory);
+    manager->addMapping(kCtxId, 1, &backing[1], 4096, 0, kOtherMemory);
+    EXPECT_EQ(takeDescriptor(), std::nullopt);
+    addDescriptor(kHandle, kMemory);
+    EXPECT_FALSE(manager->removeMapping(kCtxId, 1).has_value());
+    EXPECT_EQ(takeDescriptor(), kHandle);
+}
+
+#if !defined(_WIN32)
+TEST(ExternalObjectManagerTest, SecondDescriptorOfOneAllocationKeepsTheFirst) {
+    constexpr uint32_t kCtxId = 67u;
+    constexpr uint64_t kMemory = 0x7001;
+    auto* manager = ExternalObjectManager::get();
+    const auto addDescriptor = [&](ManagedDescriptor descriptor, uint64_t memoryId) {
+        manager->addBlobDescriptorInfo(kCtxId, 1, std::move(descriptor), STREAM_HANDLE_TYPE_MEM_SHM,
+                                       0, std::nullopt, 4096, memoryId);
+    };
+
+    int fds[2] = {-1, -1};
+    ASSERT_EQ(pipe(fds), 0);
+    addDescriptor(ManagedDescriptor(fds[0]), kMemory);
+    // The allocation's own handle went with the first record.
+    addDescriptor(ManagedDescriptor(), kMemory);
+    EXPECT_NE(fcntl(fds[0], F_GETFD), -1);
+
+    // A replaced descriptor is closed.
+    addDescriptor(ManagedDescriptor(fds[1]), kMemory + 1);
+    EXPECT_EQ(fcntl(fds[0], F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+
+    auto info = manager->removeBlobDescriptorInfo(kCtxId, 1);
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(std::get<ManagedDescriptor>(info->descriptorInfo.descriptor).get(), fds[1]);
+}
+
+TEST(ExternalObjectManagerTest, NewestSyncRecordReplacesTheOlder) {
+    constexpr uint32_t kCtxId = 68u;
+    auto* manager = ExternalObjectManager::get();
+
+    int fds[2] = {-1, -1};
+    ASSERT_EQ(pipe(fds), 0);
+    manager->addSyncDescriptorInfo(kCtxId, 1, ManagedDescriptor(fds[0]), 0);
+    manager->addSyncDescriptorInfo(kCtxId, 1, ManagedDescriptor(fds[1]), 0);
+    EXPECT_EQ(fcntl(fds[0], F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+
+    auto info = manager->removeSyncDescriptorInfo(kCtxId, 1);
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(info->descriptor.get(), fds[1]);
+}
+#endif
 
 TEST(ExternalObjectManagerTest, RemoveContextRecordsRemovesOnlyThatContextsRecords) {
     constexpr uint32_t kCtxId = 64u;

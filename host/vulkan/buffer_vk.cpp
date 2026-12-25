@@ -62,10 +62,8 @@ bool BufferVk::updateFromBytes(uint64_t offset, uint64_t size, const void* bytes
 }
 
 std::optional<BlobDescriptorInfo> BufferVk::exportBlob() {
-    VkDeviceSize allocationSize = 0;
     uint32_t memoryTypeIndex = 0;
-    if (!mVkEmulation.getBufferAllocationInfo(mHandle, &allocationSize, &memoryTypeIndex,
-                                              nullptr)) {
+    if (!mVkEmulation.getBufferAllocationInfo(mHandle, nullptr, &memoryTypeIndex, nullptr)) {
         return std::nullopt;
     }
     auto dupHandleInfo = mVkEmulation.dupBufferExtMemoryHandle(mHandle);
@@ -80,7 +78,6 @@ std::optional<BlobDescriptorInfo> BufferVk::exportBlob() {
             },
         .caching = 0,
         .vulkanInfoOpt = mVkEmulation.getVulkanInfo(memoryTypeIndex),
-        .size = allocationSize,
     };
 }
 

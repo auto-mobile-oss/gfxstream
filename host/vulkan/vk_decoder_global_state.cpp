@@ -10164,7 +10164,8 @@ class VkDecoderGlobalState::Impl {
 #ifdef __APPLE__
             if (m_vkEmulation &&
                 m_vkEmulation->getExternalMemoryMode() == ExternalMemory::Mode::Metal) {
-                GFXSTREAM_FATAL("ExternalBlob feature is not supported with external memory metal");
+                GFXSTREAM_ERROR("Exporting a blob is not supported with external memory metal.");
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
 #endif
 
@@ -10199,10 +10200,12 @@ class VkDecoderGlobalState::Impl {
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
             auto& exportedMemory = *exportedMemoryOpt;
+            // The guest sizes a color buffer's blob from its own image, not from the host's.
+            const uint64_t checkedSize = info->boundColorBuffer.has_value() ? 0 : info->size;
             ExternalObjectManager::get()->addBlobDescriptorInfo(
                 virtioGpuContextId, hostBlobId, std::move(exportedMemory.descriptor),
                 exportedMemory.streamHandleType, info->caching,
-                std::optional<VulkanInfo>(vulkanInfo), info->size, (uint64_t)memory);
+                std::optional<VulkanInfo>(vulkanInfo), checkedSize, (uint64_t)memory);
         } else {
             if (!info->needUnmap) {
                 VkResult mapResult = vk->vkMapMemory(device, memory, 0, info->size, 0, &info->ptr);

@@ -15,17 +15,38 @@
 
 #include <iterator>
 #include <utility>
+#include <vector>
 
 namespace gfxstream {
 namespace host {
 
 namespace {
 
+// The functions below hand back what they remove, for the caller to destroy once it has released
+// the lock: that can close a descriptor.
+
 template <typename Map, typename Predicate>
-void eraseIf(Map& map, Predicate predicate) {
+std::vector<typename Map::node_type> extractIf(Map& map, Predicate predicate) {
+    std::vector<typename Map::node_type> removed;
     for (auto it = map.begin(); it != map.end();) {
-        it = predicate(*it) ? map.erase(it) : std::next(it);
+        const auto next = std::next(it);
+        if (predicate(*it)) {
+            removed.push_back(map.extract(it));
+        }
+        it = next;
     }
+    return removed;
+}
+
+// Removes the record at `key` unless it was made from the allocation `memoryId`.
+template <typename Map>
+typename Map::node_type extractOlder(Map& map, const typename Map::key_type& key,
+                                     uint64_t memoryId) {
+    const auto found = map.find(key);
+    if (found == map.end() || (memoryId != 0 && found->second.memoryId == memoryId)) {
+        return {};
+    }
+    return map.extract(found);
 }
 
 }  // namespace
@@ -48,8 +69,11 @@ void ExternalObjectManager::addMapping(uint32_t ctxId, uint64_t blobId, void* ad
     };
 
     auto key = std::make_pair(ctxId, blobId);
+    decltype(mBlobDescriptorInfos)::node_type olderDescriptor;
     std::lock_guard<std::mutex> lock(mMutex);
-    mHostMemInfos.insert(std::make_pair(key, info));
+    olderDescriptor = extractOlder(mBlobDescriptorInfos, key, memoryId);
+    extractOlder(mHostMemInfos, key, memoryId);
+    mHostMemInfos.try_emplace(key, info);
 }
 
 std::optional<HostMemInfo> ExternalObjectManager::removeMapping(uint32_t ctxId, uint64_t blobId) {
@@ -83,8 +107,12 @@ void ExternalObjectManager::addBlobDescriptorInfo(uint32_t ctxId, uint64_t blobI
     };
 
     auto key = std::make_pair(ctxId, blobId);
+    decltype(mBlobDescriptorInfos)::node_type olderDescriptor;
     std::lock_guard<std::mutex> lock(mMutex);
-    mBlobDescriptorInfos.insert(std::make_pair(key, std::move(info)));
+    olderDescriptor = extractOlder(mBlobDescriptorInfos, key, memoryId);
+    extractOlder(mHostMemInfos, key, memoryId);
+    // Leaves `info` as it is if there is a record of the same allocation.
+    mBlobDescriptorInfos.try_emplace(key, std::move(info));
 }
 
 std::optional<BlobDescriptorInfo> ExternalObjectManager::removeBlobDescriptorInfo(uint32_t ctxId,
@@ -110,8 +138,10 @@ void ExternalObjectManager::addSyncDescriptorInfo(uint32_t ctxId, uint64_t syncI
     };
 
     auto key = std::make_pair(ctxId, syncId);
+    decltype(mSyncDescriptorInfos)::node_type older;
     std::lock_guard<std::mutex> lock(mMutex);
-    mSyncDescriptorInfos.insert(std::make_pair(key, std::move(info)));
+    older = mSyncDescriptorInfos.extract(key);
+    mSyncDescriptorInfos.try_emplace(key, std::move(info));
 }
 
 std::optional<SyncDescriptorInfo> ExternalObjectManager::removeSyncDescriptorInfo(uint32_t ctxId,
@@ -135,17 +165,20 @@ void ExternalObjectManager::removeMemoryRecords(uint64_t memoryId) {
     const auto madeFromMemory = [memoryId](const auto& entry) {
         return entry.second.memoryId == memoryId;
     };
+    std::vector<decltype(mBlobDescriptorInfos)::node_type> descriptors;
     std::lock_guard<std::mutex> lock(mMutex);
-    eraseIf(mHostMemInfos, madeFromMemory);
-    eraseIf(mBlobDescriptorInfos, madeFromMemory);
+    extractIf(mHostMemInfos, madeFromMemory);
+    descriptors = extractIf(mBlobDescriptorInfos, madeFromMemory);
 }
 
 void ExternalObjectManager::removeContextRecords(uint32_t ctxId) {
     const auto inContext = [ctxId](const auto& entry) { return entry.first.first == ctxId; };
+    std::vector<decltype(mBlobDescriptorInfos)::node_type> descriptors;
+    std::vector<decltype(mSyncDescriptorInfos)::node_type> syncs;
     std::lock_guard<std::mutex> lock(mMutex);
-    eraseIf(mHostMemInfos, inContext);
-    eraseIf(mBlobDescriptorInfos, inContext);
-    eraseIf(mSyncDescriptorInfos, inContext);
+    extractIf(mHostMemInfos, inContext);
+    descriptors = extractIf(mBlobDescriptorInfos, inContext);
+    syncs = extractIf(mSyncDescriptorInfos, inContext);
 }
 
 }  // namespace host
