@@ -22,6 +22,7 @@
 
 #include "gfxstream/host/address_space_graphics_types.h"
 #include "gfxstream/host/iostream.h"
+#include "gfxstream/host/sequence_order.h"
 #include "render-utils/RenderChannel.h"
 #include "render-utils/address_space_graphics_types.h"
 
@@ -34,7 +35,7 @@ class ProcessResources;
 // messages from a pair of ring buffers (to host and from host).  It also takes
 // a callback that does something when there are no available bytes to read in
 // the "to host" ring buffer.
-class RingStream final : public IOStream {
+class RingStream final : public IOStream, public host::SequenceStream {
   public:
     RingStream(const AsgConsumerCreateInfo& info, size_t bufsize);
     ~RingStream();
@@ -78,6 +79,8 @@ class RingStream final : public IOStream {
     virtual const unsigned char* readRaw(void* buf, size_t* inout_len) override final;
     virtual void* getDmaForReading(uint64_t guest_paddr) override final;
     virtual void unlockDma(uint64_t guest_paddr) override final;
+    bool hasUnread() const override;
+    bool holdsTaken() const override { return mReadBufferLeft != 0; }
 
     void onSave(gfxstream::Stream* stream) override;
     unsigned char* onLoad(gfxstream::Stream* stream) override;
