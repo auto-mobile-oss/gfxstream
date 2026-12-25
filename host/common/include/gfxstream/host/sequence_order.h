@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <list>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "gfxstream/Compiler.h"
@@ -184,6 +185,9 @@ class SequenceOrder {
         // Call this now and then while the command waits, but not in the first moments: it takes a
         // lock. If it returns true the command is to run now, as `run`, and no longer waits.
         bool mayRunEarly(uint64_t nowUs, EarlyRun* run);
+        // Whether only kMaxEarlyRanges kept the command from running early, for the first time in
+        // its process. True once, for the caller to log.
+        bool takeLimitReached() { return std::exchange(mLimitReached, false); }
 
        private:
         friend class SequenceOrder;
@@ -192,6 +196,7 @@ class SequenceOrder {
         const uint32_t mNumber;
         bool mWaiting = false;
         bool mPolled = false;
+        bool mLimitReached = false;
         uint32_t mSeenCount = 0;
         uint64_t mStalledSinceUs = 0;
         uint64_t mNextCheckUs = 0;
@@ -248,6 +253,7 @@ class SequenceOrder {
     // In the order in which the counter gets to them. No two touch.
     std::vector<Range> mDone GUARDED_BY(mMutex);
     bool mAnyRanEarly GUARDED_BY(mMutex) = false;
+    bool mLimitWasReached GUARDED_BY(mMutex) = false;
 };
 
 inline std::atomic<uint32_t>* SequenceOrder::EarlyRun::turns() const { return &mEarly->turns; }

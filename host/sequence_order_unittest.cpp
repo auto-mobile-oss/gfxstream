@@ -390,7 +390,22 @@ TEST_F(SequenceOrderTest, NoMoreRangesThanASnapshotTakes) {
     for (uint32_t i = 0; i < SequenceOrder::kMaxEarlyRanges; ++i, number += 2) {
         ASSERT_TRUE(runsEarly(stream, number));
     }
-    EXPECT_FALSE(runsEarly(stream, number));
+    // The first command that only the limit stops says so, once.
+    auto limitReached = [&] {
+        SequenceOrder::EarlyRun run;
+        SequenceOrder::Wait wait(mOrder, &stream, number);
+        EXPECT_FALSE(wait.mayRunEarly(0, &run));
+        EXPECT_FALSE(wait.mayRunEarly(kFirst, &run));
+        const bool reached = wait.takeLimitReached();
+        EXPECT_FALSE(wait.takeLimitReached());
+        return reached;
+    };
+    {
+        FakeStream busy(mProcess);
+        EXPECT_FALSE(limitReached()) << "the other stream stops it anyway";
+    }
+    EXPECT_TRUE(limitReached());
+    EXPECT_FALSE(limitReached());
 
     MemStream saved;
     mOrder.saveEarly(&saved);

@@ -197,6 +197,13 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                 }
                                 break;
                             }
+                            if (wait.takeLimitReached()) {
+                                GFXSTREAM_WARNING(
+                                    "Process=%s reached the limit of %u ranges of commands that "
+                                    "ran early, at seqno=%u. Its rendering may stop.",
+                                    processName ? processName : "null",
+                                    SequenceOrder::kMaxEarlyRanges, seqno);
+                            }
                             gfxstream::base::sleepToUs(nowUs + 100);
                         }
                     }

@@ -158,10 +158,14 @@ bool SequenceOrder::tryRunEarly(Wait& wait, uint32_t count, EarlyRun* run) {
                     [&wait](const Early& e) { return e.number == wait.mNumber; })) {
         return false;
     }
-    if (mRunning.size() + mDone.size() >= kMaxEarlyRanges) return false;
     if (!othersHoldNothingLocked(*wait.mStream)) return false;
     // If a lower number came and ran since `count` was read, it may be this command's turn.
     if (mCounter.load(std::memory_order_seq_cst) != count) return false;
+    // Last, so that the limit is reported only when nothing else is in the way.
+    if (mRunning.size() + mDone.size() >= kMaxEarlyRanges) {
+        wait.mLimitReached = !std::exchange(mLimitWasReached, true);
+        return false;
+    }
 
     removeWaitingLocked(wait);
     run->mOrder = this;
