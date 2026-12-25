@@ -16,6 +16,7 @@
 #define COMPOSITOR_VK_H
 
 #include <array>
+#include <atomic>
 #include <deque>
 #include <future>
 #include <glm/glm.hpp>
@@ -81,12 +82,14 @@ namespace gfxstream {
 namespace host {
 namespace vk {
 
-// We do see a composition requests with 33 layers. (b/365603234)
-// Inside hwc2, we will ask for surfaceflinger to
-// do the composition, if the layers more than 48.
+// We do see composition requests with more than 48 layers (b/365603234, b/598062655).
+// Inside hwc2, we ask SurfaceFlinger to do the composition if there are more
+// layers than the supported limit; HWC3 HostFrameComposer does not have a
+// layer-count fallback, so CompositorVk supports up to 64 layers per frame and
+// logs an error and skips composition if a request exceeds this limit.
 // If we see rendering error or significant time spent on updating
 // descriptors in setComposition, we should tune this number.
-static constexpr const uint32_t kMaxLayersPerFrame = 48;
+static constexpr const uint32_t kMaxLayersPerFrame = 64;
 static constexpr const uint32_t kMaxImmediateDrawsPerFrame = 16;
 static const uint64_t kVkWaitForFencesTimeoutNsecs = 5ULL * 1000ULL * 1000ULL * 1000ULL;
 
@@ -103,6 +106,10 @@ struct CompositorVkBase : public vk_util::MultiCrtp<CompositorVkBase,         //
     const ImageSupport& m_imageSupport;
     const DebugUtilsHelper m_debugUtilsHelper;
     std::shared_ptr<gfxstream::base::Lock> m_vkQueueLock;
+    // Set when a submission wait fails/times out with work still in flight, or
+    // on VK_ERROR_DEVICE_LOST, so teardown skips vkQueueWaitIdle and avoids
+    // freeing resources that the queue may still be accessing.
+    mutable std::atomic<bool> m_vkQueueHasUnfinishedWork{false};
 
     std::unordered_map<GfxstreamFormat /*rendertarget format*/, VkRenderPass> m_vkRenderPasses;
 
@@ -364,9 +371,9 @@ class CompositorVk : protected CompositorVkBase, public Compositor {
     std::optional<std::tuple<VkBuffer, VkDeviceMemory>> createBuffer(VkDeviceSize,
                                                                      VkBufferUsageFlags,
                                                                      VkMemoryPropertyFlags) const;
-    std::tuple<VkBuffer, VkDeviceMemory> createStagingBufferWithData(const void* data,
-                                                                     VkDeviceSize size) const;
-    void copyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize) const;
+    std::optional<std::tuple<VkBuffer, VkDeviceMemory>> createStagingBufferWithData(
+        const void* data, VkDeviceSize size) const;
+    bool copyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize) const;
 
     VkFormatFeatureFlags getFormatFeatures(VkFormat format, VkImageTiling tiling);
 
@@ -395,10 +402,10 @@ class CompositorVk : protected CompositorVkBase, public Compositor {
         std::vector<const ColorBufferVkImageInfo*> layersSourceImages;
         FrameDescriptorSetsContents layersDescriptorSets;
     };
-    void buildCompositionVk(const CompositionRequestVk& compositionRequest,
+    bool buildCompositionVk(const CompositionRequestVk& compositionRequest,
                             CompositionVk* compositionVk);
 
-    void updateDescriptorSetsIfChanged(const FrameDescriptorSetsContents& contents,
+    bool updateDescriptorSetsIfChanged(const FrameDescriptorSetsContents& contents,
                                        PerFrameResources* frameResources);
 
     class RenderTarget {
@@ -409,9 +416,13 @@ class CompositorVk : protected CompositorVkBase, public Compositor {
 
        private:
         friend class CompositorVk;
+        static std::unique_ptr<RenderTarget> create(const VulkanDispatch& vk, VkDevice vkDevice,
+                                                    VkImage vkImage, VkImageView vkImageView,
+                                                    uint32_t width, uint32_t height,
+                                                    VkRenderPass vkRenderPass);
+
         RenderTarget(const VulkanDispatch& vk, VkDevice vkDevice, VkImage vkImage,
-                     VkImageView vkImageView, uint32_t width, uint32_t height,
-                     VkRenderPass vkRenderPass);
+                     VkFramebuffer vkFramebuffer, uint32_t width, uint32_t height);
 
         const VulkanDispatch& m_vk;
         VkDevice m_vkDevice;

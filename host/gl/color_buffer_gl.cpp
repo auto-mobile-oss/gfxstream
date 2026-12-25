@@ -873,7 +873,7 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
 
     if (m_fastBlitSupported) {
         s_gles2.glFlush();
-        m_sync = (GLsync)s_egl.eglSetImageFenceANDROID(m_display, m_eglImage);
+        setSync();
     }
 
     return true;
@@ -891,6 +891,16 @@ bool ColorBufferGl::replaceContents(const void* newContents, size_t numBytes) {
     }
     return subUpdate(0, 0, m_width, m_height, m_format, newContents);
 }
+
+bool ColorBufferGl::canReadYuvContents() const {
+    return !m_yuv_converter || YUVConverter::canReadPixels();
+}
+
+size_t ColorBufferGl::getRequiredDataSize() const {
+    return m_yuv_converter ? m_yuv_converter->getDataSize() : m_numBytes;
+}
+
+void ColorBufferGl::disableFormatCheck() { m_needFormatCheck = false; }
 
 bool ColorBufferGl::readContents(std::vector<uint8_t>* outContents) {
     if (m_yuv_converter) {
@@ -918,7 +928,7 @@ bool ColorBufferGl::blitFromCurrentReadBuffer() {
 
     if (m_fastBlitSupported) {
         s_egl.eglBlitFromCurrentReadBufferANDROID(m_display, m_eglImage);
-        m_sync = (GLsync)s_egl.eglSetImageFenceANDROID(m_display, m_eglImage);
+        setSync();
     } else {
         // Copy the content of the current read surface into m_blitEGLImage.
         // This is done by creating a temporary texture, bind it to the EGLImage
@@ -1129,11 +1139,13 @@ GLuint ColorBufferGl::getViewportScaledTexture() {
 }
 
 void ColorBufferGl::setSync(bool debug) {
+    std::lock_guard<std::mutex> lock(m_syncMutex);
     m_sync = (GLsync)s_egl.eglSetImageFenceANDROID(m_display, m_eglImage);
     if (debug) fprintf(stderr, "%s: %u to %p\n", __func__, getHndl(), m_sync);
 }
 
 void ColorBufferGl::waitSync(bool debug) {
+    std::lock_guard<std::mutex> lock(m_syncMutex);
     if (debug) fprintf(stderr, "%s: %u sync %p\n", __func__, getHndl(), m_sync);
     if (m_sync) {
         s_egl.eglWaitImageFenceANDROID(m_display, m_sync);
@@ -1289,6 +1301,12 @@ void ColorBufferGl::postLayer(const ComposeLayer& l, int frameWidth, int frameHe
 
 bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t size,
                                  bool dedicated, bool linearTiling) {
+    return importMemory(std::move(externalDescriptor), size, dedicated, linearTiling,
+                        /*preserveContents=*/true);
+}
+
+bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t size,
+                                 bool dedicated, bool linearTiling, bool preserveContents) {
     RecursiveScopedContextBind context(m_helper);
     if (!context.isOk()) {
         GFXSTREAM_ERROR("Failed to bind context in ColorBufferGl::importMemory()");
@@ -1337,7 +1355,9 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t 
     GLuint glTiling = linearTiling ? GL_LINEAR_TILING_EXT : GL_OPTIMAL_TILING_EXT;
 
     std::vector<uint8_t> prevContents;
-    readContents(&prevContents);
+    if (preserveContents) {
+        readContents(&prevContents);
+    }
 
     s_gles2.glDeleteTextures(1, &m_tex);
     s_gles2.glDeleteFramebuffers(1, &m_fbo);
@@ -1382,7 +1402,12 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t 
             m_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
             (EGLClientBuffer)SafePointerFromUInt(m_tex), NULL);
 
-    replaceContents(prevContents.data(), prevContents.size());
+    if (preserveContents) {
+        replaceContents(prevContents.data(), prevContents.size());
+    } else {
+        // Immutable glTexStorageMem2DEXT() storage cannot be reformatted with glTexImage2D().
+        m_needFormatCheck = false;
+    }
 
     return true;
 }

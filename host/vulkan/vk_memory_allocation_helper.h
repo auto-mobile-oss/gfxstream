@@ -116,20 +116,13 @@ using HostMemoryBacking = std::variant<
     gfxstream::base::SharedMemory,
     gfxstream::base::HeapMemory>;
 
-#if defined(__ANDROID__)
-struct AhbReleaser {
-    void operator()(AHardwareBuffer* buffer) const { AHardwareBuffer_release(buffer); }
-};
-using OwnedAhb = std::unique_ptr<AHardwareBuffer, AhbReleaser>;
-#endif
-
 // Owns the optional external memory import/export pNext node and any OS descriptor whose lifetime
 // must span the vkAllocateMemory call (e.g. Win32 NT handles, Android AHardwareBuffers, or POSIX
 // file descriptors until the driver takes ownership after a successful import).
 struct ExternalMemoryChainNode {
     ManagedDescriptor ownedDescriptor;
 #if defined(__ANDROID__)
-    OwnedAhb ownedAhb;
+    ManagedAhb ownedAhb;
 #endif
     std::variant<
         std::monostate,
@@ -154,6 +147,9 @@ struct ImportedColorBufferAllocationInfo {
     VkDeviceSize allocationSize = 0;
     uint32_t hostMemoryTypeIndex = 0;
     bool dedicatedAllocation = false;
+    bool isLinearOrHostVisible = false;
+    bool usesDrmFormatModifier = false;
+    bool isAndroidHardwareBuffer = false;
     void* mappedPtr = nullptr;
 };
 
@@ -172,6 +168,14 @@ struct VkMemoryAllocationInputs {
     bool deviceHasDmaBufExt = false;
     bool deviceUsesAstcCpuDecompression = false;
     bool isSnapshotLoading = false;
+    // Set when pAllocateInfo chains VkMemoryDedicatedAllocateInfo with a non-null image
+    // that is eligible for ShadowedImageMemory / linear replacement in vkBindImageMemory().
+    bool dedicatedImageEligibleForShadowBind = false;
+    VkImageTiling dedicatedImageTiling = VK_IMAGE_TILING_OPTIMAL;
+    uint32_t dedicatedImageMemoryTypeBits = 0;
+    // When pAllocateInfo chains VkMemoryDedicatedAllocateInfo for a non-ANB VkBuffer or VkImage,
+    // holds the exact VkExternalMemory*CreateInfo::handleTypes used when creating that resource.
+    std::optional<VkExternalMemoryHandleTypeFlags> dedicatedResourceExternalHandleTypes;
     std::optional<ImportedColorBufferAllocationInfo> importedColorBufferInfo;
     std::optional<ImportedBufferAllocationInfo> importedBufferInfo;
 };

@@ -9,7 +9,7 @@ Android emulator and iOS simulator toolkit. simee downloads the release assets t
 - `simee` is an upstream commit (`pins.env`'s `UPSTREAM_BASE`) plus this directory, the release
   workflow and a short patch series. Each patch is one commit naming its upstream change on
   android-review.googlesource.com, or why it isn't upstream. A patch upstream merges is dropped at
-  the next rebase.
+  the next merge of upstream.
 
 lavapipe, the CPU Vulkan driver simee uses on Linux hosts without a GPU, is built in
 [auto-mobile-oss/mesa](https://github.com/auto-mobile-oss/mesa/tree/simee). Its releases up to

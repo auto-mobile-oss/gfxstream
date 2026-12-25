@@ -80,22 +80,25 @@ class ColorBuffer : public IColorBuffer, public LazySnapshotObj<ColorBuffer> {
     uint32_t getHeight() const override;
     GfxstreamFormat getFormat() const;
 
-    void readToBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
+    bool readToBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
                      void* outPixels, uint64_t outPixelsSize) override;
     void readToBytesScaled(int pixelsWidth, int pixelsHeight, int pixelsRotation, const Rect& rect,
                            GfxstreamFormat pixelsFormat, void* outPixels,
                            const std::optional<std::array<float, 16>>& colorTransform) override;
-    void readYuvToBytes(int x, int y, int width, int height, void* outPixels,
+    bool readYuvToBytes(int x, int y, int width, int height, void* outPixels,
                         uint32_t outPixelsSize) override;
 
     bool updateFromBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
                          const void* pixels, void* metadata = nullptr) override;
+    bool updateFromBytes(int x, int y, int width, int height, GfxstreamFormat pixelsFormat,
+                         const void* pixels, size_t pixelsSize, void* metadata) override;
     bool updateGlFromBytes(const void* bytes, std::size_t bytesSize);
 
     bool invalidateForBackend(Backend backend) override;
     bool flushFromBackend(Backend backend) override;
     bool importHandle(void* handle, bool preserveContent) override;
 
+    void markGlDirty();
     bool flushFromGl();
     bool flushFromVk();
     bool flushFromVkBytes(const void* bytes, size_t bytesSize);

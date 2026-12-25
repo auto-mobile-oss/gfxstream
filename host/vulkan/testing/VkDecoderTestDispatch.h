@@ -421,6 +421,21 @@ class VkDecoderTestDispatch {
         }
     }
 
+    VkResult vkFreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool,
+                                  uint32_t descriptorSetCount,
+                                  const VkDescriptorSet* pDescriptorSets) {
+        std::vector<VkDescriptorSet> unboxedSets(descriptorSetCount);
+        for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+            unboxedSets[i] = pDescriptorSets[i]
+                                 ? unbox_VkDescriptorSet(Boxed<VkDescriptorSet>(pDescriptorSets[i]))
+                                 : VK_NULL_HANDLE;
+        }
+        return mDgs->on_vkFreeDescriptorSets(
+            mBp, kInvalidSnapshotApiCallHandle, device,
+            unbox_VkDescriptorPool(Boxed<VkDescriptorPool>(descriptorPool)), descriptorSetCount,
+            unboxedSets.data());
+    }
+
     void vkFreeMemory(VkDevice device, VkDeviceMemory memory,
                       const VkAllocationCallbacks* pAllocator) {
         Boxed<VkDeviceMemory> boxedMemory(memory);
@@ -431,9 +446,9 @@ class VkDecoderTestDispatch {
 
     void vkGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer,
                                        VkMemoryRequirements* pMemoryRequirements) {
-        mVk->vkGetBufferMemoryRequirements(unbox_VkDevice(Boxed<VkDevice>(device)),
-                                           unbox_VkBuffer(Boxed<VkBuffer>(buffer)),
-                                           pMemoryRequirements);
+        mDgs->on_vkGetBufferMemoryRequirements(mBp, kInvalidSnapshotApiCallHandle, device,
+                                               unbox_VkBuffer(Boxed<VkBuffer>(buffer)),
+                                               pMemoryRequirements);
     }
 
     void vkGetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex,

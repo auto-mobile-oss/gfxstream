@@ -67,6 +67,17 @@ class VirtioGpuResource {
         uint32_t resourceId, const struct stream_renderer_handle* importHandle,
         const struct stream_renderer_import_data* importData);
 
+    /// Classifies an imported resource as BUFFER or COLOR_BUFFER from |importData|
+    /// (honoring STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT when set).
+    static VirtioGpuResourceType ClassifyImportResourceType(
+        const struct stream_renderer_import_data& importData);
+
+    /// Builds frontend 3D create args for an imported resource, or std::nullopt
+    /// if STREAM_RENDERER_IMPORT_FLAG_3D_INFO is unset or the format is unmapped.
+    static std::optional<struct stream_renderer_resource_create_args> BuildImportedCreateArgs(
+        uint32_t resourceId, VirtioGpuResourceType resourceType,
+        const struct stream_renderer_import_data& importData);
+
     int Destroy();
 
     int ImportHandle(const stream_renderer_handle* handle,
@@ -87,6 +98,17 @@ class VirtioGpuResource {
 
     int GetVulkanInfo(struct stream_renderer_vulkan_info* outInfo) const;
 
+    /// Reports the DRM format modifier of a COLOR_BUFFER resource's host image:
+    /// DRM_FORMAT_MOD_LINEAR or DRM_FORMAT_MOD_INVALID (optimal tiling).
+    /// @return 0 on success; -EINVAL for a null |outModifier|, a non-ColorBuffer resource, or a
+    ///   ColorBuffer without a Vulkan image.
+    int GetModifier(uint64_t* outModifier) const;
+
+    /// Reports the size of the Vulkan allocation backing a COLOR_BUFFER or BUFFER resource.
+    /// @return 0 on success; -EINVAL for a null |outSize|, another resource type, or a resource
+    ///   without a Vulkan allocation.
+    int GetAllocationSize(uint64_t* outSize) const;
+
     int GetCaching(uint32_t* outHvaCaching) const;
 
     void SetHostPipe(std::shared_ptr<VirtioGpuPipe> pipe) { mHostPipe = pipe; }
@@ -95,6 +117,11 @@ class VirtioGpuResource {
     // copy into display buffers.
     int TransferRead(uint64_t offset, stream_renderer_box* box,
                      std::optional<std::vector<struct iovec>> iovs = std::nullopt);
+
+    /// Copies backend Buffer/ColorBuffer contents into the attached linear
+    /// backing (`mLinear`) without copying to any iov.
+    /// @return 0 on success; -EINVAL if no backing is attached or the copy fails.
+    int ReadToLinear();
 
     // Corresponds to Virtio GPU "TransferToHost" commands.
     int TransferWrite(uint64_t offset, stream_renderer_box* box,

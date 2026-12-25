@@ -22,10 +22,6 @@
 #include "gfxstream/synchronization/MessageChannel.h"
 #include "gfxstream/threads/Thread.h"
 #include "gfxstream/common/logging.h"
-#ifndef _WIN32
-#include <signal.h>
-#include <pthread.h>
-#endif
 
 namespace gfxstream {
 namespace host {
@@ -145,7 +141,9 @@ struct RenderWindowMessage {
                 // this command may be issued even when frame buffer is not
                 // yet created (e.g. if CMD_INITIALIZE failed),
                 // so make sure we check if it is there before finalizing
-                FrameBuffer::finalize();
+                if (FrameBuffer::getFB() != nullptr) {
+                    FrameBuffer::finalize();
+                }
                 result = true;
                 break;
 
@@ -363,11 +361,6 @@ public:
 
     virtual intptr_t main() {
         D("Entering render window thread thread");
-#ifndef _WIN32
-        sigset_t set;
-        sigfillset(&set);
-        pthread_sigmask(SIG_SETMASK, &set, NULL);
-#endif
         bool running = true;
         while (running) {
             RenderWindowMessage msg = {};
@@ -398,7 +391,16 @@ RenderWindow::RenderWindow(int width, int height, const gfxstream::host::Feature
     if (use_thread) {
         mChannel = new RenderWindowChannel();
         mThread = new RenderWindowThread(mChannel);
-        mThread->start();
+        if (!mThread->start()) {
+            GFXSTREAM_ERROR("RenderWindow: failed to start RenderWindowThread.");
+            FrameBuffer::signalInitializationFailed();
+            delete mThread;
+            mThread = nullptr;
+            delete mChannel;
+            mChannel = nullptr;
+            mValid = false;
+            return;
+        }
     } else {
         mRepostThread.emplace([this] {
             while (auto cmd = mRepostCommands.receive()) {
@@ -419,6 +421,9 @@ RenderWindow::RenderWindow(int width, int height, const gfxstream::host::Feature
     msg.init.features = &features;
     msg.init.useSubWindow = use_sub_window;
     mValid = processMessage(msg);
+    if (!mValid) {
+        FrameBuffer::signalInitializationFailed();
+    }
 }
 
 RenderWindow::~RenderWindow() {
@@ -434,7 +439,7 @@ RenderWindow::~RenderWindow() {
         mThread->wait(NULL);
         delete mThread;
         delete mChannel;
-    } else {
+    } else if (mRepostThread) {
         mRepostThread->join();
     }
 }

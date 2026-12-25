@@ -194,15 +194,34 @@ target_link_libraries(
     PRIVATE
     )
 
+if (CONFIG_AEMU)
+    set(GFXSTREAM_BACKEND_LDS "${CMAKE_CURRENT_SOURCE_DIR}/gfxstream_backend_aemu.lds")
+    set(GFXSTREAM_BACKEND_MACOS_EXP "${CMAKE_CURRENT_SOURCE_DIR}/gfxstream_backend_aemu_macos.exp")
+else()
+    set(GFXSTREAM_BACKEND_LDS "${CMAKE_CURRENT_SOURCE_DIR}/gfxstream_backend.lds")
+    set(GFXSTREAM_BACKEND_MACOS_EXP "${CMAKE_CURRENT_SOURCE_DIR}/gfxstream_backend_macos.exp")
+endif()
+
 if (APPLE)
     set_target_properties(gfxstream_backend
         PROPERTIES
-        LINK_FLAGS  "-undefined dynamic_lookup -flat_namespace")
+        LINK_FLAGS  "-undefined dynamic_lookup")
+    target_link_options(gfxstream_backend PRIVATE
+        "LINKER:-exported_symbols_list,${GFXSTREAM_BACKEND_MACOS_EXP}")
+    set_property(TARGET gfxstream_backend APPEND PROPERTY LINK_DEPENDS
+        "${GFXSTREAM_BACKEND_MACOS_EXP}")
 endif()
 
 if (LINUX)
     # Make sure we embed an build-id that can be used by crashpad.
     target_link_options(gfxstream_backend PRIVATE "LINKER:--build-id=sha1")
+endif()
+
+if (LINUX OR ANDROID)
+    target_link_options(gfxstream_backend PRIVATE
+        "LINKER:--version-script=${GFXSTREAM_BACKEND_LDS}")
+    set_property(TARGET gfxstream_backend APPEND PROPERTY LINK_DEPENDS
+        "${GFXSTREAM_BACKEND_LDS}")
 endif()
 
 # https://gcc.gnu.org/bugzilla/show_bug.cgi?id=90050
