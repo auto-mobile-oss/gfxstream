@@ -3184,14 +3184,16 @@ TEST_F(RenderThreadDeadlockTest, VirtioGpuContextDestroyUnblocksStuckAsgHandlePr
     guard.signalDeadOnExit = false;
 }
 
-TEST_F(RenderThreadDeadlockTest, VirtioGpuContextDestroyEndsUnfinishedLargeTransferPromptly) {
+// Destroys a context whose guest was killed inside a large transfer. With `ringDetached`, the
+// guest's kernel has detached the ring's blob before, and the cleanup thread gets to the ring only
+// after the context is gone, when FrameBuffer no longer knows the process.
+static void destroyContextInsideLargeTransfer(uint32_t ctxId, bool ringDetached) {
     auto fb = FrameBuffer::getFB();
     ASSERT_NE(nullptr, fb);
     if (!fb->hasEmulationVk()) {
         GTEST_SKIP() << "Vulkan emulation not supported on this host.";
     }
 
-    constexpr uint32_t kCtxId = 12375;
     constexpr uint32_t kResourceId = 1;
     auto renderer = std::make_shared<RendererImpl>();
     seqno_drain_test::InstallRendererConsumer(renderer);
@@ -3204,15 +3206,15 @@ TEST_F(RenderThreadDeadlockTest, VirtioGpuContextDestroyEndsUnfinishedLargeTrans
         .blob_id = 0,
         .size = kAsgConsumerRingStorageSize + kAsgWriteBufferSize,
     };
-    auto resourceOpt = VirtioGpuResource::Create(blobFeatures, /*pageSize=*/4096, kCtxId,
+    auto resourceOpt = VirtioGpuResource::Create(blobFeatures, /*pageSize=*/4096, ctxId,
                                                  kResourceId, /*createArgs=*/nullptr, &blobArgs,
                                                  /*handle=*/nullptr);
     ASSERT_TRUE(resourceOpt.has_value());
 
     auto contextOpt =
-        VirtioGpuContext::Create(renderer, kCtxId, "ctx-destroy-large-xfer", /*capsetId=*/0);
+        VirtioGpuContext::Create(renderer, ctxId, "ctx-destroy-large-xfer", /*capsetId=*/0);
     ASSERT_TRUE(contextOpt.has_value());
-    seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
+    seqno_drain_test::AsgProcessGuard guard{fb, ctxId};
 
     ASSERT_EQ(0, contextOpt->CreateAddressSpaceGraphicsInstance(ops, *resourceOpt));
     const auto asgIt = contextOpt->AsgInstances().find(kResourceId);
@@ -3244,20 +3246,36 @@ TEST_F(RenderThreadDeadlockTest, VirtioGpuContextDestroyEndsUnfinishedLargeTrans
     auto destroyPromise = std::make_shared<std::promise<void>>();
     std::future<void> destroyFuture = destroyPromise->get_future();
     seqno_drain_test::ScopedJoinThread destroyWorker{
-        std::thread([&contextOpt, ops, &destroyDone, destroyPromise]() {
+        std::thread([&contextOpt, ops, ringDetached, &destroyDone, destroyPromise]() {
+            std::optional<uint32_t> detachedRing;
+            if (ringDetached) {
+                detachedRing = contextOpt->TakeAddressSpaceGraphicsHandle(kResourceId);
+                EXPECT_TRUE(detachedRing.has_value());
+            }
             EXPECT_EQ(0, contextOpt->Destroy(ops));
+            if (detachedRing) {
+                ops.destroy_handle(*detachedRing);
+            }
             destroyDone.store(true, std::memory_order_release);
             destroyPromise->set_value();
         }),
-        [fb, &destroyDone]() {
+        [fb, ctxId, &destroyDone]() {
             if (!destroyDone.load(std::memory_order_acquire)) {
-                fb->signalGuestProcessDead(kCtxId);
+                fb->signalGuestProcessDead(ctxId);
             }
         },
     };
     ASSERT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)))
-        << "VirtioGpuContext::Destroy waited for the rest of a dead guest's large transfer";
+        << "the teardown waited for the rest of a dead guest's large transfer";
     guard.signalDeadOnExit = false;
+}
+
+TEST_F(RenderThreadDeadlockTest, VirtioGpuContextDestroyEndsUnfinishedLargeTransferPromptly) {
+    destroyContextInsideLargeTransfer(/*ctxId=*/12375, /*ringDetached=*/false);
+}
+
+TEST_F(RenderThreadDeadlockTest, DetachedRingOfADeadGuestEndsUnfinishedLargeTransferPromptly) {
+    destroyContextInsideLargeTransfer(/*ctxId=*/12376, /*ringDetached=*/true);
 }
 
 TEST_F(FrameBufferTest, CleanupProcGLObjects) {

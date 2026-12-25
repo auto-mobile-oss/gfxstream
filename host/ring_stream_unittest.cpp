@@ -35,6 +35,7 @@
 #include "gfxstream/host/address_space_graphics_types.h"
 #include "gfxstream/host/features.h"
 #include "gfxstream/host/mem_stream.h"
+#include "gfxstream/host/process_resources.h"
 #include "gfxstream/host/ring_buffer.h"
 #include "gfxstream/host/stream_utils.h"
 #include "render-utils/address_space_operations.h"
@@ -1995,18 +1996,23 @@ TEST(ReplyBufferZeroInitTest, RingStreamAllocAndAllocBufferZeroInitializeReusedM
     }
 }
 
-// Runs `wait` on a thread, says that the guest is gone and returns whether `wait` came back. If it
-// didn't, `rescue` ends it, so that a failure doesn't hang the test.
-bool ReturnsOnceGuestIsGone(RingStream& stream, const std::function<void()>& wait,
-                            const std::function<void()>& rescue) {
+// Runs `wait` on a thread, calls `guestGone` and returns whether `wait` came back. If it didn't,
+// `rescue` ends it, so that a failure doesn't hang the test.
+bool ReturnsAfter(const std::function<void()>& guestGone, const std::function<void()>& wait,
+                  const std::function<void()>& rescue) {
     auto done = std::async(std::launch::async, wait);
     EXPECT_EQ(done.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout)
         << "didn't wait for the guest at all";
-    stream.setGuestGone();
+    guestGone();
     const bool returned = done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
     if (!returned) rescue();
     done.wait();
     return returned;
+}
+
+bool ReturnsOnceGuestIsGone(RingStream& stream, const std::function<void()>& wait,
+                            const std::function<void()>& rescue) {
+    return ReturnsAfter([&] { stream.setGuestGone(); }, wait, rescue);
 }
 
 TEST(RingStreamGuestGoneTest, ReadEndsInsideAnUnfinishedLargeTransfer) {
@@ -2023,6 +2029,28 @@ TEST(RingStreamGuestGoneTest, ReadEndsInsideAnUnfinishedLargeTransfer) {
     size_t got = sizeof(buf);
     EXPECT_TRUE(ReturnsOnceGuestIsGone(
         stream, [&] { got = stream.read(buf, sizeof(buf)); },
+        [&] { __atomic_store_n(&guest.ring_config->transfer_size, 0, __ATOMIC_RELEASE); }));
+    EXPECT_EQ(got, 0u);
+}
+
+// Nobody has to tell the stream: the render thread that waits for the transfer sees that its process
+// is dead, also when the process is set after the stream was given the place that holds it.
+TEST(RingStreamGuestGoneTest, ReadEndsInsideAnUnfinishedLargeTransferOfADeadProcess) {
+    std::vector<char> ringStorage(kAsgConsumerRingStorageSize, 0);
+    std::vector<char> auxBuffer(kTestSmallAuxBufSize, 0);
+    auto info = MakeCreateInfo(ringStorage.data(), auxBuffer.data(), kTestSmallAuxBufSize,
+                               kTestSmallFlushInterval);
+    RingStream stream(info, 256);
+    auto guest = AttachGuestContext(ringStorage.data(), auxBuffer.data(), kTestSmallAuxBufSize);
+    std::shared_ptr<const host::ProcessResources> process;
+    stream.setGuestProcess(&process);
+    process = host::ProcessResources::create();
+
+    __atomic_store_n(&guest.ring_config->transfer_size, 64, __ATOMIC_RELEASE);
+    char buf[64];
+    size_t got = sizeof(buf);
+    EXPECT_TRUE(ReturnsAfter(
+        [&] { process->setGuestProcessDead(); }, [&] { got = stream.read(buf, sizeof(buf)); },
         [&] { __atomic_store_n(&guest.ring_config->transfer_size, 0, __ATOMIC_RELEASE); }));
     EXPECT_EQ(got, 0u);
 }

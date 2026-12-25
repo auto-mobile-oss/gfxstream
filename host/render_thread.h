@@ -57,9 +57,8 @@ class RenderThread : public gfxstream::base::Thread {
     bool isFinished() const { return mFinished.load(std::memory_order_relaxed); }
     void waitForFinished();
     // Waits up to |timeout| for the thread to finish without forcing decoders
-    // to stop, allowing already-received commands to drain. Once the guest process
-    // is marked dead, what it left in the rings is all that is waited for. Returns
-    // true if the thread finished before |timeout| elapsed.
+    // to stop, allowing already-received commands to drain. Returns true if the
+    // thread finished before |timeout| elapsed.
     bool waitForFinishedGracefully(std::chrono::milliseconds timeout);
 
     void pausePreSnapshot();

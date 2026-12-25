@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -25,6 +26,9 @@
 #include "render-utils/address_space_graphics_types.h"
 
 namespace gfxstream {
+namespace host {
+class ProcessResources;
+}  // namespace host
 
 // An IOStream instance that can be used by the host RenderThread to process
 // messages from a pair of ring buffers (to host and from host).  It also takes
@@ -61,6 +65,13 @@ class RingStream final : public IOStream {
     // of waiting for the rest of a transfer, and commitBuffer() doesn't wait for room.
     void setGuestGone() { mGuestGone.store(true, std::memory_order_release); }
 
+    // The guest is also gone once the process that `*process` holds is marked dead. The render
+    // thread that reads this stream owns `*process` and may change it: call this on that thread,
+    // and keep `*process` for as long as the stream is read or written.
+    void setGuestProcess(const std::shared_ptr<const host::ProcessResources>* process) {
+        mGuestProcess = process;
+    }
+
   protected:
     virtual void* allocBuffer(size_t minSize) override final;
     virtual int commitBuffer(size_t size) override final;
@@ -74,6 +85,7 @@ class RingStream final : public IOStream {
     void type1Read(uint32_t available, char* begin, size_t* count, char** current, const char* ptrEnd);
     void type2Read(uint32_t available, size_t* count, char** current, const char* ptrEnd);
     void type3Read(uint32_t available, size_t* count, char** current, const char* ptrEnd);
+    bool isGuestGone() const;
     bool shouldAbortForSnapshot() const;
     void onPauseForSnapshot();
     void onResumeAfterSnapshot();
@@ -102,6 +114,7 @@ class RingStream final : public IOStream {
     bool mBenchmarkEnabled = false;
     std::atomic<bool> mShouldExit{false};
     std::atomic<bool> mGuestGone{false};
+    const std::shared_ptr<const host::ProcessResources>* mGuestProcess = nullptr;
     std::atomic<bool> mAbortedReadForSnapshot{false};
     mutable std::mutex mSnapshotStateMutex;
     bool mShouldExitForSnapshot = false;

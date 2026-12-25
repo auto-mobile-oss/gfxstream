@@ -33,6 +33,7 @@
 
 #include "gfxstream/host/dma_device.h"
 #include "gfxstream/common/logging.h"
+#include "gfxstream/host/process_resources.h"
 #include "gfxstream/host/stream_utils.h"
 #include "gfxstream/system/System.h"
 #include "render-utils/dma_device.h"
@@ -218,6 +219,11 @@ void* RingStream::allocBuffer(size_t minSize) {
     return mWriteBuffer.data();
 }
 
+bool RingStream::isGuestGone() const {
+    return mGuestGone.load(std::memory_order_acquire) ||
+           (mGuestProcess && *mGuestProcess && (*mGuestProcess)->isGuestProcessDead());
+}
+
 int RingStream::commitBuffer(size_t size) {
     size_t sent = 0;
     auto data = mWriteBuffer.data();
@@ -233,8 +239,7 @@ int RingStream::commitBuffer(size_t size) {
 
         // Check if the guest process crashed.
         if (!avail) {
-            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT ||
-                mGuestGone.load(std::memory_order_acquire)) {
+            if (*(mContext.host_state) == ASG_HOST_STATE_EXIT || isGuestGone()) {
                 return sent;
             } else {
                 ring_buffer_yield();
@@ -341,7 +346,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
         // A guest killed inside a large transfer leaves transfer_size set and the rings empty, and
         // the loop below waits for the rest without ever asking onUnavailableRead(). Once the guest
         // is gone, one more pass reads what it left; a pass that finds nothing is the end.
-        if (mGuestGone.load(std::memory_order_acquire)) {
+        if (isGuestGone()) {
             if (triedSinceGuestGone) {
                 mAbortedReadForSnapshot.store(false, std::memory_order_release);
                 return nullptr;

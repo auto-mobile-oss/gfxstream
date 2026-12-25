@@ -388,20 +388,8 @@ void RenderThread::waitForFinished() {
 
 bool RenderThread::waitForFinishedGracefully(std::chrono::milliseconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
-    // A guest killed inside a large transfer never sends the rest, and the ring stream waits for it
-    // without asking whether to exit: once the process is marked dead there is only what it left in
-    // the rings to drain.
-    std::shared_ptr<const ProcessResources> processResources;
-    if (mRingStream && mContextId && mContextId != INVALID_CONTEXT_ID) {
-        if (FrameBuffer* fb = FrameBuffer::getFB()) {
-            processResources = fb->getProcessResources(mContextId);
-        }
-    }
     AutoLock lock(mLock);
     while (!mFinished.load(std::memory_order_acquire)) {
-        if (processResources && processResources->isGuestProcessDead()) {
-            mRingStream->setGuestGone();
-        }
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
             return false;
@@ -502,6 +490,9 @@ intptr_t RenderThread::main() {
     const SnapshotObjects snapshotObjects = {
         tInfo.get(), &checksumCalc, &stream, mRingStream.get(), &readBuf, &processResources,
     };
+    if (mRingStream) {
+        mRingStream->setGuestProcess(&processResources);
+    }
 
     // Framebuffer initialization is asynchronous, so we need to make sure
     // it's completely initialized before running any GL commands.
