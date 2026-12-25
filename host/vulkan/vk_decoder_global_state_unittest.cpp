@@ -10512,7 +10512,13 @@ std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> parseSavedMemoryBlob
     return result;
 }
 
-TEST_F(VkDecoderGlobalStateBlobRecordTest, FailedExportLeavesNoHostmemIdInSnapshot) {
+// save() refuses while an app runs that was started with snapshots disabled.
+class VkDecoderGlobalStateBlobRecordSnapshotTest : public VkDecoderGlobalStateBlobRecordTest {
+   protected:
+    bool enableVulkanSnapshots() const override { return true; }
+};
+
+TEST_F(VkDecoderGlobalStateBlobRecordSnapshotTest, FailedExportLeavesNoHostmemIdInSnapshot) {
     constexpr VkDeviceSize kMemorySize = 4096;
     alignas(4096) static uint8_t backing[kMemorySize];
     const VkDeviceMemory memory = allocateMockMemory(kMemorySize, backing, /*createUnmapped=*/true);
