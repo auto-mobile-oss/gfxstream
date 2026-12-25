@@ -29,7 +29,13 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
-#if !defined(_WIN32)
+#include <limits>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
 #endif
 #if defined(__ANDROID__)
@@ -109,6 +115,12 @@ int VirtioGpuFrontend::init(RendererPtr renderer, void* cookie,
 }
 
 void VirtioGpuFrontend::teardown() {
+    // Non-blockingly stop new missing-resource callbacks and wake any import
+    // waiters before tearing down contexts and stopping renderer threads, so
+    // teardown never deadlocks with a callback waiting on the VMM thread.
+    if (auto* fb = FrameBuffer::getFB()) {
+        fb->setVkShuttingDown();
+    }
     destroyVirtioGpuObjects();
 
     if (mRenderer) {
@@ -120,7 +132,12 @@ void VirtioGpuFrontend::teardown() {
         }
 
         mRenderer->stop(/*wait*/ true);
+        // Drain in-flight missing-resource callbacks while FrameBuffer and VkEmulation are still
+        // alive (mRenderer.reset() invokes FrameBuffer::finalize() and destroys VkEmulation).
+        setMissingResourceCallback(nullptr, nullptr);
         mRenderer.reset();
+    } else {
+        setMissingResourceCallback(nullptr, nullptr);
     }
 
     // sFrontend() is a never-deleted singleton, so any member not reset here
@@ -481,10 +498,19 @@ int VirtioGpuFrontend::importResource(uint32_t res_handle,
     } else if (!(import_data->flags & STREAM_RENDERER_IMPORT_FLAG_RESOURCE_EXISTS)) {
         auto resourceIt = mResources.find(res_handle);
         if (resourceIt != mResources.end()) {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+            if ((import_handle->handle_type == STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32 ||
+                 import_handle->handle_type == STREAM_HANDLE_TYPE_MEM_SHM) &&
+                import_handle->os_handle != 0 && import_handle->os_handle != -1) {
+                CloseHandle(
+                    reinterpret_cast<HANDLE>(static_cast<intptr_t>(import_handle->os_handle)));
+            }
+#else
             if ((import_handle->handle_type == STREAM_HANDLE_TYPE_MEM_OPAQUE_FD ||
-                 import_handle->handle_type == STREAM_HANDLE_TYPE_MEM_DMABUF) &&
-                import_handle->os_handle >= 0) {
+                 import_handle->handle_type == STREAM_HANDLE_TYPE_MEM_DMABUF ||
+                 import_handle->handle_type == STREAM_HANDLE_TYPE_MEM_SHM) &&
+                import_handle->os_handle >= 0 &&
+                import_handle->os_handle <= std::numeric_limits<int>::max()) {
                 close(static_cast<int>(import_handle->os_handle));
             }
 #endif
@@ -958,6 +984,44 @@ int VirtioGpuFrontend::vulkanInfo(uint32_t resourceId,
     }
     auto& resource = resourceIt->second;
     return resource.GetVulkanInfo(vulkanInfo);
+}
+
+int VirtioGpuFrontend::getResourceModifier(uint32_t resourceId, uint64_t* modifier) {
+    auto resourceIt = mResources.find(resourceId);
+    if (resourceIt == mResources.end()) {
+        GFXSTREAM_ERROR("Failed to get modifier: failed to find resource %u.", resourceId);
+        return -EINVAL;
+    }
+    return resourceIt->second.GetModifier(modifier);
+}
+
+int VirtioGpuFrontend::getResourceAllocationSize(uint32_t resourceId, uint64_t* size) {
+    auto resourceIt = mResources.find(resourceId);
+    if (resourceIt == mResources.end()) {
+        GFXSTREAM_ERROR("Failed to get allocation size: failed to find resource %u.", resourceId);
+        return -EINVAL;
+    }
+    return resourceIt->second.GetAllocationSize(size);
+}
+
+int VirtioGpuFrontend::syncResourceLinear(uint32_t resourceId) {
+    auto resourceIt = mResources.find(resourceId);
+    if (resourceIt == mResources.end()) {
+        GFXSTREAM_ERROR("Failed to sync resource to linear: failed to find resource %u.",
+                        resourceId);
+        return -EINVAL;
+    }
+    return resourceIt->second.ReadToLinear();
+}
+
+void VirtioGpuFrontend::setMissingResourceCallback(stream_renderer_missing_resource_callback cb,
+                                                   void* userData) {
+    if (auto* fb = FrameBuffer::getFB()) {
+        fb->setMissingResourceCallback(cb, userData);
+    } else if (cb != nullptr) {
+        GFXSTREAM_ERROR(
+            "Failed to register missing-resource callback: FrameBuffer is not initialized.");
+    }
 }
 
 int VirtioGpuFrontend::destroyVirtioGpuObjects() {

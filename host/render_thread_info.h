@@ -18,7 +18,6 @@
 
 #include <functional>
 #include <memory>
-#include <unordered_set>
 
 #include "render-utils/stream.h"
 
@@ -61,7 +60,12 @@ struct RenderThreadInfo {
         return m_processResources;
     }
 
-    // The unique id of owner guest process of this render thread
+    // The unique id of owner guest process of this render thread.
+    // Thread safety: m_puid, m_processResources, and m_vkInfo are written only by the
+    // owning RenderThread. setPuid() and setProcessResources() acquire sRegistry.lock so
+    // cross-thread readers via forAllRenderThreadInfos() (e.g. cleanupGuestProcess()) can
+    // inspect m_puid and m_processResources safely while the owning thread may read them
+    // lock-free.
     uint64_t m_puid = 0;
     std::shared_ptr<const ProcessResources> m_processResources;
     std::optional<std::string> m_processName;

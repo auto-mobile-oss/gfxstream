@@ -163,6 +163,17 @@ class VkEmulation {
     };
     void initFeatures(Features features);
 
+    // Bounded fence wait helper for internal VkEmulation transfers/barriers.
+    // Retries transient VK_TIMEOUT without calling unbounded vkQueueWaitIdle()
+    // under VkEmulation::mMutex, and stops immediately on non-timeout errors
+    // such as VK_ERROR_DEVICE_LOST.
+    static VkResult waitForInternalFence(const VulkanDispatch* vk, VkDevice device, VkFence fence,
+                                         const char* callerName, uint32_t resourceHandle);
+    static VkResult waitForInternalFence(const VulkanDispatch* vk, VkDevice device, VkFence fence,
+                                         const char* callerName, uint32_t resourceHandle,
+                                         uint64_t initialTimeoutNs, uint64_t retryTimeoutNs,
+                                         uint32_t maxRetries);
+
     bool isYcbcrEmulationEnabled() const;
 
     bool isEtc2EmulationEnabled() const;
@@ -192,6 +203,7 @@ class VkEmulation {
     bool supportsFrameBoundary() const;
 
     bool supportsExternalMemoryImport() const;
+    bool supportsExternalMemoryExport() const;
 
     bool supportsDmaBuf() const;
 
@@ -212,6 +224,8 @@ class VkEmulation {
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT externalMemoryHostProperties() const;
 
     bool isGuestVulkanOnly() const;
+
+    bool isGlInteropSupported() const;
 
     std::unique_ptr<VVLContext> createVVLContext(
         const std::string& appName, const std::string& engineName,
@@ -285,6 +299,7 @@ class VkEmulation {
     bool getColorBufferAllocationInfo(uint32_t colorBufferHandle, VkDeviceSize* outSize,
                                       uint32_t* outMemoryTypeIndex, bool* outMemoryIsDedicatedAlloc,
                                       void** outMappedPtr);
+    std::optional<VulkanInfo> getColorBufferVulkanInfo(uint32_t colorBufferHandle);
     // Like getColorBufferAllocationInfo(), but if the ColorBuffer is not registered yet,
     // blocks the calling thread for up to `timeout` until importColorBuffer() adds it.
     // Returns false on timeout, or without waiting further once setShuttingDown() has run.
@@ -296,6 +311,26 @@ class VkEmulation {
     // Marks this VkEmulation as shutting down (one-way) and wakes every thread blocked in
     // waitForImportedColorBufferAllocationInfo().
     void setShuttingDown();
+
+    /// Callback invoked with no VkEmulation mutex held when a ColorBuffer or Buffer handle is
+    /// not yet registered in this process. Returns 0 after importing |handle|, or negative errno.
+    using MissingResourceCallback = int (*)(void* userData, uint32_t handle);
+
+    /// Registers or clears (when |cb| is nullptr) the missing-resource callback. Clearing or
+    /// replacing waits for any in-flight callback invocations to finish and must not be called
+    /// from inside the callback itself. Thread-safe.
+    void setMissingResourceCallback(MissingResourceCallback cb, void* userData);
+
+    /// Invokes the registered missing-resource callback (if any) for |handle| without holding
+    /// any VkEmulation mutex. Deduplicates concurrent requests for the same |handle| while
+    /// allowing distinct handles to run concurrently. Must not be called while holding
+    /// VkEmulation::mMutex or VkDecoderGlobalState::mMutex. Returns true if |handle| is already
+    /// present or the callback reported success (0).
+    bool tryImportMissingResource(uint32_t handle);
+
+    // Returns the VkImageTiling of ColorBuffer |colorBufferHandle|'s image, or std::nullopt if
+    // the ColorBuffer is unknown. Thread-safe.
+    std::optional<VkImageTiling> getColorBufferTiling(uint32_t colorBufferHandle);
 
     std::unique_ptr<VkImageCreateInfo> generateColorBufferVkImageCreateInfo(VkFormat format,
                                                                             uint32_t width,
@@ -350,6 +385,7 @@ class VkEmulation {
         void* hostAllocationPtr = nullptr;
 
         bool dedicatedAllocation = false;
+        bool opaqueFdExportable = false;
     };
 
     enum class VulkanMode {
@@ -452,12 +488,6 @@ class VkEmulation {
     };
 
     std::optional<ExternalHandleInfo> dupColorBufferExtMemoryHandle(uint32_t colorBufferHandle);
-#if defined(__ANDROID__)
-    // Like dupColorBufferExtMemoryHandle(), but acquires an AHardwareBuffer reference while
-    // holding mMutex for STREAM_HANDLE_TYPE_PLATFORM_AHB handles. Callers must release the
-    // returned AHardwareBuffer reference once import completes.
-    std::optional<ExternalHandleInfo> acquireColorBufferExtMemoryHandle(uint32_t colorBufferHandle);
-#endif
     void* getColorBufferHostPointer(uint32_t colorBuffer);
 #ifdef __APPLE__
     MTLResource_id getColorBufferMetalMemoryHandle(uint32_t colorBufferHandle);
@@ -472,7 +502,10 @@ class VkEmulation {
         bool linearTiling = false;
         bool dedicatedAllocation = false;
     };
+    // Exports a GL-importable external memory handle (OPAQUE_WIN32 on Windows,
+    // OPAQUE_FD on POSIX), or std::nullopt if unavailable or not GL-importable.
     std::optional<VkColorBufferMemoryExport> exportColorBufferMemory(uint32_t colorBufferHandle);
+    void setColorBufferGlExported(uint32_t colorBufferHandle, bool glExported);
 
     bool setColorBufferVulkanMode(uint32_t colorBufferHandle, uint32_t vulkanMode);
     int32_t mapGpaToBufferHandle(uint32_t bufferHandle, uint64_t gpa, uint64_t size = 0);
@@ -490,11 +523,14 @@ class VkEmulation {
     bool updateColorBufferFromBytes(uint32_t colorBufferHandle, const std::vector<uint8_t>& bytes);
     bool updateColorBufferFromBytes(uint32_t colorBufferHandle, uint32_t x, uint32_t y, uint32_t w,
                                     uint32_t h, const void* pixels);
+    bool updateColorBufferFromBytes(uint32_t colorBufferHandle, uint32_t x, uint32_t y, uint32_t w,
+                                    uint32_t h, const void* pixels, size_t pixelsSize);
     bool clearColorBuffer(uint32_t colorBufferHandle);
 
     // Data buffer operations
     bool getBufferAllocationInfo(uint32_t bufferHandle, VkDeviceSize* outSize,
                                  uint32_t* outMemoryTypeIndex, bool* outMemoryIsDedicatedAlloc);
+    std::optional<VulkanInfo> getBufferVulkanInfo(uint32_t bufferHandle);
 
     bool setupVkBuffer(uint64_t size, uint32_t bufferHandle, bool vulkanOnly = false,
                        uint32_t memoryProperty = 0);
@@ -629,6 +665,10 @@ class VkEmulation {
         VkFormat format, uint32_t width, uint32_t height, VkImageTiling tiling, uint32_t mipLevels)
         REQUIRES(mMutex);
 
+    std::unique_ptr<VkImageCreateInfo> generateColorBufferVkImageCreateInfoLocked(
+        VkFormat format, uint32_t width, uint32_t height, VkImageTiling tiling, uint32_t mipLevels,
+        bool allowLinearFallback) REQUIRES(mMutex);
+
     std::optional<GfxstreamFormat> GetInternalFormatLocked(GfxstreamFormat format)
         REQUIRES(mMutex);
 
@@ -647,7 +687,11 @@ class VkEmulation {
 
     bool updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, uint32_t x, uint32_t y,
                                           uint32_t w, uint32_t h, const void* pixels,
-                                          size_t inputPixelsSize) REQUIRES(mMutex);
+                                          std::optional<size_t> inputPixelsSize,
+                                          bool requireExactSize) REQUIRES(mMutex);
+
+    VkResult waitAndResetCommandBufferFenceLocked(const char* callerName, uint32_t resourceHandle)
+        REQUIRES(mMutex);
 
     std::tuple<VkCommandBuffer, VkFence> allocateQueueTransferCommandBufferLocked() REQUIRES(mMutex);
 
@@ -663,6 +707,41 @@ class VkEmulation {
     std::optional<PreparedUdmabufImport> prepareUdmabufDmaBufImportLocked(
         VulkanDispatch* vk, ColorBufferInfo* cbInfoPtr, VkDeviceSize minSize);
 #endif
+
+    // Validates size, Vulkan device/driver UUID match, and memory type index for an imported
+    // Buffer or ColorBuffer descriptor.
+    bool validateImportedVulkanMetadataLocked(
+        const char* resourceLabel, uint32_t handle,
+        const struct ::stream_renderer_import_data* importData) const REQUIRES(mMutex);
+
+    // Creates the external VkBuffer, imports its backing ExternalMemoryInfo, and binds it.
+    // Rejects imports whose |importSize| is smaller than the VkBuffer memory requirements.
+    // On failure, destroys any allocated Vulkan objects and restores |bufInfo->memory.size|.
+    bool createAndBindImportedBufferLocked(uint32_t handle, uint32_t streamHandleType,
+                                           VkDeviceSize importSize, BufferInfo* bufInfo)
+        REQUIRES(mMutex);
+
+    // Queries image memory requirements and whether the driver requires or prefers a dedicated
+    // allocation for the imported VkImage.
+    void queryImportedImageMemoryRequirementsLocked(VulkanDispatch* vk, VkImage image,
+                                                    VkMemoryRequirements* outReqs,
+                                                    bool* outRequiresDedicated,
+                                                    bool* outPrefersDedicated) const
+        REQUIRES(mMutex);
+
+    // Creates a VkImageView for an imported ColorBuffer, attaching a YCbCr sampler conversion
+    // when required by the image's VkFormat. Returns VK_NULL_HANDLE on failure.
+    VkImageView createImportedColorBufferImageViewLocked(VulkanDispatch* vk, uint32_t handle,
+                                                         GfxstreamFormat format,
+                                                         const ColorBufferInfo& cbInfo)
+        REQUIRES(mMutex);
+
+    // Creates the external VkImage, imports and binds its backing memory, maps host-visible
+    // memory when needed, creates the VkImageView, and sets initial external layout/queue state.
+    bool createAndBindImportedColorBufferImageLocked(uint32_t handle, uint32_t streamHandleType,
+                                                     VkDeviceSize importSize, bool isHostVisible,
+                                                     bool allowDrmModifierFallback,
+                                                     ColorBufferInfo* cbInfo) REQUIRES(mMutex);
 
     bool readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int pixelsWidth,
                                         int pixelsHeight, GFXSTREAM_ROTATION pixelsRotation,
@@ -808,6 +887,18 @@ class VkEmulation {
 
     // Buffers are intended to back the guest's shareable Vulkan buffers.
     std::unordered_map<uint32_t, BufferInfo> mBuffers GUARDED_BY(mMutex);
+
+    // Protects registration, clearing, and in-flight tracking of mMissingResourceCallback.
+    // Released before invoking the callback itself so distinct handles run concurrently and no
+    // VkEmulation mutex is held across the callback.
+    // Lock order: mMissingResourceMutex is always acquired before mMutex (never while holding
+    // mMutex).
+    std::mutex mMissingResourceMutex;
+    std::condition_variable mMissingResourceCv;
+    MissingResourceCallback mMissingResourceCallback GUARDED_BY(mMissingResourceMutex) = nullptr;
+    void* mMissingResourceUserData GUARDED_BY(mMissingResourceMutex) = nullptr;
+    size_t mInFlightMissingResourceCalls GUARDED_BY(mMissingResourceMutex) = 0;
+    std::unordered_set<uint32_t> mInFlightMissingResourceHandles GUARDED_BY(mMissingResourceMutex);
 
     // In order to support VK_KHR_external_memory_(fd|win32) we need also to
     // support the concept of plain external memories that are just memory and

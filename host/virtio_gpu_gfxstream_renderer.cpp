@@ -17,9 +17,11 @@ extern "C" {
 #include "gfxstream/virtio-gpu-gfxstream-renderer.h"
 }  // extern "C"
 
+#include <cinttypes>
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include "frame_buffer.h"
 #include "gfxstream/strings.h"
@@ -36,6 +38,7 @@ extern "C" {
 #include "render-utils/RenderLib.h"
 #include "render_thread.h"
 #include "virtio_gpu_frontend.h"
+#include "vulkan/vk_decoder_global_state.h"
 #include "vulkan/vk_utils.h"
 #include "vulkan/vulkan_dispatch.h"
 
@@ -346,7 +349,15 @@ RendererPtr GetRenderer(uint32_t displayWidth,
         renderer = InitRenderer(displayWidth, displayHeight, rendererFlags, features);
     }
 
-    FrameBuffer::waitUntilInitialized();
+    if (!renderer) {
+        GFXSTREAM_ERROR("GetRenderer: renderer initialization failed.");
+        return nullptr;
+    }
+
+    if (!FrameBuffer::waitUntilInitialized()) {
+        GFXSTREAM_ERROR("GetRenderer: FrameBuffer failed to initialize or timed out.");
+        return nullptr;
+    }
 
     return renderer;
 }
@@ -572,6 +583,35 @@ VG_EXPORT int stream_renderer_vulkan_info(uint32_t res_handle,
     return sFrontend()->vulkanInfo(res_handle, vulkan_info);
 }
 
+VG_EXPORT int stream_renderer_resource_get_modifier(uint32_t res_handle, uint64_t* modifier) {
+    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY,
+                          "stream_renderer_resource_get_modifier()");
+
+    return sFrontend()->getResourceModifier(res_handle, modifier);
+}
+
+VG_EXPORT int stream_renderer_resource_get_allocation_size(uint32_t res_handle, uint64_t* size) {
+    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY,
+                          "stream_renderer_resource_get_allocation_size()");
+
+    return sFrontend()->getResourceAllocationSize(res_handle, size);
+}
+
+VG_EXPORT int stream_renderer_resource_sync_linear(uint32_t res_handle) {
+    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY,
+                          "stream_renderer_resource_sync_linear()");
+
+    return sFrontend()->syncResourceLinear(res_handle);
+}
+
+VG_EXPORT void stream_renderer_set_missing_resource_callback(
+    stream_renderer_missing_resource_callback cb, void* user_data) {
+    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY,
+                          "stream_renderer_set_missing_resource_callback()");
+
+    sFrontend()->setMissingResourceCallback(cb, user_data);
+}
+
 VG_EXPORT int stream_renderer_suspend() {
     GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY, "stream_renderer_suspend()");
 
@@ -619,6 +659,38 @@ VG_EXPORT int stream_renderer_get_metrics(struct GfxstreamMetrics* metrics) {
     }
 
     metrics->render_thread_count = gfxstream::host::RenderThread::getActiveRenderThreadsCount();
+    return 0;
+}
+
+VG_EXPORT int stream_renderer_enumerate_non_snapshottable_vulkan_apps(
+    void* user_data, stream_renderer_vulkan_app_callback callback) {
+    GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_STREAM_RENDERER_CATEGORY,
+                          "stream_renderer_enumerate_non_snapshottable_vulkan_apps()");
+
+    if (!callback) {
+        return -EINVAL;
+    }
+
+    auto* vkState = gfxstream::host::vk::VkDecoderGlobalState::tryGet();
+    if (!vkState) {
+        return 0;
+    }
+
+    const std::vector<gfxstream::host::vk::NonSnapshottableVulkanAppInfo> apps =
+        vkState->getNonSnapshottableVulkanApps();
+    for (const auto& app : apps) {
+        GFXSTREAM_VERBOSE("Non-snapshottable Vulkan app: package='%s' app='%s' ctx=%u pid=%" PRIu64
+                          " reason='%s'",
+                          app.packageName.c_str(), app.applicationName.c_str(), app.contextId,
+                          app.guestPid, app.reason.c_str());
+        const struct stream_renderer_vulkan_app_info info = {
+            .ctx_id = app.contextId,
+            .guest_pid = app.guestPid,
+            .package_name = app.packageName.c_str(),
+            .reason = app.reason.c_str(),
+        };
+        callback(user_data, &info);
+    }
     return 0;
 }
 

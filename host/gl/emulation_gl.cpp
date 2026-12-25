@@ -23,6 +23,7 @@
 #include "OpenGLESDispatch/EGLDispatch.h"
 #include "OpenGLESDispatch/GLESv2Dispatch.h"
 #include "OpenGLESDispatch/OpenGLDispatchLoader.h"
+#include "common/gl_dispatch.h"
 #include "common/gles_context.h"
 #include "display_surface_gl.h"
 #include "glestranslator/egl/egl_global_info.h"
@@ -33,9 +34,11 @@
 #include "gfxstream/host/framework_formats.h"
 #include "gfxstream/host/gfxstream_format.h"
 #include "gfxstream/host/global_state.h"
+#include "gfxstream/host/guest_operations.h"
 #include "gfxstream/host/renderer_operations.h"
 #include "gfxstream/host/stream_utils.h"
 #include "gfxstream/misc/StringUtils.h"
+#include "gfxstream/strings.h"
 #include "gles_version_detector.h"
 #include "render-utils/MediaNative.h"
 #include "render-utils/RenderLib.h"
@@ -87,7 +90,7 @@ static void saveProcOwnedCollection(gfxstream::Stream* stream, const Collection&
 template <class Collection>
 static void loadProcOwnedCollection(gfxstream::Stream* stream, Collection* c) {
     loadCollection(stream, c, [](gfxstream::Stream* stream) -> typename Collection::value_type {
-        const int processId = stream->getBe64();
+        const uint64_t processId = stream->getBe64();
         typename Collection::mapped_type handles;
         loadCollection(stream, &handles, [](gfxstream::Stream* s) { return s->getBe32(); });
         return {processId, std::move(handles)};
@@ -297,6 +300,47 @@ bool EmulationGl::initDispatchers(bool eglOnEgl) {
     }
 
     return true;
+}
+
+std::optional<EmulationGl::GlesUuid> EmulationGl::queryGlesDeviceUuid(GLDispatch& hostDispatch) {
+    if (hostDispatch.glGetError == nullptr) {
+        return std::nullopt;
+    }
+
+    auto clearHostErrors = [&hostDispatch]() {
+        constexpr int kMaxErrorsToDrain = 16;
+        for (int i = 0; i < kMaxErrorsToDrain && hostDispatch.glGetError() != GL_NO_ERROR; ++i) {
+        }
+    };
+
+    clearHostErrors();
+    if (hostDispatch.glGetIntegerv == nullptr || hostDispatch.glGetString == nullptr ||
+        hostDispatch.glGetUnsignedBytei_vEXT == nullptr) {
+        return std::nullopt;
+    }
+
+    const std::string hostExtensions = getHostExtensionsString(&hostDispatch);
+    clearHostErrors();
+    if (!gfxstream::HasExtension(hostExtensions, "GL_EXT_memory_object") &&
+        !gfxstream::HasExtension(hostExtensions, "GL_EXT_semaphore")) {
+        return std::nullopt;
+    }
+
+    GLint numDeviceUuids = 0;
+    hostDispatch.glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &numDeviceUuids);
+    if (hostDispatch.glGetError() != GL_NO_ERROR || numDeviceUuids != 1) {
+        clearHostErrors();
+        return std::nullopt;
+    }
+
+    GlesUuid uuid{};
+    hostDispatch.glGetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, 0, uuid.data());
+    if (hostDispatch.glGetError() != GL_NO_ERROR) {
+        clearHostErrors();
+        return std::nullopt;
+    }
+
+    return uuid;
 }
 
 std::unique_ptr<EmulationGl> EmulationGl::create(uint32_t width, uint32_t height,
@@ -571,14 +615,7 @@ std::unique_ptr<EmulationGl> EmulationGl::create(uint32_t width, uint32_t height
         return nullptr;
     }
 
-    s_gles2.glGetError();
-    GLint numDeviceUuids = 0;
-    s_gles2.glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &numDeviceUuids);
-    if (numDeviceUuids == 1) {
-        GlesUuid uuid{};
-        s_gles2.glGetUnsignedBytei_vEXT(GL_DEVICE_UUID_EXT, 0, uuid.data());
-        emulationGl->mGlesDeviceUuid = uuid;
-    }
+    emulationGl->mGlesDeviceUuid = queryGlesDeviceUuid(GLEScontext::dispatcher());
 
     emulationGl->mGlesVulkanInteropSupported = false;
     if (s_egl.eglQueryVulkanInteropSupportANDROID) {
@@ -730,6 +767,8 @@ std::string EmulationGl::getGlString(EGLenum name) {
     // Filter extensions by name to match guest-side support
     if (name == GL_EXTENSIONS) {
         str = gl::filterExtensionsBasedOnMaxVersion(mFeatures, mGlesDispatchMaxVersion, str);
+        str =
+            gl::filterExtensionsBasedOnGuestApiLevel(get_gfxstream_guest_android_api_level(), str);
     }
 
     return str;
@@ -879,8 +918,7 @@ std::unique_ptr<EmulatedEglContext> EmulationGl::loadEmulatedEglContext(
 
 uint64_t EmulationGl::createEmulatedEglFenceSync(EGLenum type, int destroyWhenSignaled) {
     const bool hasNativeFence = type == EGL_SYNC_NATIVE_FENCE_ANDROID;
-    auto sync = EmulatedEglFenceSync::create(mEglDisplay, hasNativeFence, destroyWhenSignaled);
-    return sync ? (uint64_t)(uintptr_t)sync.release() : 0;
+    return EmulatedEglFenceSync::create(mEglDisplay, hasNativeFence, destroyWhenSignaled);
 }
 
 HandleType EmulationGl::createEmulatedEglImage(HandleType contextHandle, EGLenum target,
@@ -1185,6 +1223,7 @@ bool EmulationGl::bindContext(HandleType contextHandle, HandleType drawSurfaceHa
     tinfo->currContext = ctx;
     tinfo->currDrawSurf = draw;
     tinfo->currReadSurf = read;
+    tinfo->clearPendingLoadBind();
     if (ctx) {
         if (ctx->clientVersion() > GLESApi_CM) {
             tinfo->m_gl2Dec.setContextData(&ctx->decoderContextData());
@@ -1387,13 +1426,34 @@ void EmulationGl::postSave(Stream* stream) {
     }
 }
 
+EmulationGl::GlResourceCounts EmulationGl::getGlResourceCounts() const {
+    GlResourceCounts counts;
+    counts.contexts = mContexts.size();
+    counts.windows = mWindows.size();
+    counts.images = mImages.size();
+    counts.procOwnedContexts = mProcOwnedEmulatedEglContexts.size();
+    counts.procOwnedWindows = mProcOwnedEmulatedEglWindowSurfaces.size();
+    counts.procOwnedImages = mProcOwnedEmulatedEglImages.size();
+    return counts;
+}
+
 bool EmulationGl::hasContextsOrWindowSurfaces() const {
-    return !mContexts.empty() || !mWindows.empty();
+    return !getGlResourceCounts().empty();
 }
 
 void EmulationGl::clearContextsAndWindowSurfaces() {
+    {
+        RecursiveScopedContextBind bind(getColorBufferContextHelper());
+        mWindows.clear();
+        mImages.clear();
+        mProcOwnedEmulatedEglWindowSurfaces.clear();
+        mProcOwnedEmulatedEglImages.clear();
+    }
+
+    // Unbind before tearing down contexts, matching cleanupProcGLObjects().
+    gfxstream::base::AutoWriteLock contextLock(mContextStructureLock);
     mContexts.clear();
-    mWindows.clear();
+    mProcOwnedEmulatedEglContexts.clear();
 }
 
 bool EmulationGl::hasProcOwnedResources() const {

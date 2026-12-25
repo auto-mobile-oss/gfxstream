@@ -24,7 +24,12 @@
 #include <variant>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -41,6 +46,7 @@
 #include "virtio_gpu_format_utils.h"
 #include "virtio_gpu_frontend.h"
 #include "virtio_gpu_pipe.h"
+#include "virtio_gpu_ring_blob.h"
 
 #ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
 #include <atomic>
@@ -118,7 +124,173 @@ TEST(VirtioGpuFormatUtilsTest, GetGfxstreamFormatFromDrmFormat) {
     EXPECT_EQ(GetGfxstreamFormatFromDrmFormat(DRM_FORMAT_YUV420), GfxstreamFormat::YV21);
     EXPECT_EQ(GetGfxstreamFormatFromDrmFormat(DRM_FORMAT_YVU420), GfxstreamFormat::YV12);
     EXPECT_EQ(GetGfxstreamFormatFromDrmFormat(0), std::nullopt);
+
+    const std::pair<uint32_t, GfxstreamFormat> kVirglCases[] = {
+        {VIRGL_FORMAT_B8G8R8A8_UNORM, GfxstreamFormat::B8G8R8A8_UNORM},
+        {VIRGL_FORMAT_B8G8R8X8_UNORM, GfxstreamFormat::B8G8R8A8_UNORM},
+        {VIRGL_FORMAT_B5G6R5_UNORM, GfxstreamFormat::R5G6B5_UNORM},
+        {VIRGL_FORMAT_R10G10B10A2_UNORM, GfxstreamFormat::R10G10B10A2_UNORM},
+        {VIRGL_FORMAT_Z16_UNORM, GfxstreamFormat::D16_UNORM},
+        {VIRGL_FORMAT_Z32_FLOAT, GfxstreamFormat::D32_FLOAT},
+        {VIRGL_FORMAT_Z24_UNORM_S8_UINT, GfxstreamFormat::D24_UNORM_S8_UINT},
+        {VIRGL_FORMAT_Z24X8_UNORM, GfxstreamFormat::D24_UNORM},
+        {VIRGL_FORMAT_R16_UNORM, GfxstreamFormat::R16_UNORM},
+        {VIRGL_FORMAT_R8_UNORM, GfxstreamFormat::R8_UNORM},
+        {VIRGL_FORMAT_R8G8_UNORM, GfxstreamFormat::R8G8_UNORM},
+        {VIRGL_FORMAT_R8G8B8_UNORM, GfxstreamFormat::R8G8B8_UNORM},
+        {VIRGL_FORMAT_R8G8B8A8_UNORM, GfxstreamFormat::R8G8B8A8_UNORM},
+        {VIRGL_FORMAT_R16G16B16A16_FLOAT, GfxstreamFormat::R16G16B16A16_FLOAT},
+        {VIRGL_FORMAT_Z32_FLOAT_S8X24_UINT, GfxstreamFormat::D32_FLOAT_S8_UINT},
+        {VIRGL_FORMAT_R8G8B8X8_UNORM, GfxstreamFormat::R8G8B8X8_UNORM},
+        {VIRGL_FORMAT_YV12, GfxstreamFormat::YV12},
+        {VIRGL_FORMAT_NV12, GfxstreamFormat::NV12},
+        {VIRGL_FORMAT_P010, GfxstreamFormat::P010},
+        {VIRGL_FORMAT_P210, GfxstreamFormat::P210},
+    };
+    for (const auto& [virglFormat, expected] : kVirglCases) {
+        EXPECT_EQ(GetGfxstreamFormatFromVirglFormat(virglFormat), expected)
+            << "virglFormat=" << virglFormat;
+        EXPECT_EQ(ToGfxstreamFormat(virglFormat), expected) << "virglFormat=" << virglFormat;
+    }
+    EXPECT_EQ(GetGfxstreamFormatFromVirglFormat(0), std::nullopt);
+    EXPECT_EQ(ToGfxstreamFormat(0), std::nullopt);
 }
+
+TEST(VirtioGpuFormatUtilsTest, DrmFourccToVirglFormat) {
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_ARGB8888), VIRGL_FORMAT_B8G8R8A8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_XRGB8888), VIRGL_FORMAT_B8G8R8X8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_RGB565), VIRGL_FORMAT_B5G6R5_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_ABGR8888), VIRGL_FORMAT_R8G8B8A8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_XBGR8888), VIRGL_FORMAT_R8G8B8X8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_BGR888), VIRGL_FORMAT_R8G8B8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_GR88), VIRGL_FORMAT_R8G8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_R8), VIRGL_FORMAT_R8_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_R16), VIRGL_FORMAT_R16_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_ABGR16161616F), VIRGL_FORMAT_R16G16B16A16_FLOAT);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_ABGR2101010), VIRGL_FORMAT_R10G10B10A2_UNORM);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_NV12), VIRGL_FORMAT_NV12);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_P010), VIRGL_FORMAT_P010);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_P210), VIRGL_FORMAT_P210);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_YVU420), VIRGL_FORMAT_YV12);
+    // Formats accepted by GetGfxstreamFormatFromDrmFormat() without a
+    // corresponding VIRGL_FORMAT_* constant must return std::nullopt.
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_NV21), std::nullopt);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_YUV420), std::nullopt);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_ARGB2101010), std::nullopt);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_XRGB2101010), std::nullopt);
+    // Byte-order or alpha variants of a mapped Virgl format must not alias it.
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_RGB888), std::nullopt);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_RG88), std::nullopt);
+    EXPECT_EQ(DrmFourccToVirglFormat(DRM_FORMAT_XBGR2101010), std::nullopt);
+    EXPECT_EQ(DrmFourccToVirglFormat(0), std::nullopt);
+}
+
+#ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+TEST(VirtioGpuFormatUtilsTest, ResourceGetInfoCoversColorYuvAndDepthFormats) {
+    struct FormatCase {
+        uint32_t virglFormat;
+        uint32_t expectedFourcc;
+        uint32_t expectedBpp;
+    };
+    const FormatCase kCases[] = {
+        {VIRGL_FORMAT_B8G8R8A8_UNORM, DRM_FORMAT_ARGB8888, 4},
+        {VIRGL_FORMAT_B8G8R8X8_UNORM, DRM_FORMAT_XRGB8888, 4},
+        {VIRGL_FORMAT_B5G6R5_UNORM, DRM_FORMAT_RGB565, 2},
+        {VIRGL_FORMAT_R8G8B8A8_UNORM, DRM_FORMAT_ABGR8888, 4},
+        {VIRGL_FORMAT_R8G8B8X8_UNORM, DRM_FORMAT_XBGR8888, 4},
+        {VIRGL_FORMAT_R8G8B8_UNORM, DRM_FORMAT_BGR888, 3},
+        {VIRGL_FORMAT_R8G8_UNORM, DRM_FORMAT_GR88, 2},
+        {VIRGL_FORMAT_R8_UNORM, DRM_FORMAT_R8, 1},
+        {VIRGL_FORMAT_R16_UNORM, DRM_FORMAT_R16, 2},
+        {VIRGL_FORMAT_R16G16B16A16_FLOAT, DRM_FORMAT_ABGR16161616F, 8},
+        {VIRGL_FORMAT_R10G10B10A2_UNORM, DRM_FORMAT_ABGR2101010, 4},
+        {VIRGL_FORMAT_NV12, DRM_FORMAT_NV12, 1},
+        {VIRGL_FORMAT_P010, DRM_FORMAT_P010, 2},
+        {VIRGL_FORMAT_P210, DRM_FORMAT_P210, 2},
+        {VIRGL_FORMAT_YV12, DRM_FORMAT_YVU420, 1},
+        {VIRGL_FORMAT_Z16_UNORM, DRM_FORMAT_INVALID, 2},
+        {VIRGL_FORMAT_Z24X8_UNORM, DRM_FORMAT_INVALID, 4},
+        {VIRGL_FORMAT_Z24_UNORM_S8_UINT, DRM_FORMAT_INVALID, 4},
+        {VIRGL_FORMAT_Z32_FLOAT, DRM_FORMAT_INVALID, 4},
+        {VIRGL_FORMAT_Z32_FLOAT_S8X24_UINT, DRM_FORMAT_INVALID, 8},
+    };
+    for (const auto& c : kCases) {
+        snapshot::VirtioGpuResourceSnapshot snap;
+        snap.set_id(100);
+        snap.set_type(
+            static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::COLOR_BUFFER));
+        auto* args = snap.mutable_create_args();
+        args->set_id(100);
+        args->set_target(2);  // PIPE_TEXTURE_2D
+        args->set_format(c.virglFormat);
+        args->set_bind(VIRGL_BIND_SAMPLER_VIEW);
+        args->set_width(16);
+        args->set_height(16);
+        args->set_depth(1);
+        args->set_array_size(1);
+
+        auto resOpt = VirtioGpuResource::Restore(4096, snap);
+        ASSERT_TRUE(resOpt.has_value()) << "virglFormat=" << c.virglFormat;
+        struct stream_renderer_resource_info info = {};
+        ASSERT_EQ(resOpt->GetInfo(&info), 0) << "virglFormat=" << c.virglFormat;
+        EXPECT_EQ(static_cast<uint32_t>(info.drm_fourcc), c.expectedFourcc)
+            << "virglFormat=" << c.virglFormat;
+        EXPECT_EQ(info.virgl_format, c.virglFormat);
+        // 16-pixel-wide rows: 16-byte aligned, except YV12 which aligns to 32.
+        const uint32_t expectedStride =
+            c.virglFormat == VIRGL_FORMAT_YV12 ? 32u : 16u * c.expectedBpp;
+        EXPECT_EQ(info.stride, expectedStride) << "virglFormat=" << c.virglFormat;
+        if (c.expectedFourcc != DRM_FORMAT_INVALID) {
+            EXPECT_EQ(DrmFourccToVirglFormat(static_cast<uint32_t>(info.drm_fourcc)),
+                      c.virglFormat);
+        }
+    }
+
+    // Non-multiple-of-16 width exercises stride round-up (16-byte generic, 32-byte YV12).
+    for (const auto& [fmt, expectedStride] : std::vector<std::pair<uint32_t, uint32_t>>{
+             {VIRGL_FORMAT_R8G8B8A8_UNORM, 80u}, {VIRGL_FORMAT_YV12, 32u}}) {
+        snapshot::VirtioGpuResourceSnapshot snap;
+        snap.set_id(101);
+        snap.set_type(
+            static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::COLOR_BUFFER));
+        auto* args = snap.mutable_create_args();
+        args->set_id(101);
+        args->set_target(2);
+        args->set_format(fmt);
+        args->set_bind(VIRGL_BIND_SAMPLER_VIEW);
+        args->set_width(17);
+        args->set_height(16);
+        args->set_depth(1);
+        args->set_array_size(1);
+        auto resOpt = VirtioGpuResource::Restore(4096, snap);
+        ASSERT_TRUE(resOpt.has_value());
+        struct stream_renderer_resource_info info = {};
+        ASSERT_EQ(resOpt->GetInfo(&info), 0);
+        EXPECT_EQ(info.stride, expectedStride) << "virglFormat=" << fmt;
+    }
+
+    // Stride exceeding uint32_t max must return EINVAL.
+    {
+        snapshot::VirtioGpuResourceSnapshot snap;
+        snap.set_id(102);
+        snap.set_type(
+            static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::COLOR_BUFFER));
+        auto* args = snap.mutable_create_args();
+        args->set_id(102);
+        args->set_target(2);
+        args->set_format(VIRGL_FORMAT_R8G8B8A8_UNORM);
+        args->set_bind(VIRGL_BIND_SAMPLER_VIEW);
+        args->set_width(0x80000000u);
+        args->set_height(1);
+        args->set_depth(1);
+        args->set_array_size(1);
+        auto resOpt = VirtioGpuResource::Restore(4096, snap);
+        ASSERT_TRUE(resOpt.has_value());
+        struct stream_renderer_resource_info info = {};
+        EXPECT_EQ(resOpt->GetInfo(&info), EINVAL);
+    }
+}
+#endif  // GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
 
 TEST(VirtioGpuFrontendImportResourceTest, ValidatesImportArgumentsAndHandlesExistingResource) {
     VirtioGpuFrontend frontend;
@@ -160,7 +332,30 @@ TEST(VirtioGpuFrontendImportResourceTest, ValidatesImportArgumentsAndHandlesExis
     };
     ASSERT_EQ(frontend.createResource(&createArgs, nullptr, 0), 0);
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    // Importing an already-existing resource without STREAM_RENDERER_IMPORT_FLAG_RESOURCE_EXISTS
+    // succeeds (returns 0) and closes the transferred Win32 HANDLE.
+    HANDLE eventHandle = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    ASSERT_NE(eventHandle, nullptr);
+
+    struct stream_renderer_handle transferredHandle = {
+        .os_handle = static_cast<int64_t>(reinterpret_cast<intptr_t>(eventHandle)),
+        .handle_type = STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32,
+    };
+    EXPECT_EQ(frontend.importResource(1, &transferredHandle, &dummyData), 0);
+    DWORD handleFlags = 0;
+    EXPECT_EQ(GetHandleInformation(eventHandle, &handleFlags), 0);
+
+    HANDLE shmHandle =
+        CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, nullptr);
+    ASSERT_NE(shmHandle, nullptr);
+    struct stream_renderer_handle transferredShmHandle = {
+        .os_handle = static_cast<int64_t>(reinterpret_cast<intptr_t>(shmHandle)),
+        .handle_type = STREAM_HANDLE_TYPE_MEM_SHM,
+    };
+    EXPECT_EQ(frontend.importResource(1, &transferredShmHandle, &dummyData), 0);
+    EXPECT_EQ(GetHandleInformation(shmHandle, &handleFlags), 0);
+#else
     // Importing an already-existing resource without STREAM_RENDERER_IMPORT_FLAG_RESOURCE_EXISTS
     // succeeds (returns 0) and closes the transferred file descriptor.
     int pipeFds[2] = {-1, -1};
@@ -174,7 +369,131 @@ TEST(VirtioGpuFrontendImportResourceTest, ValidatesImportArgumentsAndHandlesExis
     EXPECT_EQ(frontend.importResource(1, &transferredHandle, &dummyData), 0);
     EXPECT_EQ(fcntl(pipeFds[0], F_GETFD), -1);
     EXPECT_EQ(errno, EBADF);
+
+    int shmPipeFds[2] = {-1, -1};
+    ASSERT_EQ(pipe(shmPipeFds), 0);
+    close(shmPipeFds[1]);
+
+    struct stream_renderer_handle transferredShmHandle = {
+        .os_handle = shmPipeFds[0],
+        .handle_type = STREAM_HANDLE_TYPE_MEM_SHM,
+    };
+    EXPECT_EQ(frontend.importResource(1, &transferredShmHandle, &dummyData), 0);
+    EXPECT_EQ(fcntl(shmPipeFds[0], F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
 #endif
+}
+
+TEST(VirtioGpuRingBlobTest, CreateWithShmemUsesUniqueNamesForSameId) {
+    auto blobA = RingBlob::CreateWithShmem(/*id=*/42, /*size=*/4096);
+    ASSERT_NE(blobA, nullptr);
+    auto blobB = RingBlob::CreateWithShmem(/*id=*/42, /*size=*/4096);
+    ASSERT_NE(blobB, nullptr);
+    // Max 32-bit resource ID must still fit macOS shm_open PSHMNAMLEN (31 bytes).
+    auto blobMaxId = RingBlob::CreateWithShmem(/*id=*/0xffffffffu, /*size=*/4096);
+    ASSERT_NE(blobMaxId, nullptr);
+
+    void* ptrA = blobA->map();
+    void* ptrB = blobB->map();
+    ASSERT_NE(ptrA, nullptr);
+    ASSERT_NE(ptrB, nullptr);
+    static_cast<uint8_t*>(ptrA)[0] = 0xAA;
+    static_cast<uint8_t*>(ptrB)[0] = 0x55;
+    EXPECT_EQ(static_cast<uint8_t*>(ptrA)[0], 0xAA);
+    EXPECT_EQ(static_cast<uint8_t*>(ptrB)[0], 0x55);
+}
+
+#ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+TEST(VirtioGpuResourceExportTest, RejectsGetVulkanInfoAndExportBlobWithoutFrameBuffer) {
+    for (VirtioGpuResourceType type :
+         {VirtioGpuResourceType::COLOR_BUFFER, VirtioGpuResourceType::BUFFER}) {
+        snapshot::VirtioGpuResourceSnapshot snap;
+        snap.set_id(77);
+        snap.set_type(static_cast<snapshot::VirtioGpuResourceType>(type));
+        auto resOpt = VirtioGpuResource::Restore(4096, snap);
+        ASSERT_TRUE(resOpt.has_value());
+
+        EXPECT_EQ(resOpt->GetVulkanInfo(nullptr), -EINVAL);
+        EXPECT_EQ(resOpt->ExportBlob(nullptr), -EINVAL);
+
+        struct stream_renderer_vulkan_info vkInfo = {};
+        EXPECT_EQ(resOpt->GetVulkanInfo(&vkInfo), -EINVAL);
+
+        struct stream_renderer_handle outHandle = {};
+        EXPECT_EQ(resOpt->ExportBlob(&outHandle), -EINVAL);
+    }
+}
+#endif  // GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+
+TEST(VirtioGpuResourceImportTest, HandlesVirglFormatFlag) {
+    // STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT classifies R8 height=1 as BUFFER
+    // and depth/stencil with drm_fourcc=0 as COLOR_BUFFER, populating create args.
+    struct stream_renderer_import_data depthData = {};
+    depthData.flags =
+        STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT;
+    depthData.info_3d.width = 0;
+    depthData.info_3d.height = 1;
+    depthData.info_3d.drm_fourcc = 0;  // DRM_FORMAT_INVALID
+    depthData.virgl_format = VIRGL_FORMAT_Z24_UNORM_S8_UINT;
+    EXPECT_EQ(VirtioGpuResource::ClassifyImportResourceType(depthData),
+              VirtioGpuResourceType::COLOR_BUFFER);
+    auto depthArgs = VirtioGpuResource::BuildImportedCreateArgs(
+        10, VirtioGpuResourceType::COLOR_BUFFER, depthData);
+    ASSERT_TRUE(depthArgs.has_value());
+    EXPECT_EQ(depthArgs->format, static_cast<uint32_t>(VIRGL_FORMAT_Z24_UNORM_S8_UINT));
+    EXPECT_EQ(depthArgs->width, 1u);
+    EXPECT_EQ(depthArgs->height, 1u);
+
+    struct stream_renderer_import_data r8BufData = {};
+    r8BufData.flags =
+        STREAM_RENDERER_IMPORT_FLAG_3D_INFO | STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT;
+    r8BufData.info_3d.height = 1;
+    r8BufData.virgl_format = VIRGL_FORMAT_R8_UNORM;
+    r8BufData.size = 4096;
+    EXPECT_EQ(VirtioGpuResource::ClassifyImportResourceType(r8BufData),
+              VirtioGpuResourceType::BUFFER);
+    auto bufArgs =
+        VirtioGpuResource::BuildImportedCreateArgs(11, VirtioGpuResourceType::BUFFER, r8BufData);
+    ASSERT_TRUE(bufArgs.has_value());
+    EXPECT_EQ(bufArgs->format, static_cast<uint32_t>(VIRGL_FORMAT_R8_UNORM));
+    EXPECT_EQ(bufArgs->width, 4096u);
+
+    // Invalid virgl_format with 3D_VIRGL_FORMAT set must not fall back to drm_fourcc.
+    struct stream_renderer_import_data badVirglData = depthData;
+    badVirglData.info_3d.drm_fourcc = 0x34324241u;  // DRM_FORMAT_ABGR8888
+    badVirglData.virgl_format = 999999u;
+    EXPECT_FALSE(VirtioGpuResource::BuildImportedCreateArgs(12, VirtioGpuResourceType::COLOR_BUFFER,
+                                                            badVirglData)
+                     .has_value());
+
+    // Without STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT, classification and create-args
+    // derivation fall back to info_3d.drm_fourcc.
+    struct stream_renderer_import_data fourccCbData = {};
+    fourccCbData.flags = STREAM_RENDERER_IMPORT_FLAG_3D_INFO;
+    fourccCbData.info_3d.width = 32;
+    fourccCbData.info_3d.height = 16;
+    fourccCbData.info_3d.drm_fourcc = 0x34324241u;  // DRM_FORMAT_ABGR8888
+    EXPECT_EQ(VirtioGpuResource::ClassifyImportResourceType(fourccCbData),
+              VirtioGpuResourceType::COLOR_BUFFER);
+    auto fourccCbArgs = VirtioGpuResource::BuildImportedCreateArgs(
+        13, VirtioGpuResourceType::COLOR_BUFFER, fourccCbData);
+    ASSERT_TRUE(fourccCbArgs.has_value());
+    EXPECT_EQ(fourccCbArgs->format, static_cast<uint32_t>(VIRGL_FORMAT_R8G8B8A8_UNORM));
+    EXPECT_EQ(fourccCbArgs->width, 32u);
+    EXPECT_EQ(fourccCbArgs->height, 16u);
+
+    struct stream_renderer_import_data fourccBufData = {};
+    fourccBufData.flags = STREAM_RENDERER_IMPORT_FLAG_3D_INFO;
+    fourccBufData.info_3d.height = 1;
+    fourccBufData.info_3d.drm_fourcc = 0x20203852u;  // DRM_FORMAT_R8
+    fourccBufData.size = 2048;
+    EXPECT_EQ(VirtioGpuResource::ClassifyImportResourceType(fourccBufData),
+              VirtioGpuResourceType::BUFFER);
+    auto fourccBufArgs = VirtioGpuResource::BuildImportedCreateArgs(
+        14, VirtioGpuResourceType::BUFFER, fourccBufData);
+    ASSERT_TRUE(fourccBufArgs.has_value());
+    EXPECT_EQ(fourccBufArgs->format, static_cast<uint32_t>(VIRGL_FORMAT_R8_UNORM));
+    EXPECT_EQ(fourccBufArgs->width, 2048u);
 }
 
 TEST(VirtioGpuResourceSecurityTest, RejectsPipeTransferReadAndWriteOutOfBoundsAndOverflow) {
@@ -626,7 +945,24 @@ TEST(VirtioGpuResourceBlobOwnershipTest, UnifiedBlobDescriptorHandlesOwnedFdsAnd
     features.ExternalBlob.setEnabled(true);
     constexpr uint32_t kCtxId = 41u;
 
-    // Non-owning AHB handle passes through ExportBlob without closing and can be exported again.
+#if defined(__ANDROID__)
+    // Null ManagedAhb is rejected on ExportBlob without releasing.
+    ExternalObjectManager::get()->addBlobDescriptorInfo(
+        kCtxId, 1001u, ManagedAhb(nullptr), STREAM_HANDLE_TYPE_PLATFORM_AHB, 0, std::nullopt, 4096,
+        /*memoryId=*/0);
+    struct stream_renderer_create_blob ahbBlobArgs = {
+        .blob_mem = STREAM_BLOB_MEM_HOST3D,
+        .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+        .blob_id = 1001u,
+        .size = 4096,
+    };
+    auto ahbResOpt =
+        VirtioGpuResource::Create(features, 4096, kCtxId, 2001u, nullptr, &ahbBlobArgs, nullptr);
+    ASSERT_TRUE(ahbResOpt.has_value());
+    struct stream_renderer_handle outAhb = {};
+    EXPECT_EQ(ahbResOpt->ExportBlob(&outAhb), -EINVAL);
+#else
+    // Non-owning AHB handle passes through ExportBlob on non-Android hosts without closing.
     constexpr ExternalHandleType kDummyAhb = 0x12345678LL;
     ExternalObjectManager::get()->addBlobDescriptorInfo(
         kCtxId, 1001u, kDummyAhb, STREAM_HANDLE_TYPE_PLATFORM_AHB, 0, std::nullopt, 4096,
@@ -644,6 +980,7 @@ TEST(VirtioGpuResourceBlobOwnershipTest, UnifiedBlobDescriptorHandlesOwnedFdsAnd
     EXPECT_EQ(ahbResOpt->ExportBlob(&outAhb), 0);
     EXPECT_EQ(outAhb.os_handle, kDummyAhb);
     EXPECT_EQ(outAhb.handle_type, static_cast<uint32_t>(STREAM_HANDLE_TYPE_PLATFORM_AHB));
+#endif
 
 #if !defined(_WIN32)
     // Owned POSIX fd transfers ownership on first ExportBlob; second ExportBlob fails with -EINVAL.
@@ -968,6 +1305,116 @@ TEST(ExternalObjectManagerTest, DeadProcessRecordsNothing) {
     auto sync = manager->removeSyncDescriptorInfo(kCtxId, 3);
     ASSERT_TRUE(sync.has_value());
     EXPECT_EQ(sync->streamHandleType, 2u);
+}
+
+TEST(VirtioGpuResourceCreateTest, RejectsInvalidGuestHandleBlob) {
+    FeatureSet features;
+    features.ExternalBlob.setEnabled(true);
+    struct stream_renderer_create_blob blobArgs = {};
+    blobArgs.blob_mem = STREAM_BLOB_MEM_GUEST;
+    blobArgs.blob_flags = STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE;
+    blobArgs.blob_id = 1;
+    blobArgs.size = 4096;
+    EXPECT_FALSE(
+        VirtioGpuResource::Create(features, 4096, 1, 13, nullptr, &blobArgs, nullptr).has_value());
+    struct stream_renderer_handle badHandle = {.os_handle = -1, .handle_type = 0};
+    EXPECT_FALSE(VirtioGpuResource::Create(features, 4096, 1, 13, nullptr, &blobArgs, &badHandle)
+                     .has_value());
+}
+
+#if defined(_WIN32)
+TEST(VirtioGpuResourceCreateTest, AcceptsValidWin32GuestHandleBlob) {
+    FeatureSet features;
+    features.ExternalBlob.setEnabled(true);
+    HANDLE event = CreateEventW(nullptr, /*bManualReset=*/TRUE, /*bInitialState=*/FALSE, nullptr);
+    ASSERT_NE(event, nullptr);
+    constexpr uint32_t kCtxId = 91;
+    constexpr uint64_t kBlobId = 9001;
+    struct stream_renderer_create_blob blobArgs = {};
+    blobArgs.blob_mem = STREAM_BLOB_MEM_GUEST;
+    blobArgs.blob_flags = STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE;
+    blobArgs.blob_id = kBlobId;
+    blobArgs.size = 4096;
+    struct stream_renderer_handle handle = {
+        .os_handle = static_cast<int64_t>(reinterpret_cast<intptr_t>(event)),
+        .handle_type = STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32,
+    };
+    auto resOpt =
+        VirtioGpuResource::Create(features, 4096, kCtxId, 9002u, nullptr, &blobArgs, &handle);
+    if (!resOpt.has_value()) {
+        CloseHandle(event);
+    }
+    ASSERT_TRUE(resOpt.has_value());
+    auto descOpt = ExternalObjectManager::get()->removeBlobDescriptorInfo(kCtxId, kBlobId);
+    ASSERT_TRUE(descOpt.has_value());
+    EXPECT_TRUE(std::holds_alternative<ManagedDescriptor>(descOpt->descriptorInfo.descriptor));
+}
+#endif
+
+TEST(VirtioGpuResourceCreateTest, RejectsGuestHandleBlobCombinedWith3DCreateArgs) {
+    gfxstream::host::FeatureSet features;
+    features.ExternalBlob.setEnabled(true);
+
+    struct stream_renderer_resource_create_args createArgs = {
+        .handle = 3001,
+        .target = 2,
+        .format = VIRGL_FORMAT_R8G8B8A8_UNORM,
+        .bind = VIRGL_BIND_SAMPLER_VIEW,
+        .width = 16,
+        .height = 16,
+        .depth = 1,
+        .array_size = 1,
+    };
+    struct stream_renderer_create_blob createBlobArgs = {
+        .blob_mem = STREAM_BLOB_MEM_GUEST,
+        .blob_flags = STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE,
+        .blob_id = 500,
+        .size = 4096,
+    };
+    struct stream_renderer_handle handle = {
+        .os_handle = 1,
+        .handle_type = STREAM_HANDLE_TYPE_MEM_DMABUF,
+    };
+    EXPECT_FALSE(
+        VirtioGpuResource::Create(features, 4096, 1, 3001, &createArgs, &createBlobArgs, &handle)
+            .has_value());
+}
+
+TEST(VirtioGpuResourceSyncLinearTest, RejectsPipeAndMissingFrameBuffer) {
+    struct stream_renderer_resource_create_args pipeArgs = {
+        .handle = 50,
+        .target = 0,  // PIPE_BUFFER
+        .format = VIRGL_FORMAT_R8_UNORM,
+        .bind = VIRGL_BIND_CUSTOM,
+        .width = 64,
+        .height = 1,
+        .depth = 1,
+        .array_size = 1,
+    };
+    std::vector<uint8_t> backing(64, 0x11);
+    struct iovec iov = {.iov_base = backing.data(), .iov_len = backing.size()};
+    auto pipeResOpt = VirtioGpuResource::Create(&pipeArgs, &iov, 1);
+    ASSERT_TRUE(pipeResOpt.has_value());
+    EXPECT_EQ(pipeResOpt->ReadToLinear(), -EINVAL);
+
+#ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+    snapshot::VirtioGpuResourceSnapshot bufSnap;
+    bufSnap.set_id(51);
+    bufSnap.set_type(static_cast<snapshot::VirtioGpuResourceType>(VirtioGpuResourceType::BUFFER));
+    auto* bufArgs = bufSnap.mutable_create_args();
+    bufArgs->set_id(51);
+    bufArgs->set_target(0);
+    bufArgs->set_format(VIRGL_FORMAT_R8_UNORM);
+    bufArgs->set_bind(VIRGL_BIND_LINEAR);
+    bufArgs->set_width(64);
+    bufArgs->set_height(1);
+    bufArgs->set_depth(1);
+    bufArgs->set_array_size(1);
+    auto bufResOpt = VirtioGpuResource::Restore(4096, bufSnap);
+    ASSERT_TRUE(bufResOpt.has_value());
+    bufResOpt->AttachIov(&iov, 1);
+    EXPECT_EQ(bufResOpt->ReadToLinear(), -EINVAL);
+#endif  // GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
 }
 
 }  // namespace

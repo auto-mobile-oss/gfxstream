@@ -169,11 +169,13 @@ if (ENABLE_VKCEREAL_TESTS)
                    ArraySize_unittest.cpp
                    BumpPool_unittest.cpp
                    FileMatcher_unittest.cpp
+                   heap_memory_unittest.cpp
                    LruCache_unittest.cpp
                    ManagedDescriptor_unittest.cpp
                    PathUtils_unittest.cpp
                    SharedMemory_unittest.cpp
                    StringFormat_unittest.cpp
+                   Thread_unittest.cpp
                    TypeTraits_unittest.cpp
                    WorkerThread_unittest.cpp
                    HybridEntityManager_unittest.cpp

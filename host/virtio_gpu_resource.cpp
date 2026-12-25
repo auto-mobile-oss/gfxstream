@@ -19,6 +19,7 @@
 #endif
 #include <drm/drm_fourcc.h>
 
+#include <algorithm>
 #include <cinttypes>
 #include <limits>
 
@@ -71,20 +72,36 @@ enum pipe_texture_target {
 #define PIPE_BIND_COMMAND_ARGS_BUFFER (1 << 17) /* pipe_draw_info.indirect */
 #define PIPE_BIND_QUERY_BUFFER (1 << 18)        /* get_query_result_resource */
 
-static inline uint32_t AlignUp(uint32_t n, uint32_t a) { return ((n + a - 1) / a) * a; }
+static inline uint64_t AlignUpU64(uint64_t n, uint64_t a) { return ((n + a - 1) / a) * a; }
 
 struct ResourceFormatInfo {
     uint32_t drm_fourcc;
     int bpp;
 };
 
+// Maps Virgl format IDs to official DRM fourcc codes (or DRM_FORMAT_INVALID for
+// depth/stencil formats that have no standard DRM fourcc) and row bpp.
 static std::unordered_map<int, struct ResourceFormatInfo> virglFormatInfoMap = {
     {VIRGL_FORMAT_B8G8R8A8_UNORM, {DRM_FORMAT_ARGB8888, 4}},
     {VIRGL_FORMAT_B8G8R8X8_UNORM, {DRM_FORMAT_XRGB8888, 4}},
     {VIRGL_FORMAT_B5G6R5_UNORM, {DRM_FORMAT_RGB565, 2}},
     {VIRGL_FORMAT_R8G8B8A8_UNORM, {DRM_FORMAT_ABGR8888, 4}},
     {VIRGL_FORMAT_R8G8B8X8_UNORM, {DRM_FORMAT_XBGR8888, 4}},
+    {VIRGL_FORMAT_R8G8B8_UNORM, {DRM_FORMAT_BGR888, 3}},
+    {VIRGL_FORMAT_R8G8_UNORM, {DRM_FORMAT_GR88, 2}},
     {VIRGL_FORMAT_R8_UNORM, {DRM_FORMAT_R8, 1}},
+    {VIRGL_FORMAT_R16_UNORM, {DRM_FORMAT_R16, 2}},
+    {VIRGL_FORMAT_R16G16B16A16_FLOAT, {DRM_FORMAT_ABGR16161616F, 8}},
+    {VIRGL_FORMAT_R10G10B10A2_UNORM, {DRM_FORMAT_ABGR2101010, 4}},
+    {VIRGL_FORMAT_NV12, {DRM_FORMAT_NV12, 1}},
+    {VIRGL_FORMAT_P010, {DRM_FORMAT_P010, 2}},
+    {VIRGL_FORMAT_P210, {DRM_FORMAT_P210, 2}},
+    {VIRGL_FORMAT_YV12, {DRM_FORMAT_YVU420, 1}},
+    {VIRGL_FORMAT_Z16_UNORM, {DRM_FORMAT_INVALID, 2}},
+    {VIRGL_FORMAT_Z24X8_UNORM, {DRM_FORMAT_INVALID, 4}},
+    {VIRGL_FORMAT_Z24_UNORM_S8_UINT, {DRM_FORMAT_INVALID, 4}},
+    {VIRGL_FORMAT_Z32_FLOAT, {DRM_FORMAT_INVALID, 4}},
+    {VIRGL_FORMAT_Z32_FLOAT_S8X24_UINT, {DRM_FORMAT_INVALID, 8}},
 };
 
 static std::optional<struct ResourceFormatInfo> VirglFormatInfo(uint32_t virglFormat) {
@@ -130,16 +147,6 @@ VirtioGpuResourceType GetResourceType(const struct stream_renderer_resource_crea
     return VirtioGpuResourceType::BUFFER;
 }
 
-VirtioGpuResourceType GetResourceType(const struct stream_renderer_import_data& importData) {
-    if (!(importData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_INFO)) {
-        return VirtioGpuResourceType::BUFFER;
-    }
-    if (importData.info_3d.drm_fourcc == DRM_FORMAT_R8 && importData.info_3d.height == 1) {
-        return VirtioGpuResourceType::BUFFER;
-    }
-    return VirtioGpuResourceType::COLOR_BUFFER;
-}
-
 #if defined(__ANDROID__)
 struct AhbDrmFormatInfo {
     uint32_t drmFourcc;
@@ -170,11 +177,12 @@ std::optional<AhbDrmFormatInfo> GetAhbDrmFormatInfo(uint32_t ahbFormat) {
 }
 #endif
 
-// Fills `outHandle` from an exported descriptor: owned descriptors are
-// transferred out of ManagedDescriptor to the VMM, while non-owning platform
-// handles (such as Android AHardwareBuffer*) are passed by value. Returns 0 on
-// success, -EINVAL if the descriptor could not be obtained.
-int fillExportHandle(struct stream_renderer_handle* outHandle, BlobDescriptorType& descriptorInfo) {
+// Fills `outHandle` from an exported descriptor for stream_renderer_export_blob():
+// owned descriptors (ManagedDescriptor and Android ManagedAhb) are transferred to
+// the VMM via release(), while non-owning platform handles are passed by value.
+// Returns 0 on success, -EINVAL if the descriptor could not be obtained.
+int fillExportHandle(uint32_t resourceId, struct stream_renderer_handle* outHandle,
+                     BlobDescriptorType& descriptorInfo) {
     if (!outHandle) {
         return -EINVAL;
     }
@@ -195,7 +203,26 @@ int fillExportHandle(struct stream_renderer_handle* outHandle, BlobDescriptorTyp
         outHandle->handle_type = descriptorInfo.streamHandleType;
         return 0;
     }
-    outHandle->os_handle = std::get<ExternalHandleType>(descriptorInfo.descriptor);
+#if defined(__ANDROID__)
+    if (auto* managedAhb = std::get_if<ManagedAhb>(&descriptorInfo.descriptor)) {
+        auto rawAhbOpt = managedAhb->release();
+        if (!rawAhbOpt || *rawAhbOpt == nullptr) {
+            GFXSTREAM_ERROR(
+                "Failed to export resource %u: null or already-exported AHardwareBuffer.",
+                resourceId);
+            return -EINVAL;
+        }
+        outHandle->os_handle = static_cast<int64_t>(reinterpret_cast<uintptr_t>(*rawAhbOpt));
+        outHandle->handle_type = descriptorInfo.streamHandleType;
+        return 0;
+    }
+#endif
+    const ExternalHandleType rawHandle = std::get<ExternalHandleType>(descriptorInfo.descriptor);
+    if (descriptorInfo.streamHandleType == STREAM_HANDLE_TYPE_PLATFORM_AHB && rawHandle == 0) {
+        GFXSTREAM_ERROR("Failed to export resource %u: null AHardwareBuffer handle.", resourceId);
+        return -EINVAL;
+    }
+    outHandle->os_handle = rawHandle;
     outHandle->handle_type = descriptorInfo.streamHandleType;
     return 0;
 }
@@ -272,12 +299,130 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
     return resource;
 }
 
+/*static*/ VirtioGpuResourceType VirtioGpuResource::ClassifyImportResourceType(
+    const struct stream_renderer_import_data& importData) {
+    if (!(importData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_INFO)) {
+        return VirtioGpuResourceType::BUFFER;
+    }
+    const bool isR8Format = (importData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT)
+                                ? (importData.virgl_format == VIRGL_FORMAT_R8_UNORM)
+                                : (importData.info_3d.drm_fourcc == DRM_FORMAT_R8);
+    if (isR8Format && importData.info_3d.height == 1) {
+        return VirtioGpuResourceType::BUFFER;
+    }
+    return VirtioGpuResourceType::COLOR_BUFFER;
+}
+
+/*static*/ std::optional<struct stream_renderer_resource_create_args>
+VirtioGpuResource::BuildImportedCreateArgs(uint32_t resourceId, VirtioGpuResourceType resourceType,
+                                           const struct stream_renderer_import_data& importData) {
+    if (!(importData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_INFO)) {
+        return std::nullopt;
+    }
+    std::optional<uint32_t> virglFormatOpt;
+    if (importData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT) {
+        if (ToGfxstreamFormat(importData.virgl_format).has_value()) {
+            virglFormatOpt = importData.virgl_format;
+        }
+    } else {
+        virglFormatOpt = DrmFourccToVirglFormat(importData.info_3d.drm_fourcc);
+    }
+    if (!virglFormatOpt) {
+        if (importData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT) {
+            GFXSTREAM_WARNING(
+                "Imported resource %u has unmapped 3D virgl_format %u; leaving 3D metadata unset.",
+                resourceId, importData.virgl_format);
+        } else {
+            GFXSTREAM_WARNING(
+                "Imported resource %u has unmapped 3D format (drm_fourcc=0x%x); leaving 3D "
+                "metadata unset.",
+                resourceId, importData.info_3d.drm_fourcc);
+        }
+        return std::nullopt;
+    }
+    struct stream_renderer_resource_create_args createArgs = {};
+    createArgs.handle = resourceId;
+    createArgs.target =
+        (resourceType == VirtioGpuResourceType::BUFFER) ? PIPE_BUFFER : PIPE_TEXTURE_2D;
+    createArgs.format = *virglFormatOpt;
+    createArgs.bind = (resourceType == VirtioGpuResourceType::BUFFER) ? VIRGL_BIND_LINEAR
+                                                                      : VIRGL_BIND_RENDER_TARGET;
+    // Match the backend import, which clamps zero ColorBuffer dimensions to 1 and
+    // sizes Buffers by importData.size.
+    if (resourceType == VirtioGpuResourceType::BUFFER) {
+        createArgs.width = importData.info_3d.width != 0
+                               ? importData.info_3d.width
+                               : static_cast<uint32_t>(std::min<uint64_t>(
+                                     importData.size, std::numeric_limits<uint32_t>::max()));
+        createArgs.height = 1;
+    } else {
+        createArgs.width = std::max<uint32_t>(importData.info_3d.width, 1);
+        createArgs.height = std::max<uint32_t>(importData.info_3d.height, 1);
+    }
+    createArgs.depth = 1;
+    createArgs.array_size = 1;
+    return createArgs;
+}
+
 /*static*/ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
     const gfxstream::host::FeatureSet& features, uint32_t pageSize, uint32_t contextId,
     uint32_t resourceId, const struct stream_renderer_resource_create_args* createArgs,
     const struct stream_renderer_create_blob* createBlobArgs,
     const struct stream_renderer_handle* handle) {
+    const bool isGuestHandleBlob =
+        createBlobArgs->blob_id != 0 && features.ExternalBlob.enabled() &&
+        createBlobArgs->blob_mem == STREAM_BLOB_MEM_GUEST &&
+        (createBlobArgs->blob_flags & STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE);
+    if (isGuestHandleBlob) {
+        if (createArgs != nullptr) {
+            GFXSTREAM_ERROR("Failed to create blob %u (ctx=%u, blob_id=%" PRIu64
+                            "): external guest handle cannot be combined with 3D resource args.",
+                            resourceId, contextId, createBlobArgs->blob_id);
+            return std::nullopt;
+        }
+        if (!handle) {
+            GFXSTREAM_ERROR("Failed to create blob %u (ctx=%u, blob_id=%" PRIu64
+                            "): missing external guest handle.",
+                            resourceId, contextId, createBlobArgs->blob_id);
+            return std::nullopt;
+        }
+#if defined(__linux__) || defined(__QNX__)
+        if (handle->os_handle < 0 || handle->os_handle > std::numeric_limits<int>::max()) {
+            GFXSTREAM_ERROR("Failed to create blob %u (ctx=%u, blob_id=%" PRIu64
+                            "): invalid guest handle fd %" PRId64 ".",
+                            resourceId, contextId, createBlobArgs->blob_id, handle->os_handle);
+            return std::nullopt;
+        }
+#elif defined(_WIN32)
+        if (handle->os_handle == 0 || handle->os_handle == -1) {
+            GFXSTREAM_ERROR("Failed to create blob %u (ctx=%u, blob_id=%" PRIu64
+                            "): invalid Win32 guest handle %" PRId64 ".",
+                            resourceId, contextId, createBlobArgs->blob_id, handle->os_handle);
+            return std::nullopt;
+        }
+#else
+        GFXSTREAM_ERROR("Failed to create blob: unimplemented external blob.");
+        return std::nullopt;
+#endif
+    }
+
     VirtioGpuResource resource;
+    bool ownsBackendResource = false;
+    struct BackendResourceGuard {
+        VirtioGpuResource* resource = nullptr;
+        bool* active = nullptr;
+        ~BackendResourceGuard() {
+            if (*active) {
+                if (auto* fb = FrameBuffer::getFB()) {
+                    if (resource->mResourceType == VirtioGpuResourceType::BUFFER) {
+                        fb->closeBuffer(resource->mId);
+                    } else if (resource->mResourceType == VirtioGpuResourceType::COLOR_BUFFER) {
+                        fb->destroyColorBuffer(resource->mId);
+                    }
+                }
+            }
+        }
+    } backendGuard{&resource, &ownsBackendResource};
 
     std::optional<BlobDescriptorInfo> descriptorInfoOpt;
 
@@ -293,17 +438,14 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
         if (!resourceOpt) {
             return std::nullopt;
         }
+        resource = std::move(*resourceOpt);
+        ownsBackendResource = true;
 
         if (resourceType == VirtioGpuResourceType::BUFFER) {
             descriptorInfoOpt = FrameBuffer::getFB()->exportBuffer(resourceId);
-        } else if (resourceType == VirtioGpuResourceType::COLOR_BUFFER) {
-            descriptorInfoOpt = FrameBuffer::getFB()->exportColorBuffer(resourceId);
         } else {
-            GFXSTREAM_ERROR("failed to create blob resource: unhandled type.");
-            return std::nullopt;
+            descriptorInfoOpt = FrameBuffer::getFB()->exportColorBuffer(resourceId);
         }
-
-        resource = std::move(*resourceOpt);
     } else {
         resource.mResourceType = VirtioGpuResourceType::BLOB;
     }
@@ -326,27 +468,18 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
             return std::nullopt;
         }
         resource.mBlobMemory.emplace(std::move(memory));
-    } else if (features.ExternalBlob.enabled() &&
-               createBlobArgs->blob_mem == STREAM_BLOB_MEM_GUEST &&
-               (createBlobArgs->blob_flags & STREAM_BLOB_FLAG_CREATE_GUEST_HANDLE)) {
+    } else if (isGuestHandleBlob) {
 #if defined(__linux__) || defined(__QNX__)
-        if (!handle || handle->os_handle < 0 ||
-            handle->os_handle > std::numeric_limits<int>::max()) {
-            GFXSTREAM_ERROR(
-                "Failed to create blob: invalid guest handle (context=%u, resource=%u, "
-                "blob=%" PRIu64 ", os_handle=%" PRId64 ", expected [0, %d]).",
-                contextId, resourceId, static_cast<uint64_t>(createBlobArgs->blob_id),
-                handle ? static_cast<int64_t>(handle->os_handle) : int64_t{-1},
-                std::numeric_limits<int>::max());
-            return std::nullopt;
-        }
         ManagedDescriptor managedHandle(static_cast<DescriptorType>(handle->os_handle));
         ExternalObjectManager::get()->addBlobDescriptorInfo(
             contextId, createBlobArgs->blob_id, std::move(managedHandle), handle->handle_type, 0,
             std::nullopt, createBlobArgs->size, /*memoryId=*/0);
-#else
-        GFXSTREAM_ERROR("Failed to create blob: unimplemented external blob.");
-        return std::nullopt;
+#elif defined(_WIN32)
+        ManagedDescriptor managedHandle(
+            reinterpret_cast<DescriptorType>(static_cast<intptr_t>(handle->os_handle)));
+        ExternalObjectManager::get()->addBlobDescriptorInfo(
+            contextId, createBlobArgs->blob_id, std::move(managedHandle), handle->handle_type, 0,
+            std::nullopt, createBlobArgs->size, /*memoryId=*/0);
 #endif
     } else {
         // ExternalBlob picks the map_blob transport (descriptor vs. host-visible mapping); it
@@ -360,7 +493,6 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
             if (descriptorInfoOpt->size != 0 &&
                 !BlobFitsAllocation(resourceId, createBlobArgs->size, descriptorInfoOpt->size,
                                     pageSize)) {
-                resource.Destroy();
                 return std::nullopt;
             }
             resource.mBlobMemory.emplace(
@@ -374,13 +506,13 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
             }
             if (!BlobFitsAllocation(resourceId, createBlobArgs->size, memoryMappingOpt->size,
                                     pageSize)) {
-                resource.Destroy();
                 return std::nullopt;
             }
             resource.mBlobMemory.emplace(std::move(*memoryMappingOpt));
         }
     }
 
+    ownsBackendResource = false;
     return resource;
 }
 
@@ -397,7 +529,17 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
         return std::nullopt;
     }
 
-    struct stream_renderer_import_data resolvedImportData = *importData;
+    // Copy field-by-field so callers compiled against the prior 112-byte
+    // stream_renderer_import_data layout (without virgl_format) never trigger an
+    // out-of-bounds read when STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT is unset.
+    struct stream_renderer_import_data resolvedImportData = {};
+    resolvedImportData.flags = importData->flags;
+    resolvedImportData.info_3d = importData->info_3d;
+    resolvedImportData.info_vulkan = importData->info_vulkan;
+    resolvedImportData.size = importData->size;
+    if (resolvedImportData.flags & STREAM_RENDERER_IMPORT_FLAG_3D_VIRGL_FORMAT) {
+        resolvedImportData.virgl_format = importData->virgl_format;
+    }
     const bool isPlatformAhb =
 #if defined(__ANDROID__)
         (importHandle->handle_type == STREAM_HANDLE_TYPE_PLATFORM_AHB);
@@ -434,9 +576,10 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
 #endif
 
     // Platform AHB handles are always imported as ColorBuffers (importBuffer does not support
-    // AHB), including 1D R8 AHBs that GetResourceType would otherwise classify as BUFFER.
+    // AHB), including 1D R8 AHBs that ClassifyImportResourceType would otherwise classify as
+    // BUFFER.
     const auto resourceType = isPlatformAhb ? VirtioGpuResourceType::COLOR_BUFFER
-                                            : GetResourceType(resolvedImportData);
+                                            : ClassifyImportResourceType(resolvedImportData);
     if (resourceType == VirtioGpuResourceType::BUFFER) {
         if (!FrameBuffer::getFB()->importBuffer(resourceId, importHandle, &resolvedImportData)) {
             GFXSTREAM_ERROR("Failed to import buffer %u into FrameBuffer.", resourceId);
@@ -459,6 +602,7 @@ std::optional<VirtioGpuResource> VirtioGpuResource::Create(
     VirtioGpuResource resource;
     resource.mId = resourceId;
     resource.mResourceType = resourceType;
+    resource.mCreateArgs = BuildImportedCreateArgs(resourceId, resourceType, resolvedImportData);
     return resource;
 }
 
@@ -605,7 +749,19 @@ int VirtioGpuResource::GetInfo(struct stream_renderer_resource_info* outInfo) co
     }
 
     outInfo->drm_fourcc = formatInfo->drm_fourcc;
-    outInfo->stride = AlignUp(mCreateArgs->width * formatInfo->bpp, 16U);
+    // YV12 luma rows are 32-byte aligned to match GetTransferSize() and the
+    // YUV converter's plane layout; every other format uses 16-byte alignment.
+    const uint64_t strideAlignment = mCreateArgs->format == VIRGL_FORMAT_YV12 ? 32ULL : 16ULL;
+    const uint64_t stride = AlignUpU64(
+        static_cast<uint64_t>(mCreateArgs->width) * static_cast<uint64_t>(formatInfo->bpp),
+        strideAlignment);
+    if (stride > std::numeric_limits<uint32_t>::max()) {
+        GFXSTREAM_ERROR("Failed to get info for resource %u: stride %" PRIu64
+                        " overflows uint32_t (width=%u, format=%u).",
+                        mId, stride, mCreateArgs->width, mCreateArgs->format);
+        return EINVAL;
+    }
+    outInfo->stride = static_cast<uint32_t>(stride);
     outInfo->virgl_format = mCreateArgs->format;
     outInfo->handle = mCreateArgs->handle;
     outInfo->height = mCreateArgs->height;
@@ -616,24 +772,102 @@ int VirtioGpuResource::GetInfo(struct stream_renderer_resource_info* outInfo) co
     return 0;
 }
 
-int VirtioGpuResource::GetVulkanInfo(struct stream_renderer_vulkan_info* outInfo) const {
-    if (!mBlobMemory) {
+int VirtioGpuResource::GetModifier(uint64_t* outModifier) const {
+    if (!outModifier) {
+        GFXSTREAM_ERROR("Failed to get modifier for resource %u: null output.", mId);
         return -EINVAL;
     }
+    if (mResourceType != VirtioGpuResourceType::COLOR_BUFFER) {
+        GFXSTREAM_ERROR("Failed to get modifier for resource %u: not a ColorBuffer.", mId);
+        return -EINVAL;
+    }
+    auto* fb = FrameBuffer::getFB();
+    if (!fb) {
+        GFXSTREAM_ERROR("Failed to get modifier for resource %u: FrameBuffer not initialized.",
+                        mId);
+        return -EINVAL;
+    }
+    const std::optional<bool> linear = fb->isColorBufferLinearTiling(mId);
+    if (!linear) {
+        GFXSTREAM_ERROR("Failed to get modifier for resource %u: no Vulkan image.", mId);
+        return -EINVAL;
+    }
+    *outModifier = *linear ? DRM_FORMAT_MOD_LINEAR : DRM_FORMAT_MOD_INVALID;
+    return 0;
+}
+
+int VirtioGpuResource::GetAllocationSize(uint64_t* outSize) const {
+    if (!outSize) {
+        GFXSTREAM_ERROR("Failed to get allocation size for resource %u: null output.", mId);
+        return -EINVAL;
+    }
+    if (mResourceType != VirtioGpuResourceType::COLOR_BUFFER &&
+        mResourceType != VirtioGpuResourceType::BUFFER) {
+        GFXSTREAM_ERROR(
+            "Failed to get allocation size for resource %u: not a ColorBuffer or Buffer.", mId);
+        return -EINVAL;
+    }
+    auto* fb = FrameBuffer::getFB();
+    if (!fb) {
+        GFXSTREAM_ERROR(
+            "Failed to get allocation size for resource %u: FrameBuffer not initialized.", mId);
+        return -EINVAL;
+    }
+    const std::optional<uint64_t> size =
+        fb->getVulkanAllocationSize(mId, mResourceType == VirtioGpuResourceType::COLOR_BUFFER);
+    if (!size) {
+        GFXSTREAM_ERROR("Failed to get allocation size for resource %u: no Vulkan allocation.",
+                        mId);
+        return -EINVAL;
+    }
+    *outSize = *size;
+    return 0;
+}
+
+int VirtioGpuResource::GetVulkanInfo(struct stream_renderer_vulkan_info* outInfo) const {
+    if (!outInfo) {
+        GFXSTREAM_ERROR("Failed to get Vulkan info for resource %u: null output.", mId);
+        return -EINVAL;
+    }
+    auto fillVulkanInfo = [outInfo](const VulkanInfo& memoryVulkanInfo) {
+        outInfo->memory_index = memoryVulkanInfo.memoryIndex;
+        memcpy(outInfo->device_id.device_uuid, memoryVulkanInfo.deviceUUID,
+               sizeof(outInfo->device_id.device_uuid));
+        memcpy(outInfo->device_id.driver_uuid, memoryVulkanInfo.driverUUID,
+               sizeof(outInfo->device_id.driver_uuid));
+    };
+
+    if (!mBlobMemory) {
+        if (mResourceType != VirtioGpuResourceType::COLOR_BUFFER &&
+            mResourceType != VirtioGpuResourceType::BUFFER) {
+            return -EINVAL;
+        }
+        auto* fb = FrameBuffer::getFB();
+        if (!fb) {
+            GFXSTREAM_ERROR(
+                "Failed to get Vulkan info for resource %u: FrameBuffer not initialized.", mId);
+            return -EINVAL;
+        }
+        std::optional<VulkanInfo> vkInfoOpt = (mResourceType == VirtioGpuResourceType::COLOR_BUFFER)
+                                                  ? fb->getColorBufferVulkanInfo(mId)
+                                                  : fb->getBufferVulkanInfo(mId);
+        if (!vkInfoOpt) {
+            GFXSTREAM_ERROR("Failed to get Vulkan info for resource %u: no Vulkan info available.",
+                            mId);
+            return -EINVAL;
+        }
+        fillVulkanInfo(*vkInfoOpt);
+        return 0;
+    }
+
     if (!std::holds_alternative<ExternalMemoryInfo>(*mBlobMemory)) {
         return -EINVAL;
     }
-    auto& memory = std::get<ExternalMemoryInfo>(*mBlobMemory);
+    const auto& memory = std::get<ExternalMemoryInfo>(*mBlobMemory);
     if (!memory->vulkanInfoOpt) {
         return -EINVAL;
     }
-    auto& memoryVulkanInfo = *memory->vulkanInfoOpt;
-
-    outInfo->memory_index = memoryVulkanInfo.memoryIndex;
-    memcpy(outInfo->device_id.device_uuid, memoryVulkanInfo.deviceUUID,
-           sizeof(outInfo->device_id.device_uuid));
-    memcpy(outInfo->device_id.driver_uuid, memoryVulkanInfo.driverUUID,
-           sizeof(outInfo->device_id.driver_uuid));
+    fillVulkanInfo(*memory->vulkanInfoOpt);
     return 0;
 }
 
@@ -760,6 +994,25 @@ int VirtioGpuResource::TransferRead(uint64_t offset, stream_renderer_box* box,
     return ret;
 }
 
+int VirtioGpuResource::ReadToLinear() {
+    if (mLinear.empty()) {
+        GFXSTREAM_ERROR("Failed to sync resource %u to linear: no attached backing.", mId);
+        return -EINVAL;
+    }
+    struct stream_renderer_box unusedBox = {};
+    int ret = 0;
+    if (mResourceType == VirtioGpuResourceType::BUFFER) {
+        ret = ReadFromBufferToLinear(0, &unusedBox);
+    } else if (mResourceType == VirtioGpuResourceType::COLOR_BUFFER) {
+        ret = ReadFromColorBufferToLinear(0, &unusedBox);
+    } else {
+        GFXSTREAM_ERROR("Failed to sync resource %u to linear: unsupported resource type %d.", mId,
+                        static_cast<int>(mResourceType));
+        return -EINVAL;
+    }
+    return ret > 0 ? -ret : ret;
+}
+
 // Corresponds to Virtio GPU "TransferToHost" commands.
 int VirtioGpuResource::TransferWrite(uint64_t offset, stream_renderer_box* box,
                                      std::optional<std::vector<struct iovec>> iovs) {
@@ -873,7 +1126,15 @@ int VirtioGpuResource::ReadFromBufferToLinear(uint64_t offset, stream_renderer_b
         return -EINVAL;
     }
 
-    FrameBuffer::getFB()->readBuffer(mCreateArgs->handle, 0, requiredSize, mLinear.data());
+    auto* fb = FrameBuffer::getFB();
+    if (!fb) {
+        GFXSTREAM_ERROR("Failed to transfer: FrameBuffer is not initialized for buffer %u.", mId);
+        return -EINVAL;
+    }
+    if (!fb->readBuffer(mCreateArgs->handle, 0, requiredSize, mLinear.data())) {
+        GFXSTREAM_ERROR("Failed to read buffer %u to linear.", mId);
+        return -EINVAL;
+    }
     return 0;
 }
 
@@ -896,7 +1157,15 @@ int VirtioGpuResource::WriteToBufferFromLinear(uint64_t offset, stream_renderer_
         return -EINVAL;
     }
 
-    FrameBuffer::getFB()->updateBuffer(mCreateArgs->handle, 0, requiredSize, mLinear.data());
+    auto* fb = FrameBuffer::getFB();
+    if (!fb) {
+        GFXSTREAM_ERROR("Failed to transfer: FrameBuffer is not initialized for buffer %u.", mId);
+        return -EINVAL;
+    }
+    if (!fb->updateBuffer(mCreateArgs->handle, 0, requiredSize, mLinear.data())) {
+        GFXSTREAM_ERROR("Failed to update buffer %u from linear.", mId);
+        return -EINVAL;
+    }
     return 0;
 }
 
@@ -935,12 +1204,17 @@ int VirtioGpuResource::ReadFromColorBufferToLinear(uint64_t offset, stream_rende
 
     // We always xfer the whole thing again from GL
     // since it's fiddly to calc / copy-out subregions
+    bool ok = false;
     if (IsYuvFormat(format)) {
-        fb->readColorBufferYUV(mCreateArgs->handle, 0, 0, mCreateArgs->width, mCreateArgs->height,
-                               mLinear.data(), mLinear.size());
+        ok = fb->readColorBufferYUV(mCreateArgs->handle, 0, 0, mCreateArgs->width,
+                                    mCreateArgs->height, mLinear.data(), mLinear.size());
     } else {
-        fb->readColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width, mCreateArgs->height,
-                            format, mLinear.data(), mLinear.size());
+        ok = fb->readColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width, mCreateArgs->height,
+                                 format, mLinear.data(), mLinear.size());
+    }
+    if (!ok) {
+        GFXSTREAM_ERROR("Failed to read ColorBuffer %u to linear.", mId);
+        return -EINVAL;
     }
 
     return 0;
@@ -973,10 +1247,19 @@ int VirtioGpuResource::WriteToColorBufferFromLinear(uint64_t offset, stream_rend
         return -EINVAL;
     }
 
+    FrameBuffer* fb = FrameBuffer::getFB();
+    if (!fb) {
+        GFXSTREAM_ERROR("Failed to transfer: FrameBuffer is not initialized.");
+        return -EINVAL;
+    }
+
     // We always xfer the whole thing again to GL
     // since it's fiddly to calc / copy-out subregions
-    FrameBuffer::getFB()->updateColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width,
-                                            mCreateArgs->height, format, mLinear.data());
+    if (!fb->updateColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width, mCreateArgs->height,
+                               format, mLinear.data(), mLinear.size())) {
+        GFXSTREAM_ERROR("Failed to update ColorBuffer %u from linear.", mId);
+        return -EINVAL;
+    }
     return 0;
 }
 
@@ -1083,14 +1366,27 @@ int VirtioGpuResource::TransferWithIov(uint64_t offset, const stream_renderer_bo
 }
 
 int VirtioGpuResource::ExportBlob(struct stream_renderer_handle* outHandle) {
-    // For non-blob COLOR_BUFFER resources (CREATE_3D path), there is no mBlobMemory
-    // set. Attempt to export the ColorBuffer's external memory.
-    if (!mBlobMemory && mResourceType == VirtioGpuResourceType::COLOR_BUFFER) {
-        auto descriptorInfoOpt = FrameBuffer::getFB()->exportColorBuffer(mId);
+    if (!outHandle) {
+        GFXSTREAM_ERROR("Failed to export blob for resource %u: null output handle.", mId);
+        return -EINVAL;
+    }
+    // For non-blob COLOR_BUFFER and BUFFER resources (CREATE_3D path), there is no mBlobMemory
+    // set. Attempt to export the ColorBuffer or Buffer's external memory.
+    if (!mBlobMemory && (mResourceType == VirtioGpuResourceType::COLOR_BUFFER ||
+                         mResourceType == VirtioGpuResourceType::BUFFER)) {
+        auto* fb = FrameBuffer::getFB();
+        if (!fb) {
+            GFXSTREAM_ERROR("Failed to export blob for resource %u: FrameBuffer not initialized.",
+                            mId);
+            return -EINVAL;
+        }
+        std::optional<BlobDescriptorInfo> descriptorInfoOpt =
+            (mResourceType == VirtioGpuResourceType::COLOR_BUFFER) ? fb->exportColorBuffer(mId)
+                                                                   : fb->exportBuffer(mId);
         if (!descriptorInfoOpt) {
             return -EINVAL;
         }
-        return fillExportHandle(outHandle, descriptorInfoOpt->descriptorInfo);
+        return fillExportHandle(mId, outHandle, descriptorInfoOpt->descriptorInfo);
     }
 
     if (!mBlobMemory) {
@@ -1114,7 +1410,7 @@ int VirtioGpuResource::ExportBlob(struct stream_renderer_handle* outHandle) {
         return 0;
     } else if (std::holds_alternative<ExternalMemoryInfo>(*mBlobMemory)) {
         auto& memory = std::get<ExternalMemoryInfo>(*mBlobMemory);
-        int ret = fillExportHandle(outHandle, memory->descriptorInfo);
+        int ret = fillExportHandle(mId, outHandle, memory->descriptorInfo);
         if (ret != 0) {
             GFXSTREAM_ERROR("failed to export blob for resource %u: failed to get raw handle.",
                             mId);

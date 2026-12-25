@@ -15,7 +15,9 @@
 */
 #include "render_thread.h"
 
+#include <algorithm>
 #include <assert.h>
+#include <chrono>
 #include <cstring>
 #include <string.h>
 #ifndef _WIN32
@@ -53,6 +55,7 @@ struct RenderThread::SnapshotObjects {
     ChannelStream* channelStream;
     RingStream* ringStream;
     ReadBuffer* readBuffer;
+    std::shared_ptr<const ProcessResources>* processResources;
 };
 
 static bool getBenchmarkEnabledFromEnv() {
@@ -251,7 +254,7 @@ void RenderThread::waitUntilOutOfSnapshotWaitLocked(AutoLock* lock) {
 bool RenderThread::isPausedForSnapshotLocked() const { return mState != SnapshotState::Empty; }
 
 bool RenderThread::doSnapshotOp(const SnapshotObjects& objects, SnapshotState expectedState,
-                                std::function<void()> op) {
+                                std::function<void()> op, std::function<void()> postResume) {
     AutoLock lock(mLock);
 
     if (mState != expectedState) {
@@ -274,30 +277,76 @@ bool RenderThread::doSnapshotOp(const SnapshotObjects& objects, SnapshotState ex
            !mFinished.load(std::memory_order_relaxed)) {
         mSnapshotSignal.wait(&lock);
     }
+    if (postResume && !mFinished.load(std::memory_order_relaxed)) {
+        // Run before clearing mInSnapshotWait so resume() / cancelPausePreSnapshot()
+        // synchronously observe the refreshed state on the owning thread.
+        lock.unlock();
+        postResume();
+        lock.lock();
+    }
     mInSnapshotWait = false;
     mSnapshotSignal.broadcast();
 
     return true;
 }
 
+std::shared_ptr<const ProcessResources> RenderThread::lookupProcessResources(
+    const RenderThreadInfo& threadInfo) const {
+    // With virtio-gpu, process resources are keyed by the context id. m_puid may
+    // have been overwritten by rcSetPuid() with an unrelated GLProcessPipe id.
+    const uint64_t processResourcesId =
+        (mContextId && mContextId != INVALID_CONTEXT_ID) ? mContextId : threadInfo.getPuid();
+    if (!processResourcesId || processResourcesId == INVALID_CONTEXT_ID) {
+        return nullptr;
+    }
+    FrameBuffer* fb = FrameBuffer::getFB();
+    return fb ? fb->getProcessResources(processResourcesId) : nullptr;
+}
+
+// Every RenderThread that survives a snapshot load passes through doSnapshotOp():
+// pre-load channels and ASG consumers are destroyed during preLoad/clear while vCPUs
+// are stopped, and surviving threads are either restored from a loadStream (StartLoading)
+// or paused in saveSnapshot() (StartSaving) in snapshot-harness tests.
+void RenderThread::refreshProcessResourcesOnOwnThread(const SnapshotObjects& objects) {
+    if (!mNeedReloadProcessResources.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    std::shared_ptr<const ProcessResources> refreshed = lookupProcessResources(*objects.threadInfo);
+    *objects.processResources = refreshed;
+    objects.threadInfo->setProcessResources(std::move(refreshed));
+}
+
 bool RenderThread::loadSnapshot(const SnapshotObjects& objects) {
     bool loadOk = false;
-    const bool ran = doSnapshotOp(objects, SnapshotState::StartLoading, [this, &objects, &loadOk] {
-        objects.readBuffer->onLoad(&*mStream);
-        if (!mStream->hasErrors() && objects.channelStream) {
-            objects.channelStream->load(&*mStream);
-        }
-        if (!mStream->hasErrors() && objects.ringStream) {
-            objects.ringStream->load(&*mStream);
-        }
-        if (!mStream->hasErrors()) {
-            objects.checksumCalc->load(&*mStream);
-        }
-        if (!mStream->hasErrors()) {
-            objects.threadInfo->onLoad(&*mStream);
-        }
-        loadOk = !mStream->hasErrors();
-    });
+    const bool ran = doSnapshotOp(
+        objects, SnapshotState::StartLoading,
+        [this, &objects, &loadOk] {
+            objects.readBuffer->onLoad(&*mStream);
+            if (!mStream->hasErrors() && objects.channelStream) {
+                objects.channelStream->load(&*mStream);
+            }
+            if (!mStream->hasErrors() && objects.ringStream) {
+                objects.ringStream->load(&*mStream);
+            }
+            if (!mStream->hasErrors()) {
+                objects.checksumCalc->load(&*mStream);
+            }
+            if (!mStream->hasErrors()) {
+                objects.threadInfo->onLoad(&*mStream);
+            }
+            loadOk = !mStream->hasErrors();
+        },
+        [this, &objects, &loadOk] {
+            if (loadOk) {
+                refreshProcessResourcesOnOwnThread(objects);
+            } else {
+                // Drop any pre-load ProcessResources attached before loadSnapshot()
+                // synchronously before resume() / cancelPausePreSnapshot() returns.
+                mNeedReloadProcessResources.store(false, std::memory_order_release);
+                *objects.processResources = nullptr;
+                objects.threadInfo->setProcessResources(nullptr);
+            }
+        });
     if (ran && !loadOk) {
         GFXSTREAM_ERROR("Failed to load snapshot stream for RenderThread @%p", this);
         setFinished();
@@ -306,21 +355,24 @@ bool RenderThread::loadSnapshot(const SnapshotObjects& objects) {
 }
 
 bool RenderThread::saveSnapshot(const SnapshotObjects& objects) {
-    return doSnapshotOp(objects, SnapshotState::StartSaving, [this, &objects] {
+    return doSnapshotOp(
+        objects, SnapshotState::StartSaving,
+        [this, &objects] {
 #if GFXSTREAM_ENABLE_HOST_GLES
-        // Make sure everything this thread submitted to the GPU has landed
-        // before FrameBuffer::onSave reads textures back from its own
-        // context; see RenderThreadInfoGl::finishBeforeSnapshot().
-        if (objects.threadInfo->m_glInfo) {
-            objects.threadInfo->m_glInfo->finishBeforeSnapshot();
-        }
+            // Make sure everything this thread submitted to the GPU has landed
+            // before FrameBuffer::onSave reads textures back from its own
+            // context; see RenderThreadInfoGl::finishBeforeSnapshot().
+            if (objects.threadInfo->m_glInfo) {
+                objects.threadInfo->m_glInfo->finishBeforeSnapshot();
+            }
 #endif
-        objects.readBuffer->onSave(&*mStream);
-        if (objects.channelStream) objects.channelStream->save(&*mStream);
-        if (objects.ringStream) objects.ringStream->save(&*mStream);
-        objects.checksumCalc->save(&*mStream);
-        objects.threadInfo->onSave(&*mStream);
-    });
+            objects.readBuffer->onSave(&*mStream);
+            if (objects.channelStream) objects.channelStream->save(&*mStream);
+            if (objects.ringStream) objects.ringStream->save(&*mStream);
+            objects.checksumCalc->save(&*mStream);
+            objects.threadInfo->onSave(&*mStream);
+        },
+        [this, &objects] { refreshProcessResourcesOnOwnThread(objects); });
 }
 
 void RenderThread::waitForFinished() {
@@ -332,6 +384,25 @@ void RenderThread::waitForFinished() {
     while (!mFinished.load(std::memory_order_relaxed)) {
         mFinishedSignal.wait(&lock);
     }
+}
+
+bool RenderThread::waitForFinishedGracefully(std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    AutoLock lock(mLock);
+    while (!mFinished.load(std::memory_order_acquire)) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return false;
+        }
+        const auto remainingUs =
+            std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
+        // Bound each timedWait slice so a wall-clock jump cannot stall the wait,
+        // and keep the slice >= 1 ms so Windows millisecond rounding does not spin.
+        const uint64_t waitSliceUs = static_cast<uint64_t>(
+            std::min<int64_t>(std::max<int64_t>(remainingUs, 1000), 100000));
+        mFinishedSignal.timedWait(&mLock, gfxstream::base::getUnixTimeUs() + waitSliceUs);
+    }
+    return true;
 }
 
 void RenderThread::sendExitSignal() {
@@ -355,7 +426,7 @@ void RenderThread::setFinished() {
     // save to snapshot while it was not even going to.
     {
         AutoLock lock(mLock);
-        mFinished.store(true, std::memory_order_relaxed);
+        mFinished.store(true, std::memory_order_release);
         if (mState != SnapshotState::Empty || mInSnapshotWait) {
             mSnapshotSignal.broadcastAndUnlock(&lock);
         }
@@ -415,19 +486,35 @@ intptr_t RenderThread::main() {
         readBuf.setNeededFreeTailSize(0);
     }
 
+    std::shared_ptr<const ProcessResources> processResources;
     const SnapshotObjects snapshotObjects = {
-        tInfo.get(), &checksumCalc, &stream, mRingStream.get(), &readBuf,
+        tInfo.get(), &checksumCalc, &stream, mRingStream.get(), &readBuf, &processResources,
     };
+    // The stream outlives this function and `processResources` doesn't, so forget it on every exit.
+    struct GuestProcessScope {
+        RingStream* stream;
+        ~GuestProcessScope() {
+            if (stream) stream->setGuestProcess(nullptr);
+        }
+    } guestProcessScope{mRingStream.get()};
+    if (mRingStream) {
+        mRingStream->setGuestProcess(&processResources);
+    }
 
     // Framebuffer initialization is asynchronous, so we need to make sure
     // it's completely initialized before running any GL commands.
-    FrameBuffer::waitUntilInitialized();
+    if (!FrameBuffer::waitUntilInitialized() || !FrameBuffer::getFB()) {
+        GFXSTREAM_ERROR("RenderThread: FrameBuffer failed to initialize; exiting.");
+        setFinished();
+        tInfo.reset();
+        waitForExitSignal();
+        return 0;
+    }
 
     if (FrameBuffer::getFB()->hasEmulationVk()) {
         tInfo->m_vkInfo.emplace();
     }
 
-    std::shared_ptr<const ProcessResources> processResources;
     if (mContextId && mContextId != INVALID_CONTEXT_ID) {
         tInfo->setPuid(mContextId);
         processResources = FrameBuffer::getFB()->getProcessResources(mContextId);
@@ -551,19 +638,13 @@ intptr_t RenderThread::main() {
                 contextName = mContextName->c_str();
             }
 
-            if (!tInfo->m_puid) {
+            if (!tInfo->m_puid && mContextId && mContextId != INVALID_CONTEXT_ID) {
                 tInfo->setPuid(mContextId);
             }
 
             if (!processResources) {
-                // With virtio-gpu, process resources are keyed by the context id. m_puid may
-                // have been overwritten by rcSetPuid() with an unrelated GLProcessPipe id.
-                const uint64_t processResourcesId =
-                    (mContextId && mContextId != INVALID_CONTEXT_ID) ? mContextId
-                                                                    : tInfo->m_puid;
-                if (processResourcesId && processResourcesId != INVALID_CONTEXT_ID) {
-                    processResources =
-                        FrameBuffer::getFB()->getProcessResources(processResourcesId);
+                if (auto lookedUp = lookupProcessResources(*tInfo)) {
+                    processResources = std::move(lookedUp);
                     tInfo->setProcessResources(processResources);
                 }
             }

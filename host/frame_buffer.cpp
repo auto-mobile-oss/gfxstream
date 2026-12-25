@@ -23,13 +23,19 @@
 #endif
 #include <time.h>
 
+#include <algorithm>
+#include <condition_variable>
+#include <future>
 #include <iomanip>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #if GFXSTREAM_ENABLE_HOST_GLES
 #include "host/gl/gles_version_detector.h"
@@ -71,6 +77,7 @@
 #include "vulkan/post_worker_vk.h"
 #include "vulkan/vk_common_operations.h"
 #include "vulkan/vk_decoder_global_state.h"
+#include "vulkan/vk_snapshot_app_filter.h"
 
 namespace gfxstream {
 namespace host {
@@ -147,13 +154,23 @@ static constexpr uint32_t kFramebufferSnapshotMagicNumber = 0xC0FFEEEE;
 
 // A condition variable needed to wait for framebuffer initialization.
 struct InitializedGlobals {
-    gfxstream::base::Lock lock;
-    gfxstream::base::ConditionVariable condVar;
+    std::mutex lock;
+    std::condition_variable condVar;
 };
 
-// |sInitialized| caches the initialized framebuffer state - this way
-// happy path doesn't need to lock the mutex.
-static std::atomic<bool> sInitialized{false};
+enum class FrameBufferInitState : int {
+    kPending = 0,
+    kInitialized = 1,
+    kFailed = 2,
+};
+
+// |sInitState| caches the framebuffer initialization state - this way
+// the happy path doesn't need to lock the mutex.
+static std::atomic<FrameBufferInitState> sInitState{FrameBufferInitState::kPending};
+
+static bool isFrameBufferInitialized() {
+    return sInitState.load(std::memory_order_acquire) == FrameBufferInitState::kInitialized;
+}
 
 static InitializedGlobals* sGlobals() {
     static InitializedGlobals* g = new InitializedGlobals;
@@ -419,6 +436,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     void closeColorBuffer(HandleType p_colorbuffer);
 
+    void destroyColorBuffer(HandleType p_colorbuffer);
+
     void closeBuffer(HandleType p_colorbuffer);
 
     bool importBuffer(HandleType handle, const struct stream_renderer_handle* importHandle,
@@ -435,24 +454,26 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     bool waitForAllPendingCleanups(
         std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
-    void readBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* bytes);
+    bool readBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* bytes);
 
-    void readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
+    bool readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
                          GfxstreamFormat pixelsFormat, void* pixels,
                          uint64_t outPixelsSize = std::numeric_limits<uint64_t>::max());
     void readColorBufferDeprecated(HandleType p_colorbuffer, int x, int y, int width, int height,
                                    GLenum format, GLenum type, void* pixels,
                                    uint64_t outPixelsSize = std::numeric_limits<uint64_t>::max());
 
-    void readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width, int height,
+    bool readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width, int height,
                             void* pixels, uint32_t outPixelsSize);
 
     bool updateBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* pixels);
 
     bool updateColorBuffer(HandleType colorbuffer, int x, int y, int width, int height,
-                           GfxstreamFormat pixelsFormat, void* pixels);
+                           GfxstreamFormat pixelsFormat, void* pixels,
+                           std::optional<size_t> pixelsSize = std::nullopt);
     bool updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width, int height,
-                                     GLenum format, GLenum type, void* pixels);
+                                     GLenum format, GLenum type, void* pixels,
+                                     std::optional<size_t> pixelsSize = std::nullopt);
     bool updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width, int height,
                                      GLenum format, FrameworkFormat frameworkFormat, void* pixels);
 
@@ -460,8 +481,14 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     void postWithCallback(HandleType p_colorbuffer, Post::CompletionCallback callback,
                           bool needLockAndBind = true);
-    bool hasGuestPostedAFrame() { return m_guestPostedAFrameTime.has_value(); }
-    void resetGuestPostedAFrame() { m_guestPostedAFrameTime = std::nullopt; }
+    bool hasGuestPostedAFrame() {
+        std::lock_guard<std::mutex> lock(m_guestPostedAFrameLock);
+        return m_guestPostedAFrameTime.has_value();
+    }
+    void resetGuestPostedAFrame() {
+        std::lock_guard<std::mutex> lock(m_guestPostedAFrameLock);
+        m_guestPostedAFrameTime = std::nullopt;
+    }
 
     void doPostCallback(void* pixels, uint32_t displayId);
 
@@ -516,11 +543,15 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     void createTrivialContext(HandleType shared, HandleType* contextOut,
                               HandleType* surfOut) NO_THREAD_SAFETY_ANALYSIS;
 
-    void setShuttingDown() {
-        m_shuttingDown = true;
+    void setVkShuttingDown() {
         if (m_emulationVk) {
             m_emulationVk->setShuttingDown();
         }
+    }
+    void setShuttingDown() {
+        m_shuttingDown.store(true, std::memory_order_release);
+        FrameBuffer::signalInitializationFailed();
+        setVkShuttingDown();
     }
     bool isShuttingDown() const { return m_shuttingDown; }
     bool compose(uint32_t bufferSize, void* buffer, bool post = true);
@@ -647,6 +678,12 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     std::optional<BlobDescriptorInfo> exportColorBuffer(HandleType colorBufferHandle);
     std::optional<BlobDescriptorInfo> exportBuffer(HandleType bufferHandle);
+    std::optional<VulkanInfo> getColorBufferVulkanInfo(HandleType colorBufferHandle);
+    std::optional<VulkanInfo> getBufferVulkanInfo(HandleType bufferHandle);
+    std::optional<bool> isColorBufferLinearTiling(HandleType colorBufferHandle);
+    std::optional<uint64_t> getVulkanAllocationSize(HandleType handle, bool isColorBuffer);
+    void setMissingResourceCallback(FrameBuffer::MissingResourceCallback cb, void* userData);
+    bool tryImportMissingResource(HandleType handle);
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     // Retrieves the color buffer handle associated with |p_surface|.
@@ -740,6 +777,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     bool isFastBlitSupported() const;
     void disableFastBlitForTesting();
+    void decColorBufferRefCountNoDestroyForTesting(HandleType p_colorbuffer,
+                                                   uint64_t backdateUs = 0);
 
     // Create an eglImage and return its handle.  Reference:
     // https://www.khronos.org/registry/egl/extensions/KHR/EGL_KHR_image_base.txt
@@ -842,7 +881,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
          bool useSubWindow);
 
     bool removeSubWindow_locked();
-    void cleanupGuestProcess(uint64_t puid, const GuestProcessResources* guestProcessResources);
+    void cleanupGuestProcess(uint64_t puid, std::shared_ptr<GuestProcessResources> processResources,
+                             uint32_t attempt = 0);
     // Returns the set of ColorBuffers destroyed (for further cleanup)
     std::vector<HandleType> cleanupProcGLObjects_locked(uint64_t puid, bool forced = false);
 
@@ -866,15 +906,54 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     std::optional<uint32_t> resolveColorBufferDisplayId(HandleType colorBufferHandle) const;
     bool shouldPostColorBufferToMainDisplay(std::optional<uint32_t> displayId) const;
+    void recordLastPostedColorBufferLocked(HandleType colorBufferHandle,
+                                           std::optional<uint32_t> displayId);
+    void recordHeadlessComposeLocked(const void* buffer);
+    void enqueueComposeCmdLocked(int composeVersion, uint32_t bufferSize, const void* buffer,
+                                 Post::CompletionCallback callback);
+#ifndef CONFIG_AEMU
+    struct PendingHeadlessCompose {
+        int composeVersion = 0;
+        HandleType targetHandle = 0;
+        std::vector<char> composeBuffer;
+        // Handles in m_colorbuffers whose refcount was incremented (and marked
+        // opened) while deferred so PostWorker::composeImpl() resolves the
+        // exact target and layer buffers even if the guest closes them before
+        // the deferred compose is flushed.
+        std::vector<HandleType> pinnedHandles;
+    };
+    bool hasHostConsumerForDisplayLocked(uint32_t displayId) const;
+    bool tryDeferHeadlessComposeLocked(uint32_t version, HandleType targetHandle,
+                                       uint32_t numLayers, const ComposeLayer* layers,
+                                       uint32_t bufferSize, const void* buffer,
+                                       std::optional<uint32_t> resolvedDisplayId);
+    void releasePendingComposeLocked(PendingHeadlessCompose& pending);
+    void erasePendingHeadlessComposeLocked(uint32_t displayId);
+    void clearAllPendingHeadlessComposesLocked();
+    void drainAndEnqueuePendingHeadlessComposesLocked(bool onlyWithConsumer,
+                                                      std::vector<PendingHeadlessCompose>* drained,
+                                                      std::vector<std::future<void>>* futures);
+    void flushPendingHeadlessComposesLocked(std::optional<AutoLock>& lock, bool onlyWithConsumer,
+                                            std::vector<PendingHeadlessCompose>* drained);
+#endif
     PostResult postImpl(HandleType p_colorbuffer, Post::CompletionCallback callback,
                         bool needLockAndBind = true, bool repaint = false,
                         std::optional<uint32_t> postedDisplayId = std::nullopt);
+    PostResult postImplWithLockMode(HandleType p_colorbuffer, Post::CompletionCallback callback,
+                                    bool needLock, bool needBind, bool repaint,
+                                    std::optional<uint32_t> postedDisplayId, bool postToSubWin);
     PostResult postImplSync(HandleType p_colorbuffer, bool needLockAndBind = true,
                             bool repaint = false,
                             std::optional<uint32_t> postedDisplayId = std::nullopt);
-    void setGuestPostedAFrame() {
-        m_guestPostedAFrameTime = std::chrono::steady_clock::now();
-        m_framebuffer->fireEvent({FrameBufferChange::FrameReady, mFrameNumber++});
+    void setGuestPostedAFrame() { setGuestPostedAFrameAt(std::chrono::steady_clock::now()); }
+    void setGuestPostedAFrameAt(std::chrono::steady_clock::time_point nowTime) {
+        uint64_t frameNumber = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_guestPostedAFrameLock);
+            m_guestPostedAFrameTime = nowTime;
+            frameNumber = mFrameNumber++;
+        }
+        m_framebuffer->fireEvent({FrameBufferChange::FrameReady, frameNumber});
     }
     bool createColorBufferWithResourceHandleLocked(int p_width, int p_height,
                                                    GfxstreamFormat format, HandleType handle,
@@ -886,6 +965,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     void recomputeLayout();
     void setDisplayPoseInSkinUI(int totalHeight);
     void sweepColorBuffersLocked();
+    bool drainPendingWorkBeforeSnapshot(const char* operation);
 
     std::future<void> blockPostWorker(std::future<void> continueSignal);
 
@@ -911,7 +991,10 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     gfxstream::base::Lock m_lock;
     gfxstream::base::Lock m_colorBufferMapLock ACQUIRED_AFTER(m_lock);
-    uint64_t mFrameNumber = 0;
+    // Guards m_guestPostedAFrameTime and mFrameNumber. Leaf lock: never acquire
+    // other locks or fire events while held.
+    std::mutex m_guestPostedAFrameLock;
+    uint64_t mFrameNumber GUARDED_BY(m_guestPostedAFrameLock) = 0;
     FBNativeWindowType m_nativeWindow = 0;
 
     std::unordered_map<HandleType, ReferenceCountedColorBuffer> m_colorbuffers;
@@ -936,6 +1019,16 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
 
     EGLNativeWindowType m_subWin = {};
     HandleType m_lastPostedColorBuffer = 0;
+    std::optional<uint32_t> m_lastPostedDisplayId;
+    HandleType m_lastPrimaryColorBuffer = 0;
+    HandleType m_lastExternalFoldableColorBuffer = 0;
+    bool m_usesPostCallback = false;
+#ifndef CONFIG_AEMU
+    // Latest deferred main-display compose per display ID (0, or
+    // kExternalFoldableDisplayId on Pixel Fold) while no host consumer is
+    // attached for that display. Guarded by m_lock.
+    std::map<uint32_t, PendingHeadlessCompose> m_pendingHeadlessCompose;
+#endif
     float m_zRot = 0;
     float m_px = 0;
     float m_py = 0;
@@ -957,7 +1050,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
         uint32_t height;
     };
     gfxstream::base::WorkerProcessingResult sendReadbackWorkerCmd(const Readback& readback);
-    std::optional<std::chrono::steady_clock::time_point> m_guestPostedAFrameTime;
+    std::optional<std::chrono::steady_clock::time_point> m_guestPostedAFrameTime
+        GUARDED_BY(m_guestPostedAFrameLock);
 
     struct onPost {
         Renderer::OnPostCallback cb;
@@ -973,12 +1067,16 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
         // True once the first frame was read back; the first frame is always
         // read back synchronously so static screens deliver immediately.
         bool readbackPrimed = false;
+        // True once at least one frame has been delivered to this callback
+        // entry since registration (or the last mode resize).
+        bool delivered = false;
         // Rate-limits the size-mismatch warning to once per callback entry.
         bool warnedSizeMismatch = false;
 
         void imageChanged() {
             hasUnflushedFrame = false;
             readbackPrimed = false;
+            delivered = false;
             warnedSizeMismatch = false;
         }
     };
@@ -1030,17 +1128,19 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
         ProcessCleanupThread()
             : mCleanupWorker(
                   []() { GFXSTREAM_TRACE_NAME_THREAD("Gfxstream Process Cleanup Worker"); },
-                  [](Cmd cmd) {
+                  [this](Cmd cmd) {
                       using gfxstream::base::WorkerProcessingResult;
                       struct {
+                          ProcessCleanupThread* self;
                           WorkerProcessingResult operator()(GenericCleanup work) {
                               work();
+                              self->onCleanupFinished();
                               return WorkerProcessingResult::Continue;
                           }
                           WorkerProcessingResult operator()(Exit) {
                               return WorkerProcessingResult::Stop;
                           }
-                      } visitor;
+                      } visitor{this};
                       return std::visit(visitor, std::move(cmd));
                   }) {
             mCleanupWorker.start();
@@ -1049,17 +1149,43 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
         ~ProcessCleanupThread() { stop(); }
 
         void enqueueCleanup(GenericCleanup command) {
+            std::lock_guard<std::mutex> lock(mPendingMutex);
+            if (mStopping) {
+                return;
+            }
+            ++mPendingCleanups;
             mCleanupWorker.enqueue(std::move(command));
         }
 
         void stop() {
-            mCleanupWorker.enqueue(Exit{});
+            {
+                std::lock_guard<std::mutex> lock(mPendingMutex);
+                if (!mStopping) {
+                    mStopping = true;
+                    mCleanupWorker.enqueue(Exit{});
+                }
+            }
             mCleanupWorker.join();
+            {
+                std::lock_guard<std::mutex> lock(mPendingMutex);
+                mPendingCleanups = 0;
+                mStopped = true;
+            }
+            mPendingCv.notify_all();
         }
 
         bool waitForCleanup(
             std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
-            return mCleanupWorker.waitQueuedItems(timeout);
+            std::unique_lock<std::mutex> lock(mPendingMutex);
+            auto drained = [this]() {
+                gfxstream::base::ScopedLockAssertion lockAssertion(mPendingMutex);
+                return mPendingCleanups == 0 || mStopped;
+            };
+            if (timeout.has_value()) {
+                return mPendingCv.wait_for(lock, *timeout, drained);
+            }
+            mPendingCv.wait(lock, drained);
+            return true;
         }
 
        private:
@@ -1067,6 +1193,24 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
         using Cmd = std::variant<GenericCleanup, Exit>;
         DISALLOW_COPY_AND_ASSIGN(ProcessCleanupThread);
 
+        void onCleanupFinished() {
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> lock(mPendingMutex);
+                if (mPendingCleanups > 0 && --mPendingCleanups == 0) {
+                    notify = true;
+                }
+            }
+            if (notify) {
+                mPendingCv.notify_all();
+            }
+        }
+
+        std::mutex mPendingMutex;
+        std::condition_variable mPendingCv;
+        size_t mPendingCleanups GUARDED_BY(mPendingMutex) = 0;
+        bool mStopping GUARDED_BY(mPendingMutex) = false;
+        bool mStopped GUARDED_BY(mPendingMutex) = false;
         gfxstream::base::WorkerThread<Cmd> mCleanupWorker;
     };
     ProcessCleanupThread m_processCleanupThread;
@@ -1097,7 +1241,7 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
     bool m_vulkanEnabled = false;
     // Whether the guest manages ColorBuffer lifetime
     // so we don't need refcounting on the host side.
-    bool m_guestManagedColorBufferLifetime = false;
+    std::atomic<bool> m_guestManagedColorBufferLifetime{false};
 
     gfxstream::base::MessageChannel<HandleType, 1024> mOutstandingColorBufferDestroys;
 
@@ -1617,6 +1761,7 @@ FrameBuffer::Impl::Impl(FrameBuffer* framebuffer, int p_width, int p_height,
 }
 
 FrameBuffer::Impl::~Impl() {
+    m_shuttingDown = true;
     m_processCleanupThread.stop();
 
     AutoLock fbLock(m_lock);
@@ -1657,6 +1802,9 @@ FrameBuffer::Impl::~Impl() {
 
     SyncThread::destroy();
 
+#ifndef CONFIG_AEMU
+    clearAllPendingHeadlessComposesLocked();
+#endif
     sweepColorBuffersLocked();
 
     m_buffers.clear();
@@ -1818,6 +1966,12 @@ std::future<void> FrameBuffer::Impl::sendPostWorkerCmd(Post post) {
 void FrameBuffer::Impl::setPostCallback(Renderer::OnPostCallback onPost, void* onPostContext,
                                         uint32_t displayId, bool useBgraReadback) {
     AutoLock lock(m_lock);
+    // Latch that this embedder uses post callbacks (even when opting in via a
+    // deferred nullptr registration) so headless compose() may defer the latest
+    // main-display frame. Callers that never call setPostCallback() (virtio-gpu /
+    // stream_renderer) get every frame composed, as they read the last one back
+    // with no repost() to flush it first.
+    m_usesPostCallback = true;
     if (onPost) {
         uint32_t w, h;
         if (!get_gfxstream_multi_display_operations().get_display_info(
@@ -1922,7 +2076,7 @@ bool FrameBuffer::Impl::setupSubWindow(FBNativeWindowType p_window, int wx, int 
         shouldCreateSubWindow || shouldMoveSubWindow || m_zRot != zRot || m_dpr != dpr ||
         m_windowContentFullWidth != fbw || m_windowContentFullHeight != fbh;
     if (!shouldCreateSubWindow && !shouldMoveSubWindow && !redrawSubwindow) {
-        assert(sInitialized.load(std::memory_order_relaxed));
+        assert(isFrameBufferInitialized());
         GFXSTREAM_DEBUG("Exit setupSubWindow (nothing to do)");
         return true;
     }
@@ -2034,6 +2188,32 @@ bool FrameBuffer::Impl::setupSubWindow(FBNativeWindowType p_window, int wx, int 
         // later, e.g. the viewport command or the post command issued later.
         postWorkerContinueSignal.reset();
 
+#ifndef CONFIG_AEMU
+        std::vector<PendingHeadlessCompose> drainedPending;
+        if (success && redrawSubwindow && !m_pendingHeadlessCompose.empty()) {
+            // Flush deferred headless composes before posting the last frame
+            // onto the newly attached subwindow (and any m_onPost callbacks).
+            // Enqueue under m_lock so m_postThread's FIFO order places them
+            // ahead of any concurrent guest compose, then drop m_lock while
+            // waiting for completion.
+            std::vector<std::future<void>> composeFutures;
+            drainAndEnqueuePendingHeadlessComposesLocked(
+                /*onlyWithConsumer=*/false, &drainedPending, &composeFutures);
+            mutex.unlock();
+            for (std::future<void>& future : composeFutures) {
+                future.wait();
+            }
+            mutex.lock();
+            if (!m_subWin) {
+                GFXSTREAM_WARNING(
+                    "setupSubWindow: subwindow was removed while flushing %zu deferred headless "
+                    "compose(s)",
+                    drainedPending.size());
+                success = false;
+            }
+        }
+#endif
+
         if (success && redrawSubwindow) {
             // Subwin creation or movement was successful,
             // update viewport and z rotation and draw
@@ -2068,6 +2248,11 @@ bool FrameBuffer::Impl::setupSubWindow(FBNativeWindowType p_window, int wx, int 
             m_windowContentFullWidth = fbw;
             m_windowContentFullHeight = fbh;
         }
+#ifndef CONFIG_AEMU
+        for (PendingHeadlessCompose& pending : drainedPending) {
+            releasePendingComposeLocked(pending);
+        }
+#endif
     }
 
     mutex.unlock();
@@ -2076,9 +2261,11 @@ bool FrameBuffer::Impl::setupSubWindow(FBNativeWindowType p_window, int wx, int 
     // even aborted run; if we don't mark the framebuffer as initialized here
     // its users will hang forever; if we do mark it, they will crash - which
     // is a better outcome (crash report == bug fixed).
-    AutoLock lock(sGlobals()->lock);
-    sInitialized.store(true, std::memory_order_relaxed);
-    sGlobals()->condVar.broadcastAndUnlock(&lock);
+    {
+        std::lock_guard<std::mutex> lock(sGlobals()->lock);
+        sInitState.store(FrameBufferInitState::kInitialized, std::memory_order_release);
+    }
+    sGlobals()->condVar.notify_all();
 
     GFXSTREAM_DEBUG("Exit setupSubWindow (successful setup)");
     return success;
@@ -2090,9 +2277,14 @@ bool FrameBuffer::Impl::removeSubWindow() {
         return false;
     }
 
-    AutoLock lock(sGlobals()->lock);
-    sInitialized.store(false, std::memory_order_relaxed);
-    sGlobals()->condVar.broadcastAndUnlock(&lock);
+    {
+        std::lock_guard<std::mutex> lock(sGlobals()->lock);
+        const FrameBufferInitState nextState = m_shuttingDown.load(std::memory_order_acquire)
+                                                   ? FrameBufferInitState::kFailed
+                                                   : FrameBufferInitState::kPending;
+        sInitState.store(nextState, std::memory_order_release);
+    }
+    sGlobals()->condVar.notify_all();
 
     std::unique_ptr<ScopedPromise> postWorkerContinueSignal;
     std::future<void> postWorkerContinueSignalFuture;
@@ -2356,6 +2548,33 @@ void FrameBuffer::Impl::closeColorBuffer(HandleType p_colorbuffer) {
     }
 }
 
+void FrameBuffer::Impl::destroyColorBuffer(HandleType p_colorbuffer) {
+    AutoLock mutex(m_lock);
+    if (m_refCountPipeEnabled) {
+        decColorBufferRefCountLocked(p_colorbuffer);
+        return;
+    }
+    for (auto procIt = m_procOwnedColorBuffers.begin(); procIt != m_procOwnedColorBuffers.end();) {
+        procIt->second.erase(p_colorbuffer);
+        if (procIt->second.empty()) {
+            procIt = m_procOwnedColorBuffers.erase(procIt);
+        } else {
+            ++procIt;
+        }
+    }
+    {
+        AutoLock colorBufferMapLock(m_colorBufferMapLock);
+        auto c = m_colorbuffers.find(p_colorbuffer);
+        if (c != m_colorbuffers.end()) {
+            if (c->second.closedTs != 0) {
+                eraseDelayedCloseColorBufferLocked(c->first, c->second.closedTs);
+            }
+            m_colorbuffers.erase(c);
+        }
+    }
+    performDelayedColorBufferCloseLocked(false);
+}
+
 void FrameBuffer::Impl::closeBuffer(HandleType p_buffer) {
     AutoLock mutex(m_lock);
 
@@ -2481,21 +2700,26 @@ void FrameBuffer::Impl::performDelayedColorBufferCloseLocked(bool forced) {
     static constexpr uint64_t kColorBufferClosingDelayUs = 1000000LL;
 
     const auto now = gfxstream::base::getUnixTimeUs();
-    auto it = m_colorBufferDelayedCloseList.begin();
-    while (it != m_colorBufferDelayedCloseList.end() &&
-           (forced ||
-           it->ts + kColorBufferClosingDelayUs <= now)) {
-        if (it->cbHandle != 0) {
-            AutoLock colorBufferMapLock(m_colorBufferMapLock);
-            const auto& cb = m_colorbuffers.find(it->cbHandle);
-            if (cb != m_colorbuffers.end()) {
-                m_colorbuffers.erase(cb);
+    std::vector<ColorBufferPtr> toDestroy;
+    {
+        AutoLock colorBufferMapLock(m_colorBufferMapLock);
+        auto it = m_colorBufferDelayedCloseList.begin();
+        for (; it != m_colorBufferDelayedCloseList.end() &&
+               (forced || it->ts + kColorBufferClosingDelayUs <= now);
+             ++it) {
+            if (it->cbHandle == 0) {
+                continue;
             }
+            const auto cb = m_colorbuffers.find(it->cbHandle);
+            if (cb == m_colorbuffers.end() || cb->second.refcount != 0 ||
+                cb->second.closedTs != it->ts) {
+                continue;
+            }
+            toDestroy.push_back(std::move(cb->second.cb));
+            m_colorbuffers.erase(cb);
         }
-        ++it;
+        m_colorBufferDelayedCloseList.erase(m_colorBufferDelayedCloseList.begin(), it);
     }
-    m_colorBufferDelayedCloseList.erase(
-                m_colorBufferDelayedCloseList.begin(), it);
 }
 
 void FrameBuffer::Impl::eraseDelayedCloseColorBufferLocked(HandleType cb, uint64_t ts) {
@@ -2549,8 +2773,8 @@ void FrameBuffer::Impl::signalGuestProcessDead(uint64_t puid) {
         processResources->setGuestProcessDead(true);
     }
 
-    enqueueAsyncCleanup([this, puid, processResources = std::move(processResources)]() {
-        this->cleanupGuestProcess(puid, processResources.get());
+    enqueueAsyncCleanup([this, puid, processResources = std::move(processResources)]() mutable {
+        this->cleanupGuestProcess(puid, std::move(processResources), /*attempt=*/0);
     });
 }
 
@@ -2564,23 +2788,54 @@ bool FrameBuffer::Impl::waitForAllPendingCleanups(
 }
 
 void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
-                                            const GuestProcessResources* guestProcessResources) {
-    bool renderThreadWithThisPuidExists = false;
+                                            std::shared_ptr<GuestProcessResources> processResources,
+                                            uint32_t attempt) {
+    static constexpr auto kWaitSlice = std::chrono::seconds(2);
+    static constexpr uint32_t kMaxRetries = 10;
+    static constexpr uint64_t kPollIntervalUs = 10000;
 
-    do {
-        renderThreadWithThisPuidExists = false;
+    const GuestProcessResources* guestProcessResources = processResources.get();
+    const auto hasRenderThreadForProcess = [puid, guestProcessResources]() {
+        bool exists = false;
         RenderThreadInfo::forAllRenderThreadInfos(
-            [puid, guestProcessResources, &renderThreadWithThisPuidExists](RenderThreadInfo* i) {
+            [puid, guestProcessResources, &exists](RenderThreadInfo* i) {
                 if ((guestProcessResources && i->m_processResources)
                         ? (i->m_processResources.get() == guestProcessResources)
                         : (i->m_puid == puid)) {
-                    renderThreadWithThisPuidExists = true;
+                    exists = true;
                 }
             });
-        if (renderThreadWithThisPuidExists && !m_shuttingDown) {
-            gfxstream::base::sleepUs(10000);
+        return exists;
+    };
+
+    const auto deadline = std::chrono::steady_clock::now() + kWaitSlice;
+    bool renderThreadWithThisPuidExists = hasRenderThreadForProcess();
+    while (renderThreadWithThisPuidExists && !m_shuttingDown &&
+           std::chrono::steady_clock::now() < deadline) {
+        gfxstream::base::sleepUs(kPollIntervalUs);
+        renderThreadWithThisPuidExists = hasRenderThreadForProcess();
+    }
+
+    if (renderThreadWithThisPuidExists && !m_shuttingDown) {
+        if (attempt < kMaxRetries) {
+            GFXSTREAM_ERROR(
+                "cleanupGuestProcess: RenderThread for puid %" PRIu64
+                " still alive after attempt %u/%u; requeuing cleanup so other processes are not "
+                "blocked.",
+                puid, attempt + 1, kMaxRetries + 1);
+            enqueueAsyncCleanup([this, puid, processResources = std::move(processResources),
+                                 nextAttempt = attempt + 1]() mutable {
+                this->cleanupGuestProcess(puid, std::move(processResources), nextAttempt);
+            });
+        } else {
+            GFXSTREAM_ERROR(
+                "cleanupGuestProcess: RenderThread for puid %" PRIu64
+                " still alive after %u attempts; abandoning cleanup to prevent permanent worker "
+                "wedge or use-after-free.",
+                puid, kMaxRetries + 1);
         }
-    } while (renderThreadWithThisPuidExists && !m_shuttingDown);
+        return;
+    }
 
     AutoLock mutex(m_lock);
 
@@ -2619,7 +2874,7 @@ std::vector<HandleType> FrameBuffer::Impl::cleanupProcGLObjects_locked(uint64_t 
             auto colorBuffers = m_emulationGl->cleanupProcGLObjects(puid);
             bind.reset();
             for (auto cb : colorBuffers) {
-                if (!m_guestManagedColorBufferLifetime) {
+                if (!m_guestManagedColorBufferLifetime.load(std::memory_order_acquire)) {
                     if (m_refCountPipeEnabled) {
                         if (decColorBufferRefCountLocked(cb)) {
                             colorBuffersToCleanup.push_back(cb);
@@ -2639,7 +2894,7 @@ std::vector<HandleType> FrameBuffer::Impl::cleanupProcGLObjects_locked(uint64_t 
         // the guest process, to give the correct reference count.
         // (Note that a color buffer can be shared across guest processes.)
         {
-            if (!m_guestManagedColorBufferLifetime) {
+            if (!m_guestManagedColorBufferLifetime.load(std::memory_order_acquire)) {
                 auto procIte = m_procOwnedColorBuffers.find(puid);
                 if (procIte != m_procOwnedColorBuffers.end()) {
                     for (auto cb : procIte->second) {
@@ -2662,19 +2917,19 @@ void FrameBuffer::Impl::markOpened(ReferenceCountedColorBuffer* cbRef) {
     cbRef->closedTs = 0;
 }
 
-void FrameBuffer::Impl::readBuffer(HandleType handle, uint64_t offset, uint64_t size, void* bytes) {
+bool FrameBuffer::Impl::readBuffer(HandleType handle, uint64_t offset, uint64_t size, void* bytes) {
     AutoLock mutex(m_lock);
 
     BufferPtr buffer = findBuffer(handle);
     if (!buffer) {
         GFXSTREAM_ERROR("Failed to read buffer: buffer %d not found.", handle);
-        return;
+        return false;
     }
 
-    buffer->readToBytes(offset, size, bytes);
+    return buffer->readToBytes(offset, size, bytes);
 }
 
-void FrameBuffer::Impl::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width,
+bool FrameBuffer::Impl::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width,
                                         int height, GfxstreamFormat pixelsFormat, void* outPixels,
                                         uint64_t outPixelsSize) {
     GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DEFAULT_CATEGORY, "FrameBuffer::Impl::readColorBuffer()",
@@ -2685,10 +2940,10 @@ void FrameBuffer::Impl::readColorBuffer(HandleType p_colorbuffer, int x, int y, 
     IColorBufferRef colorBuffer = findColorBuffer(p_colorbuffer);
     if (!colorBuffer) {
         // bad colorbuffer handle
-        return;
+        return false;
     }
 
-    colorBuffer->readToBytes(x, y, width, height, pixelsFormat, outPixels, outPixelsSize);
+    return colorBuffer->readToBytes(x, y, width, height, pixelsFormat, outPixels, outPixelsSize);
 }
 
 void FrameBuffer::Impl::readColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
@@ -2706,17 +2961,17 @@ void FrameBuffer::Impl::readColorBufferDeprecated(HandleType colorbuffer, int x,
     readColorBuffer(colorbuffer, x, y, width, height, format, pixels, pixelsSize);
 }
 
-void FrameBuffer::Impl::readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width,
+bool FrameBuffer::Impl::readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width,
                                            int height, void* outPixels, uint32_t outPixelsSize) {
     AutoLock mutex(m_lock);
 
     auto colorBuffer = findColorBuffer(p_colorbuffer);
     if (!colorBuffer) {
         // bad colorbuffer handle
-        return;
+        return false;
     }
 
-    colorBuffer->readYuvToBytes(x, y, width, height, outPixels, outPixelsSize);
+    return colorBuffer->readYuvToBytes(x, y, width, height, outPixels, outPixelsSize);
 }
 
 bool FrameBuffer::Impl::updateBuffer(HandleType p_buffer, uint64_t offset, uint64_t size,
@@ -2733,7 +2988,8 @@ bool FrameBuffer::Impl::updateBuffer(HandleType p_buffer, uint64_t offset, uint6
 }
 
 bool FrameBuffer::Impl::updateColorBuffer(HandleType p_colorbuffer, int x, int y, int width,
-                                          int height, GfxstreamFormat pixelsFormat, void* pixels) {
+                                          int height, GfxstreamFormat pixelsFormat, void* pixels,
+                                          std::optional<size_t> pixelsSize) {
     GFXSTREAM_TRACE_EVENT(GFXSTREAM_TRACE_DEFAULT_CATEGORY,
                           "FrameBuffer::Impl::updateColorBuffer()", "ColorBuffer", p_colorbuffer);
 
@@ -2749,13 +3005,16 @@ bool FrameBuffer::Impl::updateColorBuffer(HandleType p_colorbuffer, int x, int y
         return false;
     }
 
-    return colorBuffer->updateFromBytes(x, y, width, height, pixelsFormat, pixels);
+    return pixelsSize.has_value()
+               ? colorBuffer->updateFromBytes(x, y, width, height, pixelsFormat, pixels,
+                                              *pixelsSize, nullptr)
+               : colorBuffer->updateFromBytes(x, y, width, height, pixelsFormat, pixels);
 }
 
 bool FrameBuffer::Impl::updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
                                                     int height, GLenum pixelsFormat,
-                                                    GLenum pixelsType,
-                                                    void* pixels) {
+                                                    GLenum pixelsType, void* pixels,
+                                                    std::optional<size_t> pixelsSize) {
     auto formatOpt = GetGfxstreamFormat(m_features, pixelsFormat, pixelsType);
     if (!formatOpt) {
         GFXSTREAM_ERROR("Unsupported gl-format:%d gl-type:%d",
@@ -2763,7 +3022,7 @@ bool FrameBuffer::Impl::updateColorBufferDeprecated(HandleType colorbuffer, int 
         return false;
     }
     auto format = *formatOpt;
-    return updateColorBuffer(colorbuffer, x, y, width, height, format, pixels);
+    return updateColorBuffer(colorbuffer, x, y, width, height, format, pixels, pixelsSize);
 }
 
 bool FrameBuffer::Impl::updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
@@ -2844,10 +3103,29 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImplSync(
     return posted;
 }
 
+void FrameBuffer::Impl::recordLastPostedColorBufferLocked(HandleType colorBufferHandle,
+                                                          std::optional<uint32_t> displayId) {
+    m_lastPostedColorBuffer = colorBufferHandle;
+    m_lastPostedDisplayId = displayId;
+    if (displayId.has_value() && *displayId == kExternalFoldableDisplayId) {
+        m_lastExternalFoldableColorBuffer = colorBufferHandle;
+    } else {
+        m_lastPrimaryColorBuffer = colorBufferHandle;
+    }
+}
+
 FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuffer,
                                                           Post::CompletionCallback callback,
                                                           bool needLockAndBind, bool repaint,
                                                           std::optional<uint32_t> postedDisplayId) {
+    return postImplWithLockMode(p_colorbuffer, std::move(callback), needLockAndBind,
+                                needLockAndBind, repaint, postedDisplayId,
+                                /*postToSubWin=*/true);
+}
+
+FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImplWithLockMode(
+    HandleType p_colorbuffer, Post::CompletionCallback callback, bool needLock, bool needBind,
+    bool repaint, std::optional<uint32_t> postedDisplayId, bool postToSubWin) {
     ColorBufferPtr colorBuffer = nullptr;
     {
         AutoLock colorBufferMapLock(m_colorBufferMapLock);
@@ -2875,23 +3153,29 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuff
     }
 
     std::optional<AutoLock> lock;
+    if (needLock) {
+        lock.emplace(m_lock);
+    }
+    if (!repaint) {
+#ifndef CONFIG_AEMU
+        // Release any superseded deferred compose before binding the GL context so
+        // decColorBufferRefCountLocked() acquires m_colorBufferMapLock before the
+        // GL context mutex (matching createColorBuffer()'s canonical lock order).
+        erasePendingHeadlessComposeLocked(effectiveDisplayId.value_or(0));
+#endif
+        recordLastPostedColorBufferLocked(p_colorbuffer, effectiveDisplayId);
+    }
 #if GFXSTREAM_ENABLE_HOST_GLES
     std::optional<RecursiveScopedContextBind> bind;
-#endif
-    if (needLockAndBind) {
-        lock.emplace(m_lock);
-#if GFXSTREAM_ENABLE_HOST_GLES
-        if (m_emulationGl) {
-            bind.emplace(getPbufferSurfaceContextHelper());
-        }
-#endif
+    if (needBind && m_emulationGl) {
+        bind.emplace(getPbufferSurfaceContextHelper());
     }
+#endif
     AsyncResult ret = AsyncResult::FAIL_AND_CALLBACK_NOT_SCHEDULED;
 
-    m_lastPostedColorBuffer = p_colorbuffer;
-
     colorBuffer->touch();
-    if (m_subWin) {
+    const bool shouldPostToSubWin = m_subWin && postToSubWin;
+    if (shouldPostToSubWin) {
         Post postCmd;
         postCmd.cmd = PostCmd::Post;
         postCmd.cb = colorBuffer.get();
@@ -2901,8 +3185,9 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuff
         sendPostWorkerCmd(std::move(postCmd));
         ret = AsyncResult::OK_AND_CALLBACK_SCHEDULED;
     } else {
-        // If there is no sub-window, don't display anything, the client will
-        // rely on m_onPost to get the pixels instead.
+        // If there is no sub-window (or this repost target only primes an
+        // older display's post callback), don't display anything; the client
+        // relies on m_onPost to get the pixels instead.
         ret = AsyncResult::OK_AND_CALLBACK_NOT_SCHEDULED;
     }
 
@@ -2936,7 +3221,7 @@ FrameBuffer::Impl::PostResult FrameBuffer::Impl::postImpl(HandleType p_colorbuff
         dispatchPostCallbacks(p_colorbuffer, colorBuffer, repaint, effectiveDisplayId);
     }
 
-    if (!m_subWin) {  // m_subWin is supposed to be false
+    if (!shouldPostToSubWin) {
         decColorBufferRefCountLocked(p_colorbuffer);
     }
 
@@ -3194,11 +3479,12 @@ void FrameBuffer::Impl::dispatchPostCallbacks(HandleType postedColorBufferHandle
 }
 
 void FrameBuffer::Impl::doPostCallback(void* pixels, uint32_t displayId) {
-    const auto& iter = m_onPost.find(displayId);
+    auto iter = m_onPost.find(displayId);
     if (iter == m_onPost.end()) {
         GFXSTREAM_ERROR("Cannot find post callback function for display %d", displayId);
         return;
     }
+    iter->second.delivered = true;
     iter->second.cb(iter->second.context, displayId, iter->second.width, iter->second.height, -1,
                     GL_RGBA, GL_UNSIGNED_BYTE, (unsigned char*)pixels);
 }
@@ -3286,22 +3572,153 @@ Renderer::FlushReadPixelPipeline FrameBuffer::Impl::getFlushReadPixelPipeline() 
 
 bool FrameBuffer::Impl::repost(bool needLockAndBind) {
     GFXSTREAM_DEBUG("Reposting framebuffer.");
-    if (m_lastPostedColorBuffer && sInitialized.load(std::memory_order_relaxed)) {
-        GFXSTREAM_DEBUG("Has last posted colorbuffer and is initialized; post.");
-        PostResult res = postImplSync(m_lastPostedColorBuffer, needLockAndBind, true);
-        if (res.postedToMainDisplay) {
+    if (!isFrameBufferInitialized()) {
+        if (m_displayVk) {
             setGuestPostedAFrame();
+            return true;
         }
-        return res.asyncResult.Succeeded();
+        GFXSTREAM_DEBUG("No repost: no last posted color buffer");
+        GFXSTREAM_DEBUG("No repost: initialization is not finished.");
+        return false;
+    }
+
+    struct RepostTarget {
+        HandleType handle;
+        std::optional<uint32_t> displayId;
+        bool postToSubWin;
+    };
+    std::vector<std::future<void>> pendingFutures;
+    bool reposted = false;
+    bool postedToMainDisplay = false;
+    bool hadTarget = false;
+
+    {
+        std::optional<AutoLock> lock;
+        if (needLockAndBind) {
+            lock.emplace(m_lock);
+        }
+
+#ifndef CONFIG_AEMU
+        // Flush deferred headless composes for displays that now have a host
+        // consumer before selecting and posting targets. Enqueueing under
+        // m_lock guarantees m_postThread executes an older deferred frame
+        // before any newer guest compose that arrives once m_lock is dropped,
+        // and never re-enters compose()'s deferral gate. Keep drained pinned
+        // handles alive until postImplWithLockMode() returns so a guest-closed
+        // target survives through delivery.
+        std::vector<PendingHeadlessCompose> drainedPending;
+        if (needLockAndBind) {
+            flushPendingHeadlessComposesLocked(lock, /*onlyWithConsumer=*/true, &drainedPending);
+        } else if (!m_pendingHeadlessCompose.empty()) {
+            GFXSTREAM_WARNING(
+                "repost(needLockAndBind=false) called with %zu deferred headless compose(s) "
+                "pending; skipping flush because m_lock cannot be released by this caller",
+                m_pendingHeadlessCompose.size());
+        }
+#endif
+
+        const auto& multiDisplay = get_gfxstream_multi_display_operations();
+        const bool isPixelFold =
+            multiDisplay.is_pixel_fold != nullptr && multiDisplay.is_pixel_fold();
+        const bool hasSubWin = m_subWin != (EGLNativeWindowType)0;
+
+        std::vector<RepostTarget> targets;
+        targets.reserve(2);
+
+        if (!isPixelFold) {
+            if (m_lastPostedColorBuffer != 0) {
+                targets.push_back(
+                    {m_lastPostedColorBuffer, m_lastPostedDisplayId, /*postToSubWin=*/true});
+            }
+        } else {
+            const bool hasFoldableCallback =
+                m_onPost.find(kExternalFoldableDisplayId) != m_onPost.end();
+            const bool hasNonFoldableCallback =
+                hasSubWin || m_onPost.empty() ||
+                std::any_of(m_onPost.begin(), m_onPost.end(), [](const auto& entry) {
+                    return entry.first != kExternalFoldableDisplayId;
+                });
+            const bool lastWasFoldable = m_lastPostedDisplayId.has_value() &&
+                                         *m_lastPostedDisplayId == kExternalFoldableDisplayId;
+
+            // Post any older foldable display whose callback has not yet received
+            // its frame (or is the only attached display) first as callback-only,
+            // and the most recently posted display last so callers observe recency
+            // order without flashing the older display onto m_subWin.
+            if (lastWasFoldable) {
+                auto primaryIt = m_onPost.find(0);
+                if (m_lastPrimaryColorBuffer != 0 &&
+                    m_lastPrimaryColorBuffer != m_lastPostedColorBuffer &&
+                    primaryIt != m_onPost.end() &&
+                    (!primaryIt->second.delivered || (!hasSubWin && !hasFoldableCallback))) {
+                    targets.push_back({m_lastPrimaryColorBuffer, 0u, /*postToSubWin=*/false});
+                }
+                if (m_lastPostedColorBuffer != 0 &&
+                    (hasSubWin || m_onPost.empty() || hasFoldableCallback)) {
+                    targets.push_back(
+                        {m_lastPostedColorBuffer, m_lastPostedDisplayId, /*postToSubWin=*/true});
+                }
+            } else {
+                auto foldableIt = m_onPost.find(kExternalFoldableDisplayId);
+                if (m_lastExternalFoldableColorBuffer != 0 &&
+                    m_lastExternalFoldableColorBuffer != m_lastPostedColorBuffer &&
+                    foldableIt != m_onPost.end() &&
+                    (!foldableIt->second.delivered || !hasNonFoldableCallback)) {
+                    targets.push_back({m_lastExternalFoldableColorBuffer,
+                                       kExternalFoldableDisplayId, /*postToSubWin=*/false});
+                }
+                if (m_lastPostedColorBuffer != 0 &&
+                    (hasNonFoldableCallback || !m_lastPostedDisplayId.has_value())) {
+                    targets.push_back(
+                        {m_lastPostedColorBuffer, m_lastPostedDisplayId, /*postToSubWin=*/true});
+                }
+            }
+        }
+
+        hadTarget = !targets.empty();
+        if (hadTarget) {
+            GFXSTREAM_DEBUG("Has last posted colorbuffer and is initialized; post.");
+        }
+        for (const RepostTarget& target : targets) {
+            auto promise = std::make_shared<std::promise<void>>();
+            std::future<void> completeFuture = promise->get_future();
+            PostResult res = postImplWithLockMode(
+                target.handle,
+                [promise](std::shared_future<void> waitForGpu) {
+                    waitForGpu.wait();
+                    promise->set_value();
+                },
+                /*needLock=*/false, /*needBind=*/needLockAndBind, /*repaint=*/true,
+                target.displayId, target.postToSubWin);
+            if (res.asyncResult.CallbackScheduledOrFired()) {
+                pendingFutures.push_back(std::move(completeFuture));
+            }
+            if (res.postedToMainDisplay) {
+                postedToMainDisplay = true;
+            }
+            reposted = reposted || res.asyncResult.Succeeded();
+        }
+#ifndef CONFIG_AEMU
+        for (PendingHeadlessCompose& pending : drainedPending) {
+            releasePendingComposeLocked(pending);
+        }
+#endif
+    }
+
+    for (std::future<void>& future : pendingFutures) {
+        future.wait();
+    }
+    if (postedToMainDisplay) {
+        setGuestPostedAFrame();
+    }
+    if (hadTarget) {
+        return reposted;
     }
     if (m_displayVk) {
         setGuestPostedAFrame();
         return true;
     }
     GFXSTREAM_DEBUG("No repost: no last posted color buffer");
-    if (!sInitialized.load(std::memory_order_relaxed)) {
-        GFXSTREAM_DEBUG("No repost: initialization is not finished.");
-    }
     return false;
 }
 
@@ -3326,7 +3743,7 @@ static void saveProcOwnedCollection(Stream* stream, const Collection& c) {
 template <class Collection>
 static void loadProcOwnedCollection(Stream* stream, Collection* c) {
     loadCollection(stream, c, [](Stream* stream) -> typename Collection::value_type {
-        const int processId = stream->getBe64();
+        const uint64_t processId = stream->getBe64();
         typename Collection::mapped_type handles;
         loadCollection(stream, &handles, [](Stream* s) { return s->getBe32(); });
         return {processId, std::move(handles)};
@@ -3555,7 +3972,246 @@ bool FrameBuffer::Impl::decColorBufferRefCountLocked(HandleType p_colorbuffer) {
     return false;
 }
 
+void FrameBuffer::Impl::recordHeadlessComposeLocked(const void* buffer) {
+    const auto* composeDevice = static_cast<const ComposeDevice*>(buffer);
+    HandleType targetHandle = 0;
+    std::optional<uint32_t> displayId;
+    if (composeDevice->version == 1) {
+        targetHandle = composeDevice->targetHandle;
+        displayId = resolveColorBufferDisplayId(targetHandle);
+    } else if (composeDevice->version == 2) {
+        const auto* composeDeviceV2 = static_cast<const ComposeDevice_v2*>(buffer);
+        targetHandle = composeDeviceV2->targetHandle;
+        displayId = composeDeviceV2->displayId;
+    }
+    if (targetHandle == 0 || !shouldPostColorBufferToMainDisplay(displayId)) {
+        return;
+    }
+    {
+        AutoLock colorBufferMapLock(m_colorBufferMapLock);
+        if (m_colorbuffers.find(targetHandle) == m_colorbuffers.end()) {
+            return;
+        }
+    }
+    recordLastPostedColorBufferLocked(targetHandle, displayId);
+}
+
+void FrameBuffer::Impl::enqueueComposeCmdLocked(int composeVersion, uint32_t bufferSize,
+                                                const void* buffer,
+                                                Post::CompletionCallback callback) {
+    Post composeCmd;
+    composeCmd.cmd = PostCmd::Compose;
+    composeCmd.composeVersion = composeVersion;
+    composeCmd.composeBuffer.resize(bufferSize);
+    memcpy(composeCmd.composeBuffer.data(), buffer, bufferSize);
+    composeCmd.completionCallback = std::make_unique<Post::CompletionCallback>(std::move(callback));
+    sendPostWorkerCmd(std::move(composeCmd));
+}
+
+#ifndef CONFIG_AEMU
+namespace {
+
+struct ParsedComposeHeader {
+    uint32_t version = 0;
+    HandleType targetHandle = 0;
+    uint32_t numLayers = 0;
+    const ComposeLayer* layers = nullptr;
+    std::optional<uint32_t> displayId;
+};
+
+std::optional<ParsedComposeHeader> parseComposeHeader(uint32_t bufferSize, const void* buffer) {
+    if (buffer == nullptr) {
+        GFXSTREAM_ERROR("FrameBuffer::compose: null compose buffer (bufferSize=%u)", bufferSize);
+        return std::nullopt;
+    }
+    if (bufferSize < sizeof(ComposeDevice)) {
+        GFXSTREAM_ERROR(
+            "FrameBuffer::compose: buffer too small for ComposeDevice header (%u < %zu bytes)",
+            bufferSize, sizeof(ComposeDevice));
+        return std::nullopt;
+    }
+    const auto* v1 = static_cast<const ComposeDevice*>(buffer);
+    if (v1->version == 1) {
+        const size_t maxLayers = (bufferSize - sizeof(ComposeDevice)) / sizeof(ComposeLayer);
+        if (v1->numLayers > maxLayers) {
+            GFXSTREAM_ERROR(
+                "FrameBuffer::compose: truncated v1 packet (numLayers=%u exceeds max %zu for %u "
+                "bytes)",
+                v1->numLayers, maxLayers, bufferSize);
+            return std::nullopt;
+        }
+        return ParsedComposeHeader{
+            .version = 1,
+            .targetHandle = v1->targetHandle,
+            .numLayers = v1->numLayers,
+            .layers = v1->layer,
+            .displayId = std::nullopt,
+        };
+    }
+    if (v1->version == 2) {
+        if (bufferSize < sizeof(ComposeDevice_v2)) {
+            GFXSTREAM_ERROR(
+                "FrameBuffer::compose: buffer too small for ComposeDevice_v2 header (%u < %zu "
+                "bytes)",
+                bufferSize, sizeof(ComposeDevice_v2));
+            return std::nullopt;
+        }
+        const auto* v2 = static_cast<const ComposeDevice_v2*>(buffer);
+        const size_t maxLayers = (bufferSize - sizeof(ComposeDevice_v2)) / sizeof(ComposeLayer);
+        if (v2->numLayers > maxLayers) {
+            GFXSTREAM_ERROR(
+                "FrameBuffer::compose: truncated v2 packet (numLayers=%u exceeds max %zu for %u "
+                "bytes)",
+                v2->numLayers, maxLayers, bufferSize);
+            return std::nullopt;
+        }
+        return ParsedComposeHeader{
+            .version = 2,
+            .targetHandle = v2->targetHandle,
+            .numLayers = v2->numLayers,
+            .layers = v2->layer,
+            .displayId = v2->displayId,
+        };
+    }
+    GFXSTREAM_ERROR("yet to handle composition device version: %u", v1->version);
+    return std::nullopt;
+}
+
+}  // namespace
+
+bool FrameBuffer::Impl::hasHostConsumerForDisplayLocked(uint32_t displayId) const {
+    if (m_subWin != (EGLNativeWindowType)0) {
+        return true;
+    }
+    if (m_onPost.empty()) {
+        return false;
+    }
+    const auto& multiDisplay = get_gfxstream_multi_display_operations();
+    const bool isPixelFold = multiDisplay.is_pixel_fold != nullptr && multiDisplay.is_pixel_fold();
+    if (isPixelFold && displayId == kExternalFoldableDisplayId) {
+        return m_onPost.find(kExternalFoldableDisplayId) != m_onPost.end();
+    }
+    // Display 0 posts fan out to all non-foldable-outer callbacks in
+    // dispatchPostCallbacks(), so any such callback consumes display 0.
+    return std::any_of(m_onPost.begin(), m_onPost.end(), [isPixelFold](const auto& entry) {
+        return !isPixelFold || entry.first != kExternalFoldableDisplayId;
+    });
+}
+
+bool FrameBuffer::Impl::tryDeferHeadlessComposeLocked(uint32_t version, HandleType targetHandle,
+                                                      uint32_t numLayers,
+                                                      const ComposeLayer* layers,
+                                                      uint32_t bufferSize, const void* buffer,
+                                                      std::optional<uint32_t> resolvedDisplayId) {
+    if (targetHandle == 0) {
+        return false;
+    }
+    const uint32_t displayId = resolvedDisplayId.value_or(0);
+    PendingHeadlessCompose pending;
+    pending.composeVersion = static_cast<int>(version);
+    pending.targetHandle = targetHandle;
+    pending.pinnedHandles.reserve(static_cast<size_t>(numLayers) + 1);
+    {
+        AutoLock colorBufferMapLock(m_colorBufferMapLock);
+        auto targetIt = m_colorbuffers.find(targetHandle);
+        if (targetIt == m_colorbuffers.end()) {
+            return false;
+        }
+        targetIt->second.refcount++;
+        markOpened(&targetIt->second);
+        pending.pinnedHandles.push_back(targetHandle);
+
+        for (uint32_t i = 0; i < numLayers; ++i) {
+            if (layers[i].composeMode == HWC2_COMPOSITION_SOLID_COLOR) {
+                continue;
+            }
+            const HandleType cbHandle = layers[i].cbHandle;
+            auto layerIt = m_colorbuffers.find(cbHandle);
+            if (layerIt == m_colorbuffers.end()) {
+                continue;
+            }
+            layerIt->second.refcount++;
+            markOpened(&layerIt->second);
+            pending.pinnedHandles.push_back(cbHandle);
+        }
+    }
+    const auto* bytes = static_cast<const char*>(buffer);
+    pending.composeBuffer.assign(bytes, bytes + bufferSize);
+
+    // Pin the new frame's handles before releasing the previous deferred
+    // frame's handles so shared buffers never transiently drop to refcount 0.
+    erasePendingHeadlessComposeLocked(displayId);
+    m_pendingHeadlessCompose.insert_or_assign(displayId, std::move(pending));
+    recordLastPostedColorBufferLocked(targetHandle, resolvedDisplayId);
+    return true;
+}
+
+void FrameBuffer::Impl::releasePendingComposeLocked(PendingHeadlessCompose& pending) {
+    for (HandleType handle : pending.pinnedHandles) {
+        decColorBufferRefCountLocked(handle);
+    }
+    pending.pinnedHandles.clear();
+}
+
+void FrameBuffer::Impl::erasePendingHeadlessComposeLocked(uint32_t displayId) {
+    auto it = m_pendingHeadlessCompose.find(displayId);
+    if (it == m_pendingHeadlessCompose.end()) {
+        return;
+    }
+    PendingHeadlessCompose old = std::move(it->second);
+    m_pendingHeadlessCompose.erase(it);
+    releasePendingComposeLocked(old);
+}
+
+void FrameBuffer::Impl::clearAllPendingHeadlessComposesLocked() {
+    std::map<uint32_t, PendingHeadlessCompose> old;
+    old.swap(m_pendingHeadlessCompose);
+    for (auto& [_, pending] : old) {
+        releasePendingComposeLocked(pending);
+    }
+}
+
+void FrameBuffer::Impl::drainAndEnqueuePendingHeadlessComposesLocked(
+    bool onlyWithConsumer, std::vector<PendingHeadlessCompose>* drained,
+    std::vector<std::future<void>>* futures) {
+    for (auto it = m_pendingHeadlessCompose.begin(); it != m_pendingHeadlessCompose.end();) {
+        if (onlyWithConsumer && !hasHostConsumerForDisplayLocked(it->first)) {
+            ++it;
+            continue;
+        }
+        auto promise = std::make_shared<std::promise<void>>();
+        futures->push_back(promise->get_future());
+        enqueueComposeCmdLocked(
+            it->second.composeVersion, static_cast<uint32_t>(it->second.composeBuffer.size()),
+            it->second.composeBuffer.data(), [promise](std::shared_future<void> waitForGpu) {
+                waitForGpu.wait();
+                promise->set_value();
+            });
+        drained->push_back(std::move(it->second));
+        it = m_pendingHeadlessCompose.erase(it);
+    }
+}
+
+void FrameBuffer::Impl::flushPendingHeadlessComposesLocked(
+    std::optional<AutoLock>& lock, bool onlyWithConsumer,
+    std::vector<PendingHeadlessCompose>* drained) {
+    while (true) {
+        std::vector<std::future<void>> composeFutures;
+        drainAndEnqueuePendingHeadlessComposesLocked(onlyWithConsumer, drained, &composeFutures);
+        if (composeFutures.empty()) {
+            break;
+        }
+        lock.reset();
+        for (std::future<void>& future : composeFutures) {
+            future.wait();
+        }
+        lock.emplace(m_lock);
+    }
+}
+#endif
+
 bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost) {
+#ifdef CONFIG_AEMU
     std::promise<void> promise;
     std::future<void> completeFuture = promise.get_future();
     auto composeRes =
@@ -3570,15 +4226,71 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
     if (composeRes.CallbackScheduledOrFired()) {
         completeFuture.wait();
     }
+#else
+    const std::optional<ParsedComposeHeader> header = parseComposeHeader(bufferSize, buffer);
+    if (!header.has_value()) {
+        return false;
+    }
+    if (header->version == 2 && header->displayId.value_or(0) != 0) {
+        setDisplayColorBuffer(header->displayId.value_or(0), header->targetHandle);
+    }
+    std::future<void> completeFuture;
+    {
+        AutoLock lock(m_lock);
+        const std::optional<uint32_t> resolvedDisplayId =
+            (header->version == 2) ? header->displayId
+                                   : resolveColorBufferDisplayId(header->targetHandle);
+        const bool isMainDisplay = shouldPostColorBufferToMainDisplay(resolvedDisplayId);
+        const uint32_t mainDisplayId = resolvedDisplayId.value_or(0);
+
+        // Defer headless main-display composition for post-callback embedders
+        // (e.g. legacy goldfish-gpu on API <= 36 with -no-window) when no host
+        // consumer is watching this display. Only the latest request per main
+        // display is retained; it is flushed on repost(), setupSubWindow(),
+        // setScreenBackground(), or onSave(). Secondary/virtual displays and
+        // needPost=false calls are never deferred.
+        if (needPost && m_usesPostCallback && isMainDisplay &&
+            !hasHostConsumerForDisplayLocked(mainDisplayId)) {
+            if (tryDeferHeadlessComposeLocked(header->version, header->targetHandle,
+                                              header->numLayers, header->layers, bufferSize, buffer,
+                                              resolvedDisplayId)) {
+                return true;
+            }
+            // Unknown/zero targetHandle: fall through without overwriting any
+            // valid pending deferred compose so existing behavior is preserved.
+        } else if (isMainDisplay) {
+            auto pendingIt = m_pendingHeadlessCompose.find(mainDisplayId);
+            if (pendingIt != m_pendingHeadlessCompose.end()) {
+                bool supersedes = (pendingIt->second.targetHandle == header->targetHandle);
+                if (!supersedes && needPost && header->targetHandle != 0) {
+                    AutoLock colorBufferMapLock(m_colorBufferMapLock);
+                    supersedes =
+                        (m_colorbuffers.find(header->targetHandle) != m_colorbuffers.end());
+                }
+                if (supersedes) {
+                    erasePendingHeadlessComposeLocked(mainDisplayId);
+                }
+            }
+        }
+        auto promise = std::make_shared<std::promise<void>>();
+        completeFuture = promise->get_future();
+        enqueueComposeCmdLocked(static_cast<int>(header->version), bufferSize, buffer,
+                                [promise](std::shared_future<void> waitForGpu) {
+                                    waitForGpu.wait();
+                                    promise->set_value();
+                                });
+    }
+    completeFuture.wait();
+#endif
 
     // Posting after compose is needed when the host presents composed frames
     // via a subwindow (m_subWin), a registered post callback (m_onPost, used by
     // the goldfish-gpu RenderLib consumer on API <= 36), or the classic AEMU
     // host (CONFIG_AEMU, where headless getScreenshot() also reads
     // m_lastPostedColorBuffer). The virtio-gpu / stream_renderer path has
-    // neither a subwindow nor a post callback: there the target is only recorded
-    // as the last frame shown, for a host that reads it with
-    // getLastPostedColorBuffer().
+    // neither a subwindow nor a post callback, and never defers a compose (see
+    // m_usesPostCallback): there the composed target is only recorded as the last
+    // frame shown, for a host that reads it with getLastPostedColorBuffer().
     bool shouldPost = false;
     if (needPost) {
 #ifdef CONFIG_AEMU
@@ -3587,25 +4299,7 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
         AutoLock lock(m_lock);
         shouldPost = (m_subWin != (EGLNativeWindowType)0) || !m_onPost.empty();
         if (!shouldPost) {
-            // By the rules postImpl() follows: only a color buffer that exists, and
-            // only a frame for the main display.
-            HandleType target = 0;
-            std::optional<uint32_t> displayId;
-            const auto* device = static_cast<const ComposeDevice*>(buffer);
-            if (device->version == 1) {
-                target = device->targetHandle;
-                displayId = resolveColorBufferDisplayId(target);
-            } else if (device->version == 2) {
-                const auto* deviceV2 = static_cast<const ComposeDevice_v2*>(buffer);
-                target = deviceV2->targetHandle;
-                displayId = deviceV2->displayId;
-            }
-            if (shouldPostColorBufferToMainDisplay(displayId)) {
-                AutoLock colorBufferMapLock(m_colorBufferMapLock);
-                if (m_colorbuffers.find(target) != m_colorbuffers.end()) {
-                    m_lastPostedColorBuffer = target;
-                }
-            }
+            recordHeadlessComposeLocked(buffer);
         }
 #endif
     }
@@ -3649,13 +4343,7 @@ AsyncResult FrameBuffer::Impl::composeWithCallback(uint32_t bufferSize, void* bu
 
     switch (p->version) {
         case 1: {
-            Post composeCmd;
-            composeCmd.composeVersion = 1;
-            composeCmd.composeBuffer.resize(bufferSize);
-            memcpy(composeCmd.composeBuffer.data(), buffer, bufferSize);
-            composeCmd.completionCallback = std::make_unique<Post::CompletionCallback>(callback);
-            composeCmd.cmd = PostCmd::Compose;
-            sendPostWorkerCmd(std::move(composeCmd));
+            enqueueComposeCmdLocked(1, bufferSize, buffer, std::move(callback));
             return AsyncResult::OK_AND_CALLBACK_SCHEDULED;
         }
 
@@ -3667,13 +4355,7 @@ AsyncResult FrameBuffer::Impl::composeWithCallback(uint32_t bufferSize, void* bu
                 setDisplayColorBuffer(p2->displayId, p2->targetHandle);
                 mutex.lock();
             }
-            Post composeCmd;
-            composeCmd.composeVersion = 2;
-            composeCmd.composeBuffer.resize(bufferSize);
-            memcpy(composeCmd.composeBuffer.data(), buffer, bufferSize);
-            composeCmd.completionCallback = std::make_unique<Post::CompletionCallback>(callback);
-            composeCmd.cmd = PostCmd::Compose;
-            sendPostWorkerCmd(std::move(composeCmd));
+            enqueueComposeCmdLocked(2, bufferSize, buffer, std::move(callback));
             return AsyncResult::OK_AND_CALLBACK_SCHEDULED;
         }
 
@@ -3685,9 +4367,61 @@ AsyncResult FrameBuffer::Impl::composeWithCallback(uint32_t bufferSize, void* bu
 
 bool FrameBuffer::Impl::onSave(Stream* stream,
                                const ITextureSaverPtr& textureSaver) NO_THREAD_SAFETY_ANALYSIS {
-    waitForAllPendingCleanups();
+#ifndef CONFIG_AEMU
+    // Flush deferred headless composes before process cleanup and before saving
+    // m_colorbuffers so target textures hold the latest frame and pinned
+    // refcounts are dropped before serialization. Render threads are already
+    // paused by RendererImpl::save().
+    {
+        std::vector<PendingHeadlessCompose> drained;
+        std::vector<std::future<void>> composeFutures;
+        {
+            AutoLock lock(m_lock);
+            drainAndEnqueuePendingHeadlessComposesLocked(
+                /*onlyWithConsumer=*/false, &drained, &composeFutures);
+        }
+        for (std::future<void>& future : composeFutures) {
+            future.wait();
+        }
+        if (!drained.empty()) {
+            AutoLock lock(m_lock);
+            for (PendingHeadlessCompose& pending : drained) {
+                releasePendingComposeLocked(pending);
+            }
+        }
+    }
+#endif
+    if (!drainPendingWorkBeforeSnapshot("onSave")) {
+        return false;
+    }
 
     AutoLock mutex(m_lock);
+    // Flush pending RefCountPipe closes and expired delayed-close ColorBuffers before
+    // preSave()/serialization so dead buffers and their EGLImages are neither written to the
+    // snapshot nor resurrected on load. Only force-flush unexpired delayed closes when the guest
+    // has no re-open grace period (RefCountPipe or NoDelayCloseColorBuffer), and keep the delay
+    // when postOnlyOnMainThread() dispatches async UI-thread posts carrying raw IColorBuffer*.
+    sweepColorBuffersLocked();
+    const bool forceDelayedClose =
+        (m_refCountPipeEnabled || m_noDelayCloseColorBufferEnabled) && !postOnlyOnMainThread();
+    if (forceDelayedClose) {
+        performDelayedColorBufferCloseLocked(true);
+    }
+
+    // Refuse snapshot save before mutating GL save stage (preSave) or writing
+    // stream bytes if any non-snapshottable Vulkan app is still active (for both
+    // VulkanSnapshots disabled on legacy and unsupported Vulkan apps on minigbm).
+    if (auto* vkState = vk::VkDecoderGlobalState::tryGet()) {
+        const auto unsupportedApps = vkState->getNonSnapshottableVulkanApps();
+        if (!unsupportedApps.empty()) {
+            GFXSTREAM_ERROR(
+                "snapshot save: aborting because %zu non-snapshottable Vulkan app(s) are still "
+                "running: %s. Close the listed Vulkan app(s) before retrying snapshot save.",
+                unsupportedApps.size(),
+                vk::formatNonSnapshottableVulkanApps(unsupportedApps).c_str());
+            return false;
+        }
+    }
 
     GFXSTREAM_DEBUG("snapshot save: save framebuffer");
     stream->putBe32(kFramebufferSnapshotVersionNumber);
@@ -3772,7 +4506,7 @@ bool FrameBuffer::Impl::onSave(Stream* stream,
             return false;
         }
         GFXSTREAM_DEBUG("snapshot save: save %zu color buffers", colorBufferCount);
-        stream->putByte(m_guestManagedColorBufferLifetime);
+        stream->putByte(m_guestManagedColorBufferLifetime.load(std::memory_order_acquire));
         bool colorBuffersSaved =
             trySaveCollection(stream, m_colorbuffers, kNumMaxColorBuffers,
                               [now](Stream* s, const auto& pair) {
@@ -3864,6 +4598,9 @@ bool FrameBuffer::Impl::onSave(Stream* stream,
 
 bool FrameBuffer::Impl::onLoad(Stream* stream,
                                const ITextureLoaderPtr& textureLoader) NO_THREAD_SAFETY_ANALYSIS {
+    if (!drainPendingWorkBeforeSnapshot("onLoad")) {
+        return false;
+    }
     AutoLock lock(m_lock);
 
     GFXSTREAM_DEBUG("snapshot load: load framebuffer");
@@ -3878,6 +4615,9 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
 
     // cleanups
     {
+#ifndef CONFIG_AEMU
+        clearAllPendingHeadlessComposesLocked();
+#endif
         sweepColorBuffersLocked();
 
         bool cleanupComplete = false;
@@ -3891,27 +4631,36 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
                 }
             }
         }
+        bool hasUnqueuedColorBuffers = false;
         {
             AutoLock colorBufferMapLock(m_colorBufferMapLock);
-            if (!hasCleanupCallbacks && m_procOwnedColorBuffers.empty() &&
+            hasUnqueuedColorBuffers =
+                m_colorbuffers.size() > m_colorBufferDelayedCloseList.size();
+        }
+        if (!hasCleanupCallbacks && m_procOwnedColorBuffers.empty() &&
 #if GFXSTREAM_ENABLE_HOST_GLES
-                (!m_emulationGl || !m_emulationGl->hasProcOwnedResources()) &&
+            (!m_emulationGl || !m_emulationGl->hasProcOwnedResources()) &&
 #endif
-                (
+            (
 #if GFXSTREAM_ENABLE_HOST_GLES
-                    (m_emulationGl && m_emulationGl->hasContextsOrWindowSurfaces()) ||
+                (m_emulationGl && m_emulationGl->hasContextsOrWindowSurfaces()) ||
 #endif
-                    m_colorbuffers.size() > m_colorBufferDelayedCloseList.size())) {
-                // we are likely on a legacy system image, which does not have
-                // process owned objects. We need to force cleanup everything
+                hasUnqueuedColorBuffers)) {
+            // we are likely on a legacy system image, which does not have
+            // process owned objects. We need to force cleanup everything.
+            // Call clearContextsAndWindowSurfaces() outside m_colorBufferMapLock
+            // so the helper context bind and mContextStructureLock do not nest
+            // under the map lock.
 #if GFXSTREAM_ENABLE_HOST_GLES
-                if (m_emulationGl) {
-                    m_emulationGl->clearContextsAndWindowSurfaces();
-                }
-#endif
-                m_colorbuffers.clear();
-                cleanupComplete = true;
+            if (m_emulationGl) {
+                m_emulationGl->clearContextsAndWindowSurfaces();
             }
+#endif
+            {
+                AutoLock colorBufferMapLock(m_colorBufferMapLock);
+                m_colorbuffers.clear();
+            }
+            cleanupComplete = true;
         }
         if (!cleanupComplete) {
             std::vector<HandleType> colorBuffersToCleanup;
@@ -3956,10 +4705,18 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
             lock.lock();
             cleanupComplete = true;
         }
-        m_colorBufferDelayedCloseList.clear();
 #if GFXSTREAM_ENABLE_HOST_GLES
         if (m_emulationGl) {
-            assert(!m_emulationGl->hasContextsOrWindowSurfaces());
+            const auto stale = m_emulationGl->getGlResourceCounts();
+            if (!stale.empty()) {
+                GFXSTREAM_WARNING(
+                    "FrameBuffer::onLoad: clearing stale GL state left after per-process teardown "
+                    "(contexts=%zu, windows=%zu, images=%zu, procOwnedContexts=%zu, "
+                    "procOwnedWindows=%zu, procOwnedImages=%zu)",
+                    stale.contexts, stale.windows, stale.images, stale.procOwnedContexts,
+                    stale.procOwnedWindows, stale.procOwnedImages);
+                m_emulationGl->clearContextsAndWindowSurfaces();
+            }
         }
 #endif
         {
@@ -3968,6 +4725,7 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
                 GFXSTREAM_ERROR("warning: on load, stale colorbuffers: %zu", m_colorbuffers.size());
                 m_colorbuffers.clear();
             }
+            m_colorBufferDelayedCloseList.clear();
         }
 #if GFXSTREAM_ENABLE_HOST_GLES
         if (m_emulationGl) {
@@ -4024,7 +4782,7 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
     {
         GFXSTREAM_DEBUG("snapshot load: load color buffers");
         AutoLock colorBufferMapLock(m_colorBufferMapLock);
-        m_guestManagedColorBufferLifetime = stream->getByte();
+        m_guestManagedColorBufferLifetime.store(stream->getByte() != 0, std::memory_order_release);
         bool colorBuffersLoaded = tryLoadCollection(
             stream, &m_colorbuffers, kNumMaxColorBuffers,
             [this, now](Stream* stream)
@@ -4054,6 +4812,9 @@ bool FrameBuffer::Impl::onLoad(Stream* stream,
         GFXSTREAM_DEBUG("snapshot load: %zu color buffers loaded", m_colorbuffers.size());
     }
     m_lastPostedColorBuffer = static_cast<HandleType>(stream->getBe32());
+    m_lastPostedDisplayId = std::nullopt;
+    m_lastPrimaryColorBuffer = 0;
+    m_lastExternalFoldableColorBuffer = 0;
     GFXSTREAM_DEBUG("Got lasted posted color buffer from snapshot");
 
     {
@@ -4203,14 +4964,14 @@ void FrameBuffer::Impl::openColorBufferByWindow(uint32_t colorBufferHandle) {
     auto c = m_colorbuffers.find(colorBufferHandle);
     if (c != m_colorbuffers.end()) {
         markOpened(&c->second);
-        if (!m_guestManagedColorBufferLifetime) {
+        if (!m_guestManagedColorBufferLifetime.load(std::memory_order_acquire)) {
             c->second.refcount++;
         }
     }
 }
 
 bool FrameBuffer::Impl::closeColorBufferByWindow(uint32_t colorBufferHandle) {
-    if (!m_guestManagedColorBufferLifetime) {
+    if (!m_guestManagedColorBufferLifetime.load(std::memory_order_acquire)) {
         if (m_refCountPipeEnabled) {
             return decColorBufferRefCountLocked(colorBufferHandle);
         } else {
@@ -4328,7 +5089,14 @@ int FrameBuffer::Impl::createDisplay(uint32_t displayId) {
 }
 
 int FrameBuffer::Impl::destroyDisplay(uint32_t displayId) {
-    return get_gfxstream_multi_display_operations().destroy_display(displayId);
+    const int rc = get_gfxstream_multi_display_operations().destroy_display(displayId);
+#ifndef CONFIG_AEMU
+    if (rc == 0) {
+        AutoLock lock(m_lock);
+        erasePendingHeadlessComposeLocked(displayId);
+    }
+#endif
+    return rc;
 }
 
 int FrameBuffer::Impl::setDisplayColorBuffer(uint32_t displayId, uint32_t colorBuffer) {
@@ -4381,6 +5149,29 @@ void FrameBuffer::Impl::sweepColorBuffersLocked() {
     while (mOutstandingColorBufferDestroys.tryReceive(&handleToDestroy)) {
         decColorBufferRefCountLocked(handleToDestroy);
     }
+    performDelayedColorBufferCloseLocked(false);
+}
+
+bool FrameBuffer::Impl::drainPendingWorkBeforeSnapshot(const char* operation) {
+    const auto timeout = FrameBuffer::kDefaultCleanupTimeout;
+    const auto timeoutMs = static_cast<long long>(timeout.count());
+    if (!waitForAllPendingCleanups(timeout)) {
+        GFXSTREAM_ERROR(
+            "FrameBuffer::%s: timed out after %lld ms waiting for pending process cleanups; "
+            "aborting snapshot to avoid racing with teardown. Check for wedged render threads.",
+            operation, timeoutMs);
+        return false;
+    }
+    if (m_postThreadStarted.load(std::memory_order_acquire) &&
+        !m_postThread.waitQueuedItems(timeout)) {
+        GFXSTREAM_ERROR(
+            "FrameBuffer::%s: timed out after %lld ms waiting for queued post-thread work; "
+            "aborting snapshot to avoid racing with post-thread refcount drops. Check for a "
+            "stalled host display post.",
+            operation, timeoutMs);
+        return false;
+    }
+    return true;
 }
 
 std::future<void> FrameBuffer::Impl::blockPostWorker(std::future<void> continueSignal) {
@@ -4411,7 +5202,7 @@ void FrameBuffer::Impl::asyncWaitForGpuVulkanQsriWithCb(uint64_t image,
 }
 
 void FrameBuffer::Impl::setGuestManagedColorBufferLifetime(bool guestManaged) {
-    m_guestManagedColorBufferLifetime = guestManaged;
+    m_guestManagedColorBufferLifetime.store(guestManaged, std::memory_order_release);
 }
 
 void FrameBuffer::Impl::logVulkanDeviceLost() {
@@ -4578,6 +5369,62 @@ std::optional<BlobDescriptorInfo> FrameBuffer::Impl::exportBuffer(HandleType buf
     return buffer->exportBlob();
 }
 
+std::optional<VulkanInfo> FrameBuffer::Impl::getColorBufferVulkanInfo(
+    HandleType colorBufferHandle) {
+    if (!m_emulationVk) {
+        return std::nullopt;
+    }
+    return m_emulationVk->getColorBufferVulkanInfo(colorBufferHandle);
+}
+
+std::optional<bool> FrameBuffer::Impl::isColorBufferLinearTiling(HandleType colorBufferHandle) {
+    if (!m_emulationVk) {
+        return std::nullopt;
+    }
+    const auto tiling = m_emulationVk->getColorBufferTiling(colorBufferHandle);
+    if (!tiling) {
+        return std::nullopt;
+    }
+    return *tiling == VK_IMAGE_TILING_LINEAR || *tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+}
+
+std::optional<uint64_t> FrameBuffer::Impl::getVulkanAllocationSize(HandleType handle,
+                                                                   bool isColorBuffer) {
+    if (!m_emulationVk) {
+        return std::nullopt;
+    }
+    VkDeviceSize size = 0;
+    const bool found =
+        isColorBuffer
+            ? m_emulationVk->getColorBufferAllocationInfo(handle, &size, nullptr, nullptr, nullptr)
+            : m_emulationVk->getBufferAllocationInfo(handle, &size, nullptr, nullptr);
+    if (!found || size == 0) {
+        return std::nullopt;
+    }
+    return static_cast<uint64_t>(size);
+}
+
+void FrameBuffer::Impl::setMissingResourceCallback(FrameBuffer::MissingResourceCallback cb,
+                                                   void* userData) {
+    if (m_emulationVk) {
+        m_emulationVk->setMissingResourceCallback(cb, userData);
+    } else if (cb != nullptr) {
+        GFXSTREAM_ERROR(
+            "Failed to register missing-resource callback: Vulkan emulation is not initialized.");
+    }
+}
+
+bool FrameBuffer::Impl::tryImportMissingResource(HandleType handle) {
+    return m_emulationVk ? m_emulationVk->tryImportMissingResource(handle) : false;
+}
+
+std::optional<VulkanInfo> FrameBuffer::Impl::getBufferVulkanInfo(HandleType bufferHandle) {
+    if (!m_emulationVk) {
+        return std::nullopt;
+    }
+    return m_emulationVk->getBufferVulkanInfo(bufferHandle);
+}
+
 bool FrameBuffer::Impl::setColorBufferVulkanMode(HandleType colorBufferHandle, uint32_t mode) {
     if (!m_emulationVk) {
         GFXSTREAM_FATAL("VK emulation not enabled.");
@@ -4611,7 +5458,7 @@ void FrameBuffer::Impl::setScreenMask(int width, int height, const uint8_t* rgba
 
 void FrameBuffer::Impl::setScreenBackground(int width, int height, const uint8_t* rgbaData) {
     // Avoid processing the call before initializing or after finalizing the framebuffer
-    if (!sInitialized.load(std::memory_order_relaxed)) {
+    if (!isFrameBufferInitialized()) {
         GFXSTREAM_DEBUG("%s called in an invalid state.", __func__);
         return;
     }
@@ -4630,20 +5477,60 @@ void FrameBuffer::Impl::setScreenBackground(int width, int height, const uint8_t
 
     //  Try to update the display at least 30 times a second, in case the guest is not
     //  updating the display
-    if (m_lastPostedColorBuffer) {
+    HandleType lastPosted = 0;
+    {
+        AutoLock lock(m_lock);
+        lastPosted = m_lastPostedColorBuffer;
+    }
+    if (lastPosted) {
         const std::chrono::milliseconds maxUpdateLatency(1000 / 30);
         const auto nowTime = std::chrono::steady_clock::now();
-        bool shouldRepost = !m_guestPostedAFrameTime ||
-                            (nowTime - m_guestPostedAFrameTime.value()) > maxUpdateLatency;
+        bool shouldRepost = false;
+        {
+            std::lock_guard<std::mutex> lock(m_guestPostedAFrameLock);
+            shouldRepost = !m_guestPostedAFrameTime ||
+                           (nowTime - m_guestPostedAFrameTime.value()) > maxUpdateLatency;
+        }
         if (prevImageSize != mScreenBackgroundImage.m_rgbaData.size()) {
             // Always repost if the image size has changed, e.g. disabling background image
             shouldRepost = true;
         }
         if (shouldRepost) {
             // This is same as calling repost(), but without redundant checks and logging
-            postImplSync(m_lastPostedColorBuffer, true, true);
-            m_guestPostedAFrameTime = nowTime;
-            m_framebuffer->fireEvent({FrameBufferChange::FrameReady, mFrameNumber++});
+#ifndef CONFIG_AEMU
+            std::vector<PendingHeadlessCompose> drainedPending;
+            std::future<void> completeFuture;
+            bool waitForPost = false;
+            {
+                std::optional<AutoLock> lock;
+                lock.emplace(m_lock);
+                flushPendingHeadlessComposesLocked(lock, /*onlyWithConsumer=*/true,
+                                                   &drainedPending);
+                lastPosted = m_lastPostedColorBuffer;
+                if (lastPosted) {
+                    auto promise = std::make_shared<std::promise<void>>();
+                    completeFuture = promise->get_future();
+                    PostResult res = postImplWithLockMode(
+                        lastPosted,
+                        [promise](std::shared_future<void> waitForGpu) {
+                            waitForGpu.wait();
+                            promise->set_value();
+                        },
+                        /*needLock=*/false, /*needBind=*/true, /*repaint=*/true,
+                        m_lastPostedDisplayId, /*postToSubWin=*/true);
+                    waitForPost = res.asyncResult.CallbackScheduledOrFired();
+                }
+                for (PendingHeadlessCompose& pending : drainedPending) {
+                    releasePendingComposeLocked(pending);
+                }
+            }
+            if (waitForPost) {
+                completeFuture.wait();
+            }
+#else
+            postImplSync(lastPosted, true, true);
+#endif
+            setGuestPostedAFrameAt(nowTime);
         }
     }
 }
@@ -4796,7 +5683,7 @@ std::vector<HandleType> FrameBuffer::Impl::destroyEmulatedEglWindowSurfaceLocked
     std::vector<HandleType> colorBuffersToCleanUp;
     auto colorBuffers = m_emulationGl->destroyEmulatedEglWindowSurface(p_surface);
     for (auto cb : colorBuffers) {
-        if (!m_guestManagedColorBufferLifetime) {
+        if (!m_guestManagedColorBufferLifetime.load(std::memory_order_acquire)) {
             if (m_refCountPipeEnabled) {
                 if (decColorBufferRefCountLocked(cb)) {
                     colorBuffersToCleanUp.push_back(cb);
@@ -4813,11 +5700,14 @@ std::vector<HandleType> FrameBuffer::Impl::destroyEmulatedEglWindowSurfaceLocked
 
 void FrameBuffer::Impl::createEmulatedEglFenceSync(EGLenum type, int destroyWhenSignaled,
                                                    uint64_t* outSync, uint64_t* outSyncThread) {
+    // Never return the raw host SyncThread* heap address to the guest; rcTriggerWait only
+    // checks for low Vulkan sentinels (1, 2) and dispatches via SyncThread::get() directly.
+    constexpr uint64_t kEmulatedSyncThreadToken = 0x1000ULL;
     if (outSync) {
         *outSync = 0;
     }
     if (outSyncThread) {
-        *outSyncThread = reinterpret_cast<uint64_t>(SyncThread::get());
+        *outSyncThread = SyncThread::get() ? kEmulatedSyncThreadToken : 0;
     }
 
     if (m_emulationGl) {
@@ -4922,6 +5812,32 @@ void FrameBuffer::Impl::disableFastBlitForTesting() {
     m_emulationGl->disableFastBlitForTesting();
 }
 
+void FrameBuffer::Impl::decColorBufferRefCountNoDestroyForTesting(HandleType p_colorbuffer,
+                                                                  uint64_t backdateUs) {
+    decColorBufferRefCountNoDestroy(p_colorbuffer);
+    if (backdateUs == 0) {
+        return;
+    }
+    AutoLock colorBufferMapLock(m_colorBufferMapLock);
+    auto c = m_colorbuffers.find(p_colorbuffer);
+    if (c == m_colorbuffers.end() || c->second.refcount != 0) {
+        return;
+    }
+    const uint64_t oldTs = c->second.closedTs;
+    const uint64_t newTs = (oldTs > backdateUs) ? (oldTs - backdateUs) : 0;
+    c->second.closedTs = newTs;
+    for (auto it = m_colorBufferDelayedCloseList.rbegin();
+         it != m_colorBufferDelayedCloseList.rend(); ++it) {
+        if (it->cbHandle == p_colorbuffer && it->ts == oldTs) {
+            it->ts = newTs;
+            break;
+        }
+    }
+    std::stable_sort(
+        m_colorBufferDelayedCloseList.begin(), m_colorBufferDelayedCloseList.end(),
+        [](const ColorBufferCloseInfo& a, const ColorBufferCloseInfo& b) { return a.ts < b.ts; });
+}
+
 HandleType FrameBuffer::Impl::createEmulatedEglImage(HandleType contextHandle, EGLenum target,
                                                      GLuint buffer) NO_THREAD_SAFETY_ANALYSIS {
     ENSURE_GL_EMULATION_VALUE(0);
@@ -4962,6 +5878,7 @@ bool FrameBuffer::Impl::platformDestroySharedEglContext(void* underlyingContext)
 }
 
 bool FrameBuffer::Impl::flushColorBufferFromGl(HandleType colorBufferHandle) {
+    AutoLock mutex(m_lock);
     ColorBufferPtr colorBuffer =
         std::static_pointer_cast<ColorBuffer>(findColorBuffer(colorBufferHandle));
     if (!colorBuffer) {
@@ -4972,6 +5889,7 @@ bool FrameBuffer::Impl::flushColorBufferFromGl(HandleType colorBufferHandle) {
 }
 
 bool FrameBuffer::Impl::invalidateColorBufferForGl(HandleType colorBufferHandle) {
+    AutoLock mutex(m_lock);
     auto colorBuffer = findColorBuffer(colorBufferHandle);
     if (!colorBuffer) {
         GFXSTREAM_ERROR("Failed to find ColorBuffer: %d", colorBufferHandle);
@@ -4995,10 +5913,17 @@ ContextHelper* FrameBuffer::Impl::getPbufferSurfaceContextHelper() const {
 bool FrameBuffer::Impl::bindColorBufferToTexture(HandleType colorBufferHandle) {
     ENSURE_GL_EMULATION_VALUE(false);
 
-    IColorBufferRef colorBuffer = findColorBuffer(colorBufferHandle);
+    ColorBufferPtr colorBuffer =
+        std::static_pointer_cast<ColorBuffer>(findColorBuffer(colorBufferHandle));
 
     AutoLock mutex(m_lock);
-    return m_emulationGl->bindColorBufferToTexture(colorBuffer.get());
+    if (!m_emulationGl->bindColorBufferToTexture(colorBuffer.get())) {
+        return false;
+    }
+    if (colorBuffer) {
+        colorBuffer->markGlDirty();
+    }
+    return true;
 }
 
 bool FrameBuffer::Impl::bindColorBufferToTexture2(HandleType colorBufferHandle) {
@@ -5019,10 +5944,17 @@ bool FrameBuffer::Impl::bindColorBufferToTexture2(HandleType colorBufferHandle) 
 bool FrameBuffer::Impl::bindColorBufferToRenderbuffer(HandleType colorBufferHandle) {
     ENSURE_GL_EMULATION_VALUE(false);
 
-    IColorBufferRef colorBuffer = findColorBuffer(colorBufferHandle);
+    ColorBufferPtr colorBuffer =
+        std::static_pointer_cast<ColorBuffer>(findColorBuffer(colorBufferHandle));
 
     AutoLock mutex(m_lock);
-    return m_emulationGl->bindColorBufferToRenderbuffer(colorBuffer.get());
+    if (!m_emulationGl->bindColorBufferToRenderbuffer(colorBuffer.get())) {
+        return false;
+    }
+    if (colorBuffer) {
+        colorBuffer->markGlDirty();
+    }
+    return true;
 }
 
 bool FrameBuffer::Impl::bindContext(HandleType p_context, HandleType p_drawSurface,
@@ -5079,14 +6011,12 @@ void FrameBuffer::Impl::swapTexturesAndUpdateColorBuffer(uint32_t p_colorbuffer,
 }
 
 void FrameBuffer::Impl::asyncWaitForGpuWithCb(uint64_t eglsync, FenceCompletionCallback cb) {
-    EmulatedEglFenceSync* fenceSync = EmulatedEglFenceSync::getFromHandle(eglsync);
-
-    if (!fenceSync) {
+    if (!EmulatedEglFenceSync::acquireFromHandle(eglsync)) {
         GFXSTREAM_ERROR("err: fence sync 0x%llx not found", (unsigned long long)eglsync);
         return;
     }
 
-    SyncThread::get()->triggerWaitWithCompletionCallback(fenceSync, std::move(cb));
+    SyncThread::get()->triggerWaitWithCompletionCallback(eglsync, std::move(cb));
 }
 
 const gl::GLESv2Dispatch* FrameBuffer::Impl::getGles2Dispatch() {
@@ -5152,36 +6082,76 @@ bool FrameBuffer::initialize(int width, int height, const FeatureSet& features, 
         return true;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(sGlobals()->lock);
+        sInitState.store(FrameBufferInitState::kPending, std::memory_order_release);
+    }
+
     std::unique_ptr<FrameBuffer> framebuffer(new FrameBuffer());
 
     framebuffer->mImpl =
         FrameBuffer::Impl::Create(framebuffer.get(), width, height, features, useSubWindow);
     if (!framebuffer->mImpl) {
         GFXSTREAM_ERROR("Failed to initialize FrameBuffer().");
+        signalInitializationFailed();
         return false;
     }
 
     sFrameBuffer = framebuffer.release();
 
     {
-        AutoLock lock(sGlobals()->lock);
-        sInitialized.store(true, std::memory_order_release);
-        sGlobals()->condVar.broadcastAndUnlock(&lock);
+        std::lock_guard<std::mutex> lock(sGlobals()->lock);
+        sInitState.store(FrameBufferInitState::kInitialized, std::memory_order_release);
     }
+    sGlobals()->condVar.notify_all();
 
     return true;
 }
 
 /*static*/
-void FrameBuffer::waitUntilInitialized() {
-    if (sInitialized.load(std::memory_order_relaxed)) {
-        return;
+void FrameBuffer::signalInitializationFailed() {
+    {
+        std::lock_guard<std::mutex> lock(sGlobals()->lock);
+        if (sInitState.load(std::memory_order_acquire) == FrameBufferInitState::kInitialized) {
+            return;
+        }
+        sInitState.store(FrameBufferInitState::kFailed, std::memory_order_release);
+    }
+    sGlobals()->condVar.notify_all();
+}
+
+/*static*/
+bool FrameBuffer::waitUntilInitialized(std::optional<std::chrono::milliseconds> timeout) {
+    const FrameBufferInitState fastState = sInitState.load(std::memory_order_acquire);
+    if (fastState == FrameBufferInitState::kInitialized) {
+        return true;
+    }
+    if (fastState == FrameBufferInitState::kFailed) {
+        return false;
     }
 
-    {
-        AutoLock l(sGlobals()->lock);
-        sGlobals()->condVar.wait(&l, [] { return sInitialized.load(std::memory_order_acquire); });
+    std::unique_lock<std::mutex> l(sGlobals()->lock);
+    auto isSettled = []() {
+        return sInitState.load(std::memory_order_acquire) != FrameBufferInitState::kPending;
+    };
+    if (timeout.has_value()) {
+        if (!sGlobals()->condVar.wait_for(l, *timeout, isSettled)) {
+            GFXSTREAM_ERROR(
+                "FrameBuffer::waitUntilInitialized: timed out after %lld ms waiting for "
+                "FrameBuffer initialization.",
+                static_cast<long long>(timeout->count()));
+            return false;
+        }
+    } else {
+        sGlobals()->condVar.wait(l, isSettled);
     }
+
+    const FrameBufferInitState finalState = sInitState.load(std::memory_order_acquire);
+    if (finalState != FrameBufferInitState::kInitialized) {
+        GFXSTREAM_ERROR("FrameBuffer::waitUntilInitialized: FrameBuffer initialization failed.");
+        return false;
+    }
+    return true;
 }
 
 /*static*/
@@ -5192,7 +6162,8 @@ void FrameBuffer::finalize() {
         delete framebuffer;
     }
 
-    sInitialized.store(false, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(sGlobals()->lock);
+    sInitState.store(FrameBufferInitState::kPending, std::memory_order_release);
 }
 
 /*static*/
@@ -5260,6 +6231,10 @@ void FrameBuffer::closeColorBuffer(HandleType p_colorbuffer) {
     mImpl->closeColorBuffer(p_colorbuffer);
 }
 
+void FrameBuffer::destroyColorBuffer(HandleType p_colorbuffer) {
+    mImpl->destroyColorBuffer(p_colorbuffer);
+}
+
 void FrameBuffer::closeBuffer(HandleType p_buffer) { mImpl->closeBuffer(p_buffer); }
 
 bool FrameBuffer::importBuffer(HandleType handle, const struct stream_renderer_handle* importHandle,
@@ -5292,14 +6267,15 @@ bool FrameBuffer::waitForAllPendingCleanups(
     return mImpl->waitForAllPendingCleanups(timeout);
 }
 
-void FrameBuffer::readBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* bytes) {
-    mImpl->readBuffer(p_buffer, offset, size, bytes);
+bool FrameBuffer::readBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* bytes) {
+    return mImpl->readBuffer(p_buffer, offset, size, bytes);
 }
 
-void FrameBuffer::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
+bool FrameBuffer::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
                                   GfxstreamFormat pixelsFormat, void* pixels,
                                   uint64_t outPixelsSize) {
-    mImpl->readColorBuffer(p_colorbuffer, x, y, width, height, pixelsFormat, pixels, outPixelsSize);
+    return mImpl->readColorBuffer(p_colorbuffer, x, y, width, height, pixelsFormat, pixels,
+                                  outPixelsSize);
 }
 
 void FrameBuffer::readColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
@@ -5309,9 +6285,9 @@ void FrameBuffer::readColorBufferDeprecated(HandleType colorbuffer, int x, int y
                                      pixels, pixelsSize);
 }
 
-void FrameBuffer::readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width, int height,
+bool FrameBuffer::readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width, int height,
                                      void* pixels, uint32_t outPixelsSize) {
-    mImpl->readColorBufferYUV(p_colorbuffer, x, y, width, height, pixels, outPixelsSize);
+    return mImpl->readColorBufferYUV(p_colorbuffer, x, y, width, height, pixels, outPixelsSize);
 }
 
 bool FrameBuffer::updateBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* pixels) {
@@ -5323,11 +6299,24 @@ bool FrameBuffer::updateColorBuffer(HandleType colorbuffer, int x, int y, int wi
     return mImpl->updateColorBuffer(colorbuffer, x, y, width, height, pixelsFormat, pixels);
 }
 
+bool FrameBuffer::updateColorBuffer(HandleType colorbuffer, int x, int y, int width, int height,
+                                    GfxstreamFormat pixelsFormat, void* pixels, size_t pixelsSize) {
+    return mImpl->updateColorBuffer(colorbuffer, x, y, width, height, pixelsFormat, pixels,
+                                    pixelsSize);
+}
+
 bool FrameBuffer::updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
                                               int height, GLenum format, GLenum type,
                                               void* pixels) {
     return mImpl->updateColorBufferDeprecated(colorbuffer, x, y, width, height, format, type,
                                               pixels);
+}
+
+bool FrameBuffer::updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
+                                              int height, GLenum format, GLenum type, void* pixels,
+                                              size_t pixelsSize) {
+    return mImpl->updateColorBufferDeprecated(colorbuffer, x, y, width, height, format, type,
+                                              pixels, pixelsSize);
 }
 
 bool FrameBuffer::updateColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
@@ -5390,6 +6379,7 @@ void FrameBuffer::createTrivialContext(HandleType shared, HandleType* contextOut
 }
 
 void FrameBuffer::setShuttingDown() { mImpl->setShuttingDown(); }
+void FrameBuffer::setVkShuttingDown() { mImpl->setVkShuttingDown(); }
 
 bool FrameBuffer::isShuttingDown() { return mImpl->isShuttingDown(); }
 
@@ -5585,6 +6575,31 @@ std::optional<BlobDescriptorInfo> FrameBuffer::exportBuffer(HandleType bufferHan
     return mImpl->exportBuffer(bufferHandle);
 }
 
+std::optional<VulkanInfo> FrameBuffer::getColorBufferVulkanInfo(HandleType colorBufferHandle) {
+    return mImpl->getColorBufferVulkanInfo(colorBufferHandle);
+}
+
+std::optional<bool> FrameBuffer::isColorBufferLinearTiling(HandleType colorBufferHandle) {
+    return mImpl->isColorBufferLinearTiling(colorBufferHandle);
+}
+
+std::optional<uint64_t> FrameBuffer::getVulkanAllocationSize(HandleType handle,
+                                                             bool isColorBuffer) {
+    return mImpl->getVulkanAllocationSize(handle, isColorBuffer);
+}
+
+void FrameBuffer::setMissingResourceCallback(MissingResourceCallback cb, void* userData) {
+    mImpl->setMissingResourceCallback(cb, userData);
+}
+
+bool FrameBuffer::tryImportMissingResource(HandleType handle) {
+    return mImpl->tryImportMissingResource(handle);
+}
+
+std::optional<VulkanInfo> FrameBuffer::getBufferVulkanInfo(HandleType bufferHandle) {
+    return mImpl->getBufferVulkanInfo(bufferHandle);
+}
+
 bool FrameBuffer::hasEmulationGl() const { return mImpl->hasEmulationGl(); }
 
 bool FrameBuffer::hasEmulationVk() const { return mImpl->hasEmulationVk(); }
@@ -5690,6 +6705,13 @@ EGLContext FrameBuffer::getGlobalEGLContext() const { return mImpl->getGlobalEGL
 bool FrameBuffer::isFastBlitSupported() const { return mImpl->isFastBlitSupported(); }
 
 void FrameBuffer::disableFastBlitForTesting() { mImpl->disableFastBlitForTesting(); }
+
+void FrameBuffer::decColorBufferRefCountNoDestroyForTesting(HandleType p_colorbuffer,
+                                                            uint64_t backdateUs) {
+    mImpl->decColorBufferRefCountNoDestroyForTesting(p_colorbuffer, backdateUs);
+}
+
+bool FrameBuffer::postOnlyOnMainThreadForTesting() const { return postOnlyOnMainThread(); }
 
 HandleType FrameBuffer::createEmulatedEglImage(HandleType context, EGLenum target, GLuint buffer) {
     return mImpl->createEmulatedEglImage(context, target, buffer);

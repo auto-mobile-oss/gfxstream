@@ -321,6 +321,28 @@ constexpr bool isAstc(VkFormat format) {
     }
 }
 
+constexpr bool isAstcHdr(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_5x4_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_5x5_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_6x5_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_8x5_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_8x6_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_10x5_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_10x6_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_10x8_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_10x10_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_12x10_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK:
+            return true;
+        default:
+            return false;
+    }
+}
+
 constexpr bool isBc(VkFormat format) {
     switch (format) {
         case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
@@ -517,6 +539,10 @@ std::optional<GfxstreamFormat> ToGfxstreamFormat(VkFormat format);
 // to copy from a staging buffer to destination VkImage.
 struct TransferInfo {
     VkDeviceSize stagingBufferCopySize = 0;
+    // Caller-facing natural byte size for formats using packFunction/unpackFunction (e.g., 4 bpp
+    // for D24_UNORM_S8_UINT vs 5 bpp in the staging buffer). Equal to stagingBufferCopySize when
+    // no packing/unpacking is required.
+    VkDeviceSize unpackedBufferSize = 0;
     std::vector<VkBufferImageCopy> bufferImageCopies;
 
     // Some formats can not be copied directly transferred in their natural format.

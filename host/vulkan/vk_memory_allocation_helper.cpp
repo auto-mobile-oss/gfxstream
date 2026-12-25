@@ -99,7 +99,33 @@ VkResult selectImportColorBufferStrategy(uint32_t colorBufferHandle,
     outPlan->preMappedHostPtr = importedCbInfo.mappedPtr;
     outPlan->boundColorBuffer = colorBufferHandle;
 
-    if (!importedCbInfo.dedicatedAllocation) {
+    // When the target image in VkMemoryDedicatedAllocateInfo will be redirected in
+    // vkBindImageMemory() (either replaced with a linear VkImage or paired with a shadowed
+    // linear VkImage), the imported ColorBuffer memory is never bound to that original image.
+    // Forwarding VkMemoryDedicatedAllocateInfo for that image violates
+    // VUID-vkBindImageMemory-memory-01509 and fails immediately in vkAllocateMemory() on drivers
+    // such as MoltenVK that reject host-coherent dedicated allocations for optimal-tiling images.
+    // Android AHardwareBuffer image imports (STREAM_HANDLE_TYPE_PLATFORM_AHB) are exempt: they
+    // require a dedicated allocation targeting the original guest image
+    // (VUID-VkMemoryAllocateInfo-pNext-02390) and are never shadow-bound or redirected.
+    const bool colorBufferIsLinearlyTiled =
+        importedCbInfo.isLinearOrHostVisible || importedCbInfo.usesDrmFormatModifier;
+    const bool guestImageMatchesLinearTiling =
+        importedCbInfo.usesDrmFormatModifier
+            ? (inputs.dedicatedImageTiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+            : (inputs.dedicatedImageTiling == VK_IMAGE_TILING_LINEAR);
+    const bool dedicatedImageNeedsShadowBind =
+        !importedCbInfo.isAndroidHardwareBuffer &&
+        outPlan->dedicatedAllocInfo.has_value() &&
+        outPlan->dedicatedAllocInfo->image != VK_NULL_HANDLE &&
+        inputs.dedicatedImageEligibleForShadowBind &&
+        ((colorBufferIsLinearlyTiled && !guestImageMatchesLinearTiling) ||
+         (inputs.dedicatedImageMemoryTypeBits != 0 &&
+          (importedCbInfo.hostMemoryTypeIndex >= VK_MAX_MEMORY_TYPES ||
+           (inputs.dedicatedImageMemoryTypeBits & (1u << importedCbInfo.hostMemoryTypeIndex)) ==
+               0)));
+
+    if (!importedCbInfo.dedicatedAllocation || dedicatedImageNeedsShadowBind) {
         outPlan->dedicatedAllocInfo.reset();
     }
 
@@ -183,6 +209,22 @@ VkResult selectImportGuestBlobStrategy(uint64_t blobId,
 VkResult selectHostVisibleSharedMemoryStrategy(const VkMemoryAllocationHelper& helper,
                                                const VkMemoryAllocationInputs& inputs,
                                                VkMemoryAllocationPlan* outPlan) {
+    const bool allocateAsUdmabuf = helper.features->VulkanAllocateHostVisibleAsUdmabuf.enabled();
+    const VkExternalMemoryHandleTypeFlags requiredHandleType =
+        allocateAsUdmabuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                          : VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    if (inputs.dedicatedResourceExternalHandleTypes.has_value() &&
+        (*inputs.dedicatedResourceExternalHandleTypes & requiredHandleType) == 0) {
+        // The dedicated buffer/image was created without the external handle type required by
+        // SystemBlob / Udmabuf; fall back to a plain driver allocation to satisfy VUID 02985.
+        GFXSTREAM_WARNING(
+            "Falling back to DriverAllocatedStrategy for shared memory: dedicated resource "
+            "handleTypes=0x%x lacks required=0x%x.",
+            *inputs.dedicatedResourceExternalHandleTypes, requiredHandleType);
+        outPlan->strategy = DriverAllocatedStrategy{};
+        return VK_SUCCESS;
+    }
+
     // A system blob is imported as a host pointer, and a driver can ask for a
     // coarser alignment than a page: Apple silicon pages are 16KB.
     uint64_t blobAlignment = kPageSizeforBlob;
@@ -204,7 +246,6 @@ VkResult selectHostVisibleSharedMemoryStrategy(const VkMemoryAllocationHelper& h
     }
     outPlan->allocationSize = alignedSize;
 
-    const bool allocateAsUdmabuf = helper.features->VulkanAllocateHostVisibleAsUdmabuf.enabled();
     if (allocateAsUdmabuf) {
 #if defined(__linux__)
         if (!helper.canUseDmaBuf(inputs)) {
@@ -216,6 +257,10 @@ VkResult selectHostVisibleSharedMemoryStrategy(const VkMemoryAllocationHelper& h
         GFXSTREAM_ERROR("Import from shared memory should not work here");
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 #endif
+    } else {
+        // SystemBlob imports a host pointer via VkImportMemoryHostPointerInfoEXT, which cannot
+        // be combined with VkMemoryDedicatedAllocateInfo (VUID-VkMemoryAllocateInfo-pNext-02806).
+        outPlan->dedicatedAllocInfo.reset();
     }
 
     outPlan->strategy = HostVisibleSharedMemoryStrategy{
@@ -230,6 +275,20 @@ VkResult selectHostVisibleExternalBlobStrategy(const VkMemoryAllocationHelper& h
                                                const VkMemoryAllocationInputs& inputs,
                                                VkMemoryAllocationPlan* outPlan) {
     VkExternalMemoryHandleTypeFlags handleTypes = helper.defaultExternalMemoryHandleType;
+    if (handleTypes == 0 || handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_FLAG_BITS_MAX_ENUM ||
+        handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
+        handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_SCREEN_BUFFER_BIT_QNX) {
+        // HOST_ALLOCATION_BIT_EXT and SCREEN_BUFFER_BIT_QNX are import-only
+        // (VUID-VkExportMemoryAllocateInfo-handleTypes-00656), and
+        // ExternalMemory::getHandleType(Mode::NotSupported) returns FLAG_BITS_MAX_ENUM; fall back
+        // to a plain driver allocation.
+        GFXSTREAM_DEBUG(
+            "Falling back to DriverAllocatedStrategy for ExternalBlob: default handleTypes=0x%x "
+            "is not exportable.",
+            handleTypes);
+        outPlan->strategy = DriverAllocatedStrategy{};
+        return VK_SUCCESS;
+    }
 #ifdef __linux__
     // In AndroidAHB mode, the memory is exported as an AHardwareBuffer. Also requesting the
     // dma-buf handle type makes some drivers (e.g. Adreno) export a handle that is not a valid
@@ -241,6 +300,21 @@ VkResult selectHostVisibleExternalBlobStrategy(const VkMemoryAllocationHelper& h
 #else
     (void)inputs;
 #endif
+    if (inputs.dedicatedResourceExternalHandleTypes.has_value()) {
+        const VkExternalMemoryHandleTypeFlags requestedHandleTypes = handleTypes;
+        handleTypes &= *inputs.dedicatedResourceExternalHandleTypes;
+        if (handleTypes == 0) {
+            // The dedicated buffer/image was created without compatible external handle types
+            // (e.g. PREINITIALIZED layout, DEDICATED_ONLY_BIT, or compressed mipmap mismatch);
+            // fall back to a plain driver allocation to satisfy VUID-vkBind*Memory-memory-02726/8.
+            GFXSTREAM_WARNING(
+                "Falling back to DriverAllocatedStrategy for ExternalBlob: requested "
+                "handleTypes=0x%x incompatible with dedicated resource handleTypes=0x%x.",
+                requestedHandleTypes, *inputs.dedicatedResourceExternalHandleTypes);
+            outPlan->strategy = DriverAllocatedStrategy{};
+            return VK_SUCCESS;
+        }
+    }
 
     outPlan->strategy = HostVisibleExternalBlobStrategy{
         .handleTypes = handleTypes,
@@ -359,14 +433,22 @@ VkResult executeResourceImport(uint32_t handle,
     }
 
     if (opaqueFd && supportsExternalMemoryImport) {
-#if defined(__ANDROID__)
-        if (!isColorBuffer) {
-            return VK_SUCCESS;
-        }
-#endif
         std::optional<ExternalHandleInfo> dupHandleInfo =
             isColorBuffer ? provider->dupColorBufferExtMemoryHandle(handle)
                           : provider->dupBufferExtMemoryHandle(handle);
+#if defined(__ANDROID__)
+        // Skip FD import for Android Buffers without an external handle or backed by PLATFORM_AHB
+        // (ImportBufferStrategy does not suppress host vkMapMemory()), releasing the acquired AHB
+        // reference from dupBufferExtMemoryHandle(), while allowing FD/DMA-BUF-imported Buffers to
+        // chain VkImportMemoryFdInfoKHR below.
+        if (!isColorBuffer && (!dupHandleInfo || dupHandleInfo->streamHandleType ==
+                                                     STREAM_HANDLE_TYPE_PLATFORM_AHB)) {
+            if (dupHandleInfo) {
+                (void)dupHandleInfo->toManagedAhb();
+            }
+            return VK_SUCCESS;
+        }
+#endif
         if (!dupHandleInfo) {
             GFXSTREAM_ERROR(
                 "Failed to duplicate external memory handle/descriptor for %s object, with "
@@ -407,7 +489,7 @@ VkResult executeResourceImport(uint32_t handle,
                     isColorBuffer ? "ColorBuffer" : "Buffer", handle);
                 return VK_ERROR_OUT_OF_DEVICE_MEMORY;
             }
-            outNode->ownedAhb.reset(ahb);
+            outNode->ownedAhb = ManagedAhb(ahb);
             outNode->pNextStruct = VkImportAndroidHardwareBufferInfoANDROID{
                 .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
                 .pNext = nullptr,
@@ -722,15 +804,14 @@ VkResult VkMemoryAllocationHelper::selectStrategy(
 
     bool skipHostMapForAndroidAhb = false;
     if (const auto* importCb = std::get_if<ImportColorBufferStrategy>(&outPlan->strategy)) {
-#if defined(__ANDROID__)
-        skipHostMapForAndroidAhb =
-            importCb->mode != ExternalMemory::Mode::HostAllocation &&
-            importCb->supportsExternalMemoryImport;
-#else
-        skipHostMapForAndroidAhb =
-            importCb->mode == ExternalMemory::Mode::AndroidAHB &&
-            importCb->supportsExternalMemoryImport;
-#endif
+        const bool isAndroidHardwareBuffer =
+            inputs.importedColorBufferInfo.has_value() &&
+            inputs.importedColorBufferInfo->isAndroidHardwareBuffer;
+        // Only AHardwareBuffer-backed imports skip eager host vkMapMemory(); FD/DMA-BUF-backed
+        // ColorBuffers on Android still need host mapping when HOST_VISIBLE.
+        skipHostMapForAndroidAhb = isAndroidHardwareBuffer &&
+                                   importCb->mode != ExternalMemory::Mode::HostAllocation &&
+                                   importCb->supportsExternalMemoryImport;
     }
 
     outPlan->shouldMapAfterAlloc =

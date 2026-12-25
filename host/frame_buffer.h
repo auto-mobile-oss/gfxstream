@@ -122,9 +122,14 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     gfxstream::host::GlobalState* getGlobalState();
 
     // Wait for a FrameBuffer instance to be initialized and ready to use.
-    // This function blocks the caller until there is a valid initialized
-    // object in getFB() and
-    static void waitUntilInitialized();
+    // Returns true if FrameBuffer initialized successfully, or false if
+    // initialization failed or |timeout| expired.
+    static bool waitUntilInitialized(
+        std::optional<std::chrono::milliseconds> timeout = std::chrono::seconds(60));
+
+    // Signal any threads blocked in waitUntilInitialized() that FrameBuffer
+    // initialization has failed.
+    static void signalInitializationFailed();
 
     // Return the emulated GPU display width in pixels.
     int getWidth() const;
@@ -189,6 +194,12 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     // the instance is destroyed automatically.
     void closeColorBuffer(HandleType p_colorbuffer);
 
+    // Synchronously destroy |p_colorbuffer| regardless of its reference count
+    // and remove it from every process-owned set, even when RefCountPipe is
+    // enabled. Only safe for host-side rollback before the handle is exposed
+    // to the guest.
+    void destroyColorBuffer(HandleType p_colorbuffer);
+
     // Destroy a Buffer created previously. |p_buffer| is its handle value as
     // returned by createBuffer().
     void closeBuffer(HandleType p_colorbuffer);
@@ -205,6 +216,7 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     std::shared_ptr<ProcessResources> removeGraphicsProcessResources(uint64_t puid);
     void signalGuestProcessDead(uint64_t puid);
     void enqueueAsyncCleanup(std::function<void()> cleanup);
+    static constexpr std::chrono::milliseconds kDefaultCleanupTimeout{15000};
     bool waitForAllPendingCleanups(
         std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
@@ -214,7 +226,7 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     // that will be read.
     // |bytes| is the address of a caller-provided buffer that will be filled
     // with the buffer data.
-    void readBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* bytes);
+    bool readBuffer(HandleType p_buffer, uint64_t offset, uint64_t size, void* bytes);
 
     // Read the content of a given ColorBuffer into client memory.
     // |p_colorbuffer| is the ColorBuffer's handle value. Similar
@@ -226,7 +238,7 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     // |pixels| is the address of a caller-provided buffer that will be filled
     // with the pixel data.
     // |outPixelsSize| is the size of buffer
-    void readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
+    bool readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
                          GfxstreamFormat pixelsFormat, void* pixels, uint64_t outPixelsSize);
     void readColorBufferDeprecated(HandleType p_colorbuffer, int x, int y, int width, int height,
                                    GLenum format, GLenum type, void* pixels,
@@ -240,8 +252,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     // |pixels| is the address of a caller-provided buffer that will be filled
     // with the pixel data.
     // |outPixelsSize| is the size of buffer
-    void readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width,
-                            int height, void* pixels, uint32_t outPixelsSize);
+    bool readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width, int height,
+                            void* pixels, uint32_t outPixelsSize);
 
     // Update the content of a given Buffer from client data.
     // |p_buffer| is the Buffer's handle value.
@@ -263,8 +275,12 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     // Returns true on success, false otherwise.
     bool updateColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
                            GfxstreamFormat pixelFormat, void* pixels);
+    bool updateColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
+                           GfxstreamFormat pixelFormat, void* pixels, size_t pixelsSize);
     bool updateColorBufferDeprecated(HandleType p_colorbuffer, int x, int y, int width, int height,
                                      GLenum format, GLenum type, void* pixels);
+    bool updateColorBufferDeprecated(HandleType p_colorbuffer, int x, int y, int width, int height,
+                                     GLenum format, GLenum type, void* pixels, size_t pixelsSize);
     bool updateColorBufferDeprecated(HandleType p_colorbuffer, int x, int y, int width, int height,
                                      GLenum format, FrameworkFormat frameworkFormat, void* pixels);
 
@@ -320,6 +336,7 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
     void createTrivialContext(HandleType shared, HandleType* contextOut, HandleType* surfOut);
 
     void setShuttingDown();
+    void setVkShuttingDown();
     bool isShuttingDown();
     bool compose(uint32_t bufferSize, void* buffer, bool post = true);
     // When false is returned, the callback won't be called. The callback will
@@ -446,6 +463,31 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
 
     std::optional<BlobDescriptorInfo> exportColorBuffer(HandleType colorBufferHandle);
     std::optional<BlobDescriptorInfo> exportBuffer(HandleType bufferHandle);
+    /// Queries Vulkan memory type index and device/driver UUIDs for a
+    /// ColorBuffer without duplicating an external memory handle or marking
+    /// the resource as GL-exported.
+    std::optional<VulkanInfo> getColorBufferVulkanInfo(HandleType colorBufferHandle);
+    /// Queries Vulkan memory type index and device/driver UUIDs for a Buffer
+    /// without duplicating an external memory handle.
+    std::optional<VulkanInfo> getBufferVulkanInfo(HandleType bufferHandle);
+    /// Returns whether ColorBuffer |colorBufferHandle|'s Vulkan image uses linear tiling, or
+    /// std::nullopt if Vulkan emulation is disabled or the ColorBuffer has no Vulkan image.
+    std::optional<bool> isColorBufferLinearTiling(HandleType colorBufferHandle);
+    /// Returns the size of the Vulkan memory allocation backing ColorBuffer (when
+    /// |isColorBuffer|) or Buffer |handle|, or std::nullopt if Vulkan emulation is disabled or
+    /// the resource has no Vulkan allocation.
+    std::optional<uint64_t> getVulkanAllocationSize(HandleType handle, bool isColorBuffer);
+
+    /// Callback invoked when a ColorBuffer or Buffer handle is referenced by Vulkan commands
+    /// before being imported into this process.
+    using MissingResourceCallback = int (*)(void* userData, uint32_t handle);
+
+    /// Registers or clears (when |cb| is nullptr) the missing-resource callback on VkEmulation.
+    void setMissingResourceCallback(MissingResourceCallback cb, void* userData);
+
+    /// Triggers the missing-resource callback on VkEmulation for |handle| (must be called off the
+    /// VMM thread with no FrameBuffer or VkEmulation lock held).
+    bool tryImportMissingResource(HandleType handle);
 
     bool hasEmulationGl() const;
     bool hasEmulationVk() const;
@@ -534,6 +576,9 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
 
     bool isFastBlitSupported() const;
     void disableFastBlitForTesting();
+    void decColorBufferRefCountNoDestroyForTesting(HandleType p_colorbuffer,
+                                                   uint64_t backdateUs = 0);
+    bool postOnlyOnMainThreadForTesting() const;
 
     // Create an eglImage and return its handle.  Reference:
     // https://www.khronos.org/registry/egl/extensions/KHR/EGL_KHR_image_base.txt

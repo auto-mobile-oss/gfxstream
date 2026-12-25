@@ -424,6 +424,8 @@ TEST(VkFormatUtilsTest, PackUnpackD24S8RoundTrip) {
 
     TransferInfo transferInfo;
     ASSERT_THAT(getFormatTransferInfo(format, extent, &transferInfo), IsTrue());
+    EXPECT_THAT(transferInfo.unpackedBufferSize, Eq(64));
+    EXPECT_THAT(transferInfo.stagingBufferCopySize, Eq(80));
     ASSERT_THAT(transferInfo.packFunction, NotNull());
     ASSERT_THAT(transferInfo.unpackFunction, NotNull());
 
@@ -445,6 +447,14 @@ TEST(VkFormatUtilsTest, PackUnpackD24S8RoundTrip) {
     std::vector<uint8_t> roundTripped(natural.size(), 0);
     transferInfo.unpackFunction(extent, staging.data(), roundTripped.data());
     EXPECT_THAT(roundTripped, Eq(natural));
+
+    // Odd-pixel D16S8 has a 4-byte aligned stencil plane in staging (29 bytes) while its natural
+    // unpacked pixel payload is 3 bytes per pixel (27 bytes).
+    TransferInfo oddD16Info;
+    ASSERT_THAT(getFormatTransferInfo(VK_FORMAT_D16_UNORM_S8_UINT, {3, 3, 1}, &oddD16Info),
+                IsTrue());
+    EXPECT_THAT(oddD16Info.unpackedBufferSize, Eq(27));
+    EXPECT_THAT(oddD16Info.stagingBufferCopySize, Eq(29));
 }
 
 TEST(VkFormatUtilsTest, GetTransferInfoDepthStencilWithDepth) {
@@ -862,6 +872,21 @@ TEST(VkFormatUtilsTest, GetCopyTexelBlockInfoMultiPlanar) {
     EXPECT_THAT(
         getCopyTexelBlockInfo(VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, VK_IMAGE_ASPECT_COLOR_BIT),
         Eq(std::nullopt));
+}
+
+TEST(VkFormatUtilsTest, IsAstcHdr) {
+    EXPECT_TRUE(isAstcHdr(VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK));
+    EXPECT_TRUE(isAstcHdr(VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK));
+    EXPECT_TRUE(isAstcHdr(VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK));
+
+    EXPECT_FALSE(isAstcHdr(VK_FORMAT_ASTC_4x4_UNORM_BLOCK));
+    EXPECT_FALSE(isAstcHdr(VK_FORMAT_ASTC_6x6_UNORM_BLOCK));
+    EXPECT_FALSE(isAstcHdr(VK_FORMAT_ASTC_6x6_SRGB_BLOCK));
+    EXPECT_FALSE(isAstcHdr(VK_FORMAT_R8G8B8A8_UNORM));
+    EXPECT_FALSE(isAstcHdr(VK_FORMAT_UNDEFINED));
+
+    EXPECT_FALSE(isAstc(VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK));
+    EXPECT_TRUE(isAstc(VK_FORMAT_ASTC_6x6_UNORM_BLOCK));
 }
 
 }  // namespace
