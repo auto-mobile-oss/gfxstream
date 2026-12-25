@@ -1418,6 +1418,8 @@ std::vector<HandleType> EmulationGl::cleanupProcGLObjects(uint64_t puid) {
             mProcOwnedEmulatedEglContexts.erase(procContextsIt);
         }
     }
+
+    EmulatedEglFenceSync::releaseGuestRefsOfProcess(puid);
     return colorBuffersToCleanUp;
 }
 

@@ -157,6 +157,7 @@ class EmulatedEglFenceSync {
     }
 
     uint64_t handle() const { return mHandle; }
+    uint64_t puid() const { return mPuid; }
 
     // A held reference to a fence, dropped with decRef() when it goes out of scope.
     struct RefReleaser {
@@ -170,6 +171,11 @@ class EmulatedEglFenceSync {
     // destroyed, or restored from a snapshot.
     static Ref acquireFromHandle(uint64_t handle);
 
+    // Drops the guest's reference on every fence that process |puid| created, as if it had
+    // destroyed them: a process that was killed never does. Fences created without a process
+    // (0) stay.
+    static void releaseGuestRefsOfProcess(uint64_t puid);
+
     // Functions for snapshotting all fence state at once
     static void onSave(gfxstream::Stream* stream);
     static void onLoad(gfxstream::Stream* stream);
@@ -181,6 +187,8 @@ class EmulatedEglFenceSync {
                          bool destroyWhenSignaled);
 
     uint64_t mHandle = 0;
+    // The guest process that created the fence, or 0. Set before the fence is registered.
+    uint64_t mPuid = 0;
     bool mDestroyWhenSignaled;
     std::atomic<int> mCount;
     std::atomic<bool> mGuestRefReleased {false};

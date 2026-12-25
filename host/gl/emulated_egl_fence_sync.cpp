@@ -76,6 +76,19 @@ class FenceRegistry {
         return it->second;
     }
 
+    // The fences that process |puid| created, each with a reference taken for the caller.
+    std::vector<EmulatedEglFenceSync*> acquireOfProcess(uint64_t puid) {
+        std::vector<EmulatedEglFenceSync*> fences;
+        gfxstream::base::AutoReadLock lock(mLock);
+        for (const auto& [handle, fence] : mFences) {
+            // Null for a handle that came with a snapshot.
+            if (fence && fence->puid() == puid && fence->tryIncRef()) {
+                fences.push_back(fence);
+            }
+        }
+        return fences;
+    }
+
     void onSave(gfxstream::Stream* stream) {
         gfxstream::base::AutoReadLock lock(mLock);
         saveCollection(
@@ -203,6 +216,7 @@ uint64_t EmulatedEglFenceSync::create(
                                            sync,
                                            heldByTimeline,
                                            destroyWhenSignaled);
+    fence->mPuid = RenderThreadInfoGl::get()->m_puid;
 
     // Publish the handle only after |fence| is completely initialized (including
     // its initial refcount). registerFence() stores |fence->mHandle| while
@@ -257,6 +271,18 @@ bool EmulatedEglFenceSync::isSignaled() {
 
 void EmulatedEglFenceSync::destroy() {
     s_egl.eglDestroySyncKHR(mDisplay, mSync);
+}
+
+// static
+void EmulatedEglFenceSync::releaseGuestRefsOfProcess(uint64_t puid) {
+    if (!puid) {
+        return;
+    }
+    // Outside the registry's lock, which a fence's destructor takes.
+    for (EmulatedEglFenceSync* fence : sFenceRegistry()->acquireOfProcess(puid)) {
+        fence->releaseGuestRef();
+        fence->decRef();
+    }
 }
 
 // Snapshots for EmulatedEglFenceSync//////////////////////////////////////////////////////

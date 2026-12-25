@@ -9898,6 +9898,75 @@ TEST_F(FrameBufferTest, NativeFenceWithoutSyncDeviceIsFreedByGuestDestroy) {
     mFb->destroyEmulatedEglWindowSurface(surface);
 }
 
+// A process that is killed never destroys its fences: its cleanup does, and leaves the others alone.
+// A fence that the timeline holds stays until the timeline is done with it.
+TEST_F(FrameBufferTest, FencesOfADeadProcessAreFreed) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    constexpr uint64_t kDeadPuid = 0x100000051ULL;
+    constexpr uint64_t kLivePuid = 0x100000052ULL;
+    auto create = [&](uint64_t puid, EGLenum type) {
+        mRenderThreadInfo->setPuid(puid);
+        uint64_t handle = 0;
+        mFb->createEmulatedEglFenceSync(type, /*destroyWhenSignaled=*/false, &handle);
+        mRenderThreadInfo->setPuid(0);
+        EXPECT_NE(0u, handle);
+        return handle;
+    };
+    auto exists = [](uint64_t handle) {
+        return gl::EmulatedEglFenceSync::acquireFromHandle(handle) != nullptr;
+    };
+
+    mFb->createGraphicsProcessResources(kDeadPuid);
+    const uint64_t fence = create(kDeadPuid, EGL_SYNC_FENCE_KHR);
+    const uint64_t native = create(kDeadPuid, EGL_SYNC_NATIVE_FENCE_ANDROID);
+    const uint64_t waited = create(kDeadPuid, EGL_SYNC_FENCE_KHR);
+    const uint64_t otherProcess = create(kLivePuid, EGL_SYNC_FENCE_KHR);
+    const uint64_t noProcess = create(0, EGL_SYNC_FENCE_KHR);
+    uint64_t held = 0;
+    {
+        ScopedSyncDevice syncDevice;
+        held = create(kDeadPuid, EGL_SYNC_NATIVE_FENCE_ANDROID);
+    }
+    auto waiter = gl::EmulatedEglFenceSync::acquireFromHandle(waited);
+    ASSERT_TRUE(waiter != nullptr);
+
+    mRenderThreadInfo->setProcessResources(nullptr);
+    mFb->signalGuestProcessDead(kDeadPuid);
+    mFb->waitForAllPendingCleanups();
+
+    EXPECT_FALSE(exists(fence));
+    EXPECT_FALSE(exists(native));
+    EXPECT_TRUE(exists(otherProcess));
+    EXPECT_TRUE(exists(noProcess));
+    EXPECT_TRUE(exists(waited));
+    EXPECT_TRUE(waiter.release()->decRef());
+    EXPECT_TRUE(exists(held));
+    for (int i = 0; i < 16; ++i) {
+        gl::EmulatedEglFenceSync::incrementTimelineAndDeleteOldFences();
+    }
+    EXPECT_FALSE(exists(held));
+
+    for (const uint64_t handle : {otherProcess, noProcess}) {
+        EXPECT_TRUE(
+            gl::EmulatedEglFenceSync::acquireFromHandle(handle)->releaseGuestRef() == false);
+        EXPECT_FALSE(exists(handle));
+    }
+    mFb->removeGraphicsProcessResources(kDeadPuid);
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
 // With virtio-gpu fences and no sync device, the waits for them move the timeline on. They free a
 // fence that the guest never destroys, and one that it destroys early is still there to wait for.
 TEST_F(FrameBufferTest, NativeFenceWithVirtioGpuNativeSyncIsFreedByTimeline) {
