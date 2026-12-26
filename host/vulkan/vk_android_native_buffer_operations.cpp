@@ -1165,7 +1165,8 @@ VkResult AndroidNativeBufferInfo::on_vkQueueSignalReleaseImageANDROID(
             GFXSTREAM_ERROR("%s: Cannot flush color buffer, unknown format: %s [%d]",
                             string_VkFormat(mVkFormat), mVkFormat);
         } else {
-            const size_t bytesSize = bytesPerPixel * mExtent.width * mExtent.height;
+            const size_t bytesSize =
+                static_cast<size_t>(bytesPerPixel) * mExtent.width * mExtent.height;
             emu->getGlobalState()->flushColorBufferFromBytes(mColorBufferHandle, bytes, bytesSize);
         }
 

@@ -1008,7 +1008,8 @@ static void rcReadColorBuffer(uint32_t colorBuffer, GLint x, GLint y, GLint widt
 static int rcUpdateColorBuffer(uint32_t colorBuffer,
                                GLint x, GLint y,
                                GLint width, GLint height,
-                               GLenum format, GLenum type, void* pixels)
+                               GLenum format, GLenum type, void* pixels,
+                               uint32_t pixels_size)
 {
     FrameBuffer* fb = FrameBuffer::getFB();
 
@@ -1018,7 +1019,8 @@ static int rcUpdateColorBuffer(uint32_t colorBuffer,
         return -1;
     }
 
-    fb->updateColorBufferDeprecated(colorBuffer, x, y, width, height, format, type, pixels);
+    fb->updateColorBufferDeprecated(colorBuffer, x, y, width, height, format, type, pixels,
+                                    pixels_size);
 
     GRSYNC_DPRINT("unlock gralloc cb lock");
     sGrallocSync()->unlockColorBufferPrepare();

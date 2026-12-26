@@ -17,6 +17,7 @@
 #include "yuv_converter.h"
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdio.h>
 
 #include <string>
@@ -165,21 +166,21 @@ static void NV12ToYUV420PlanarInPlaceConvert(int nWidth,
                                              int nHeight,
                                              uint8_t* pFrame,
                                              uint8_t* pQuad) {
+    const size_t nPitch = nWidth;
+    const size_t ySize = nPitch * nHeight;
     std::vector<uint8_t> tmp;
     if (pQuad == nullptr) {
-        tmp.resize(nWidth * nHeight / 4);
+        tmp.resize(ySize / 4);
         pQuad = tmp.data();
     }
-    int nPitch = nWidth;
-    uint8_t *puv = pFrame + nPitch * nHeight, *pu = puv,
-            *pv = puv + nPitch * nHeight / 4;
-    for (int y = 0; y < nHeight / 2; y++) {
-        for (int x = 0; x < nWidth / 2; x++) {
+    uint8_t *puv = pFrame + ySize, *pu = puv, *pv = puv + ySize / 4;
+    for (size_t y = 0; y < static_cast<size_t>(nHeight / 2); y++) {
+        for (size_t x = 0; x < static_cast<size_t>(nWidth / 2); x++) {
             pu[y * nPitch / 2 + x] = puv[y * nPitch + x * 2];
-            pQuad[y * nWidth / 2 + x] = puv[y * nPitch + x * 2 + 1];
+            pQuad[y * nPitch / 2 + x] = puv[y * nPitch + x * 2 + 1];
         }
     }
-    memcpy(pv, pQuad, nWidth * nHeight / 4);
+    memcpy(pv, pQuad, ySize / 4);
 }
 
 inline uint32_t alignToPower2(uint32_t val, uint32_t align) {
@@ -201,17 +202,17 @@ static void getYUVOffsets(int width,
                           GfxstreamFormat format,
                           uint32_t* yWidth,
                           uint32_t* yHeight,
-                          uint32_t* yOffsetBytes,
+                          uint64_t* yOffsetBytes,
                           uint32_t* yStridePixels,
                           uint32_t* yStrideBytes,
                           uint32_t* uWidth,
                           uint32_t* uHeight,
-                          uint32_t* uOffsetBytes,
+                          uint64_t* uOffsetBytes,
                           uint32_t* uStridePixels,
                           uint32_t* uStrideBytes,
                           uint32_t* vWidth,
                           uint32_t* vHeight,
-                          uint32_t* vOffsetBytes,
+                          uint64_t* vOffsetBytes,
                           uint32_t* vStridePixels,
                           uint32_t* vStrideBytes) {
     switch (format) {
@@ -228,13 +229,13 @@ static void getYUVOffsets(int width,
             // Chroma stride is 16 bytes aligned.
             *vWidth = width / 2;
             *vHeight = height / 2;
-            *vOffsetBytes = (*yStrideBytes) * (*yHeight);
+            *vOffsetBytes = uint64_t{*yStrideBytes} * (*yHeight);
             *vStridePixels = alignToPower2((*yStridePixels) / 2, 16);
             *vStrideBytes = (*vStridePixels);
 
             *uWidth = width / 2;
             *uHeight = height / 2;
-            *uOffsetBytes = (*vOffsetBytes) + ((*vStrideBytes) * (*vHeight));
+            *uOffsetBytes = (*vOffsetBytes) + uint64_t{*vStrideBytes} * (*vHeight);
             *uStridePixels = alignToPower2((*yStridePixels) / 2, 16);
             *uStrideBytes = *uStridePixels;
             break;
@@ -248,13 +249,13 @@ static void getYUVOffsets(int width,
 
             *uWidth = width / 2;
             *uHeight = height / 2;
-            *uOffsetBytes = (*yStrideBytes) * (*yHeight);
+            *uOffsetBytes = uint64_t{*yStrideBytes} * (*yHeight);
             *uStridePixels = (*yStridePixels) / 2;
             *uStrideBytes = *uStridePixels;
 
             *vWidth = width / 2;
             *vHeight = height / 2;
-            *vOffsetBytes = (*uOffsetBytes) + ((*uStrideBytes) * (*uHeight));
+            *vOffsetBytes = (*uOffsetBytes) + uint64_t{*uStrideBytes} * (*uHeight);
             *vStridePixels = (*yStridePixels) / 2;
             *vStrideBytes = (*vStridePixels);
             break;
@@ -268,7 +269,7 @@ static void getYUVOffsets(int width,
 
             *uWidth = width / 2;
             *uHeight = height / 2;
-            *uOffsetBytes = (*yStrideBytes) * (*yHeight);
+            *uOffsetBytes = uint64_t{*yStrideBytes} * (*yHeight);
             *uStridePixels = (*yStridePixels) / 2;
             *uStrideBytes = *uStridePixels;
 
@@ -288,7 +289,7 @@ static void getYUVOffsets(int width,
 
             *uWidth = width / 2;
             *uHeight = height / 2;
-            *uOffsetBytes = (*yStrideBytes) * (*yHeight);
+            *uOffsetBytes = uint64_t{*yStrideBytes} * (*yHeight);
             *uStridePixels = (*uWidth);
             *uStrideBytes = *uStridePixels  * /*bytes per pixel=*/2;
 
@@ -304,6 +305,22 @@ static void getYUVOffsets(int width,
             break;
         }
     }
+}
+
+// The bytes of an image of this size, its strides included. The size isn't negative, so 64 bits hold
+// it and every offset in it.
+static uint64_t getYUVDataSize(int width, int height, GfxstreamFormat format) {
+    uint64_t yOffsetBytes = 0, uOffsetBytes = 0, vOffsetBytes = 0;
+    uint32_t yWidth = 0, yHeight = 0, yStridePixels = 0, yStrideBytes = 0;
+    uint32_t uWidth = 0, uHeight = 0, uStridePixels = 0, uStrideBytes = 0;
+    uint32_t vWidth = 0, vHeight = 0, vStridePixels = 0, vStrideBytes = 0;
+    getYUVOffsets(width, height, format,
+                  &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
+                  &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
+                  &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes);
+
+    return uint64_t{yStrideBytes} * yHeight + uint64_t{uStrideBytes} * uHeight +
+           uint64_t{vStrideBytes} * vHeight;
 }
 
 // Allocates an OpenGL texture that is large enough for a single plane of
@@ -731,9 +748,10 @@ YUVConverter::YUVConverter(int width, int height, GfxstreamFormat format)
       mColorBufferFormat(format) {}
 
 void YUVConverter::init(int width, int height, GfxstreamFormat format) {
-    uint32_t yWidth, yHeight = 0, yOffsetBytes, yStridePixels = 0, yStrideBytes;
-    uint32_t uWidth, uHeight = 0, uOffsetBytes, uStridePixels = 0, uStrideBytes;
-    uint32_t vWidth, vHeight = 0, vOffsetBytes, vStridePixels = 0, vStrideBytes;
+    uint64_t yOffsetBytes, uOffsetBytes, vOffsetBytes;
+    uint32_t yWidth, yHeight = 0, yStridePixels = 0, yStrideBytes;
+    uint32_t uWidth, uHeight = 0, uStridePixels = 0, uStrideBytes;
+    uint32_t vWidth, vHeight = 0, vStridePixels = 0, vStrideBytes;
     getYUVOffsets(width, height, mFormat,
                   &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
                   &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
@@ -784,34 +802,30 @@ void YUVConverter::restoreGLState() {
     s_gles2.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mCurrIbo);
 }
 
-uint32_t YUVConverter::getDataSize() {
-    uint32_t yWidth = 0, yHeight = 0, yOffsetBytes = 0, yStridePixels = 0, yStrideBytes = 0;
-    uint32_t uWidth = 0, uHeight = 0, uOffsetBytes = 0, uStridePixels = 0, uStrideBytes = 0;
-    uint32_t vWidth = 0, vHeight = 0, vOffsetBytes = 0, vStridePixels = 0, vStrideBytes = 0;
-    getYUVOffsets(mWidth, mHeight, mFormat,
-                  &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
-                  &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
-                  &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes);
+uint64_t YUVConverter::getDataSize() const { return getYUVDataSize(mWidth, mHeight, mFormat); }
 
-    return yStrideBytes * yHeight + uStrideBytes * uHeight + vStrideBytes * vHeight;
+uint64_t YUVConverter::getUploadSize(GfxstreamFormat format, int width, int height) const {
+    // As in drawConvertFromFormat(): swapped textures keep their format.
+    return getYUVDataSize(width, height, mTexturesSwapped ? mFormat : format);
 }
 
 bool YUVConverter::canReadPixels() { return s_gles2.glGetTexImage != nullptr; }
 
-void YUVConverter::readPixels(uint8_t* pixels, uint32_t pixels_size) {
-    const uint32_t needed = getDataSize();
+bool YUVConverter::readPixels(uint8_t* pixels, uint64_t pixels_size) {
+    const uint64_t needed = getDataSize();
     if (pixels_size < needed) {
         const std::string formatString = ToString(mFormat);
         GFXSTREAM_ERROR(
-            "YUVConverter::readPixels failed for %dx%d (%s): output buffer size %u bytes is "
-            "smaller than required %u bytes.",
+            "YUVConverter::readPixels failed for %dx%d (%s): output buffer size %" PRIu64
+            " bytes is smaller than required %" PRIu64 " bytes.",
             mWidth, mHeight, formatString.c_str(), pixels_size, needed);
-        return;
+        return false;
     }
 
-    uint32_t yWidth, yHeight, yOffsetBytes, yStridePixels, yStrideBytes;
-    uint32_t uWidth, uHeight, uOffsetBytes, uStridePixels, uStrideBytes;
-    uint32_t vWidth, vHeight, vOffsetBytes, vStridePixels, vStrideBytes;
+    uint64_t yOffsetBytes, uOffsetBytes, vOffsetBytes;
+    uint32_t yWidth, yHeight, yStridePixels, yStrideBytes;
+    uint32_t uWidth, uHeight, uStridePixels, uStrideBytes;
+    uint32_t vWidth, vHeight, vStridePixels, vStrideBytes;
     getYUVOffsets(mWidth, mHeight, mFormat,
                   &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
                   &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
@@ -831,6 +845,7 @@ void YUVConverter::readPixels(uint8_t* pixels, uint32_t pixels_size) {
 
     // Read the Y plane last because so that we can use it as a scratch space.
     readYUVTex(mTextureY, mFormat, YuvPlane::Y, pixels + yOffsetBytes, yStridePixels);
+    return true;
 }
 
 void YUVConverter::swapTextures(GfxstreamFormat format, GLuint* textures, void* metadata) {
@@ -889,9 +904,10 @@ void YUVConverter::drawConvertFromFormat(GfxstreamFormat format, int x, int y, i
         return;
     }
 
-    uint32_t yWidth = 0, yHeight = 0, yOffsetBytes, yStridePixels = 0, yStrideBytes;
-    uint32_t uWidth = 0, uHeight = 0, uOffsetBytes, uStridePixels = 0, uStrideBytes;
-    uint32_t vWidth = 0, vHeight = 0, vOffsetBytes, vStridePixels = 0, vStrideBytes;
+    uint64_t yOffsetBytes, uOffsetBytes, vOffsetBytes;
+    uint32_t yWidth = 0, yHeight = 0, yStridePixels = 0, yStrideBytes;
+    uint32_t uWidth = 0, uHeight = 0, uStridePixels = 0, uStrideBytes;
+    uint32_t vWidth = 0, vHeight = 0, vStridePixels = 0, vStrideBytes;
     getYUVOffsets(width, height, mFormat,
                   &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
                   &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
