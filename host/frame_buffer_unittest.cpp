@@ -59,6 +59,7 @@
 #include "common/object_name_space.h"
 #include "common/saveable_texture.h"
 #include "gfxstream/host/stream_utils.h"
+#include "gfxstream/host/PixelDataSize.h"
 #include "host/gl/gles2_dec/gles2_opcodes.h"
 #undef OP_last
 #include "OpenGLESDispatch/DispatchTables.h"
@@ -12296,6 +12297,288 @@ TEST_F(FrameBufferEmulationGlImportTest, ImportsBufferAndColorBufferWithEmulatio
     peerVk->teardownVkColorBuffer(kPeerRgbCb);
     mFb->closeColorBuffer(kImportedCb);
     peerVk->teardownVkColorBuffer(kPeerCb);
+}
+
+TEST(PixelDataSizeTest, CountsAsGlDoes) {
+    PixelStore store;
+    auto size = [&](int w, int h, int d, GLenum format, GLenum type) {
+        return GetPixelDataSize(w, h, d, format, type, store);
+    };
+    EXPECT_EQ(16u * 16 * 4, size(16, 16, 1, GL_RGBA, GL_UNSIGNED_BYTE));
+    // Rows start at multiples of 4 bytes. The last one has no padding.
+    EXPECT_EQ(12u + 9, size(3, 2, 1, GL_RGB, GL_UNSIGNED_BYTE));
+    EXPECT_EQ(8u + 6, size(3, 2, 1, GL_RGB, GL_UNSIGNED_SHORT_5_6_5));
+    store.alignment = 1;
+    EXPECT_EQ(9u + 9, size(3, 2, 1, GL_RGB, GL_UNSIGNED_BYTE));
+    store = {.alignment = 4, .rowLength = 10, .skipPixels = 2, .skipRows = 3};
+    EXPECT_EQ((3u + 1) * 40 + (2 + 4) * 4, size(4, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE));
+    store = {.imageHeight = 5, .skipImages = 1};
+    EXPECT_EQ((1u + 2) * 5 * 16 + 1 * 16 + 16, size(4, 2, 3, GL_RGBA, GL_UNSIGNED_BYTE));
+
+    store = {};
+    EXPECT_EQ(8u, size(1, 1, 1, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV));
+    EXPECT_EQ(16u, size(1, 1, 1, GL_RGBA_INTEGER, GL_INT));
+    EXPECT_EQ(6u, size(1, 1, 1, GL_RGB, GL_HALF_FLOAT));
+    // GL has an error for these and reads nothing.
+    EXPECT_EQ(0u, size(0, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE));
+    EXPECT_EQ(0u, size(4, -1, 1, GL_RGBA, GL_UNSIGNED_BYTE));
+    EXPECT_EQ(0u, size(4, 4, 1, GL_RGBA, GL_TEXTURE_2D));
+
+    // 65536 x 65536 x 4 is 2^34, and the largest values don't wrap.
+    EXPECT_EQ(uint64_t{1} << 34, size(65536, 65536, 1, GL_RGBA, GL_UNSIGNED_BYTE));
+    constexpr int kMax = std::numeric_limits<int>::max();
+    store = {.alignment = 8, .rowLength = kMax, .imageHeight = kMax, .skipPixels = kMax,
+             .skipRows = kMax, .skipImages = kMax};
+    EXPECT_EQ(std::numeric_limits<uint64_t>::max(), size(kMax, kMax, kMax, GL_RGBA, GL_FLOAT));
+}
+
+// The pixel store values that the stub decoders below report.
+PixelStore sStubPack;
+PixelStore sStubUnpack;
+int sStubPixelCalls = 0;
+
+void StubPixelStoreGetIntegerv(GLenum pname, GLint* params) {
+    switch (pname) {
+        case GL_PACK_ALIGNMENT: *params = sStubPack.alignment; break;
+        case GL_PACK_ROW_LENGTH: *params = sStubPack.rowLength; break;
+        case GL_PACK_SKIP_PIXELS: *params = sStubPack.skipPixels; break;
+        case GL_PACK_SKIP_ROWS: *params = sStubPack.skipRows; break;
+        case GL_UNPACK_ALIGNMENT: *params = sStubUnpack.alignment; break;
+        case GL_UNPACK_ROW_LENGTH: *params = sStubUnpack.rowLength; break;
+        case GL_UNPACK_IMAGE_HEIGHT: *params = sStubUnpack.imageHeight; break;
+        case GL_UNPACK_SKIP_PIXELS: *params = sStubUnpack.skipPixels; break;
+        case GL_UNPACK_SKIP_ROWS: *params = sStubUnpack.skipRows; break;
+        case GL_UNPACK_SKIP_IMAGES: *params = sStubUnpack.skipImages; break;
+        default: ADD_FAILURE() << "glGetIntegerv of " << pname; break;
+    }
+}
+
+class StubGles1Decoder : public gl::GLESv1Decoder {
+  public:
+    StubGles1Decoder() {
+        initGL([](const char*, void*) -> void* { return nullptr; }, nullptr);
+        glGetError = []() -> GLenum { return GL_NO_ERROR; };
+    }
+};
+
+// A call with pixels: its opcode, the parameters before the pixels, and how many bytes it needs.
+struct PixelCall {
+    uint32_t opcode;
+    std::vector<uint32_t> params;
+    uint32_t needed;
+    bool output = false;
+    bool nullAllowed = false;
+};
+
+template <typename Decoder>
+void ExpectPixelCallsNeedTheirBytes(Decoder& decoder, const std::vector<PixelCall>& calls) {
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator checksumCalc;
+    for (const PixelCall& call : calls) {
+        SCOPED_TRACE(call.opcode);
+        // Whether the call reaches GL when the packet has |size| bytes for it.
+        auto reaches = [&](uint32_t size) {
+            WirePacket pkt(call.opcode);
+            for (uint32_t param : call.params) pkt.Put32(param);
+            if (call.output) {
+                pkt.Put32(size);
+            } else {
+                const std::vector<uint8_t> pixels(size, 0x5A);
+                pkt.PutBuffer(pixels.data(), pixels.size());
+            }
+            sStubPixelCalls = 0;
+            EXPECT_EQ(pkt.size(), decoder.decode(pkt.data(), pkt.size(), &ioStream, &checksumCalc));
+            EXPECT_EQ(static_cast<GLenum>(sStubPixelCalls ? GL_NO_ERROR : GL_INVALID_VALUE),
+                      decoder.getGLerror());
+            return sStubPixelCalls == 1;
+        };
+        EXPECT_TRUE(reaches(call.needed));
+        EXPECT_TRUE(reaches(call.needed + 1));
+        EXPECT_FALSE(reaches(call.needed - 1));
+        EXPECT_EQ(call.nullAllowed, reaches(0));
+    }
+}
+
+TEST(DecoderHardeningReproTest, Gles2PixelCallsNeedTheirBytes) {
+    StubGles2Decoder gl2;
+    gl2.glGetIntegerv = StubPixelStoreGetIntegerv;
+    gl2.glReadPixels = [](GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, GLvoid*) {
+        ++sStubPixelCalls;
+    };
+    gl2.glTexImage2D = [](GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum,
+                          const GLvoid*) { ++sStubPixelCalls; };
+    gl2.glTexSubImage2D = [](GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum,
+                             const GLvoid*) { ++sStubPixelCalls; };
+    gl2.glTexImage3D = [](GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum,
+                          const GLvoid*) { ++sStubPixelCalls; };
+    gl2.glTexSubImage3D = [](GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum,
+                             GLenum, const GLvoid*) { ++sStubPixelCalls; };
+    gl2.glTexImage3DOES = [](GLenum, GLint, GLenum, GLsizei, GLsizei, GLsizei, GLint, GLenum,
+                             GLenum, const GLvoid*) { ++sStubPixelCalls; };
+    gl2.glTexSubImage3DOES = [](GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei,
+                                GLenum, GLenum, const GLvoid*) { ++sStubPixelCalls; };
+
+    // 5 x 4 (x 3) pixels of GL_RGB bytes.
+    constexpr uint32_t kFormat = GL_RGB, kType = GL_UNSIGNED_BYTE;
+    auto calls = [&](uint32_t read, uint32_t image2d, uint32_t image3d) {
+        return std::vector<PixelCall>{
+            {OP_glReadPixels, {0, 0, 5, 4, kFormat, kType}, read, true},
+            {OP_glTexImage2D, {GL_TEXTURE_2D, 0, GL_RGB, 5, 4, 0, kFormat, kType}, image2d, false,
+             true},
+            {OP_glTexSubImage2D, {GL_TEXTURE_2D, 0, 0, 0, 5, 4, kFormat, kType}, image2d},
+            {OP_glTexImage3D, {GL_TEXTURE_3D, 0, GL_RGB, 5, 4, 3, 0, kFormat, kType}, image3d,
+             false, true},
+            {OP_glTexSubImage3D, {GL_TEXTURE_3D, 0, 0, 0, 0, 5, 4, 3, kFormat, kType}, image3d},
+            {OP_glTexImage3DOES, {GL_TEXTURE_3D, 0, GL_RGB, 5, 4, 3, 0, kFormat, kType}, image3d,
+             false, true},
+            {OP_glTexSubImage3DOES, {GL_TEXTURE_3D, 0, 0, 0, 0, 5, 4, 3, kFormat, kType}, image3d},
+        };
+    };
+    sStubPack = {};
+    sStubUnpack = {};
+    ExpectPixelCallsNeedTheirBytes(gl2, calls(3 * 16 + 15, 3 * 16 + 15, 11 * 16 + 15));
+
+    // Rows of 7 and 9 pixels take 21 and 27 bytes.
+    sStubPack = {.alignment = 1, .rowLength = 7, .skipPixels = 2, .skipRows = 1};
+    sStubUnpack = {.alignment = 2, .rowLength = 9, .imageHeight = 6, .skipPixels = 1,
+                   .skipRows = 2, .skipImages = 1};
+    ExpectPixelCallsNeedTheirBytes(
+        gl2, calls((1 + 3) * 21 + 7 * 3, (2 + 3) * 28 + 6 * 3, ((1 + 2) * 6 + 2 + 3) * 28 + 6 * 3));
+}
+
+TEST(DecoderHardeningReproTest, Gles1PixelCallsNeedTheirBytes) {
+    StubGles1Decoder gl1;
+    gl1.glGetIntegerv = StubPixelStoreGetIntegerv;
+    gl1.glReadPixels = [](GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, GLvoid*) {
+        ++sStubPixelCalls;
+    };
+    gl1.glTexImage2D = [](GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum,
+                          const GLvoid*) { ++sStubPixelCalls; };
+    gl1.glTexSubImage2D = [](GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum,
+                             const GLvoid*) { ++sStubPixelCalls; };
+    gl1.glExtGetTexSubImageQCOM = [](GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei,
+                                     GLenum, GLenum, GLvoid*) { ++sStubPixelCalls; };
+
+    // The opcodes of gles1_opcodes.h, whose names are those of gles2_opcodes.h.
+    constexpr uint32_t kReadPixels = 1143, kTexImage2D = 1158, kTexSubImage2D = 1163,
+                       kExtGetTexSubImageQCOM = 1307;
+    constexpr uint32_t kFormat = GL_RGB, kType = GL_UNSIGNED_BYTE;
+    sStubPack = {.alignment = 1};
+    sStubUnpack = {.alignment = 8};
+    ExpectPixelCallsNeedTheirBytes(
+        gl1, {{kReadPixels, {0, 0, 5, 4, kFormat, kType}, 4 * 15, true},
+              {kTexImage2D, {GL_TEXTURE_2D, 0, GL_RGB, 6, 4, 0, kFormat, kType}, 3 * 24 + 18, false,
+               true},
+              {kTexSubImage2D, {GL_TEXTURE_2D, 0, 0, 0, 6, 4, kFormat, kType}, 3 * 24 + 18},
+              {kExtGetTexSubImageQCOM,
+               {GL_TEXTURE_2D, 0, 0, 0, 0, 5, 4, 3, kFormat, kType},
+               12 * 15,
+               true}});
+}
+
+// With the real GL: the values come from the current context, asking for them leaves no error, and
+// a refused call changes nothing.
+TEST_F(FrameBufferTest, PixelCallsUseTheContextsPixelStore) {
+    constexpr GLsizei kSide = 4;
+    for (gl::GLESApi api : {gl::GLESApi_2, gl::GLESApi_3_0}) {
+        SCOPED_TRACE(api);
+        const HandleType context = mFb->createEmulatedEglContext(0, 0, api);
+        const HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+        ASSERT_TRUE(mFb->bindContext(context, surface, surface));
+        auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
+        GuardedReplyStream ioStream;
+        ChecksumCalculator checksumCalc;
+        while (gl2.getGLerror() != GL_NO_ERROR) {
+        }
+
+        GLuint texture = 0, fbo = 0;
+        gl2.glGenTextures(1, &texture);
+        gl2.glBindTexture(GL_TEXTURE_2D, texture);
+        auto upload = [&](uint32_t opcode, uint8_t value, uint32_t size) {
+            WirePacket pkt(opcode);
+            pkt.Put32(GL_TEXTURE_2D).Put32(0);
+            if (opcode == OP_glTexImage2D) {
+                pkt.Put32(GL_RGBA).Put32(kSide).Put32(kSide).Put32(0);
+            } else {
+                pkt.Put32(0).Put32(0).Put32(kSide).Put32(kSide);
+            }
+            pkt.Put32(GL_RGBA).Put32(GL_UNSIGNED_BYTE);
+            const std::vector<uint8_t> pixels(size, value);
+            pkt.PutBuffer(pixels.data(), pixels.size());
+            EXPECT_EQ(pkt.size(), gl2.decode(pkt.data(), pkt.size(), &ioStream, &checksumCalc));
+            return gl2.getGLerror();
+        };
+        constexpr uint32_t kFull = kSide * kSide * 4;
+        EXPECT_EQ((GLenum)GL_NO_ERROR, upload(OP_glTexImage2D, 0x11, kFull));
+        gl2.glGenFramebuffers(1, &fbo);
+        gl2.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        gl2.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+        auto contents = [&] {
+            std::vector<uint8_t> out(kFull, 0);
+            gl2.glReadPixels(0, 0, kSide, kSide, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
+            return out;
+        };
+
+        EXPECT_EQ((GLenum)GL_INVALID_VALUE, upload(OP_glTexSubImage2D, 0x22, kFull - 1));
+        EXPECT_EQ(std::vector<uint8_t>(kFull, 0x11), contents());
+        EXPECT_EQ((GLenum)GL_NO_ERROR, upload(OP_glTexSubImage2D, 0x33, kFull));
+        EXPECT_EQ(std::vector<uint8_t>(kFull, 0x33), contents());
+
+        if (api == GLESApi_3_0) {
+            gl2.glPixelStorei(GL_UNPACK_ROW_LENGTH, 6);
+            gl2.glPixelStorei(GL_UNPACK_SKIP_ROWS, 2);
+            gl2.glPixelStorei(GL_UNPACK_SKIP_PIXELS, 1);
+            constexpr uint32_t kNeeded = (2 + 3) * 24 + 5 * 4;
+            EXPECT_EQ((GLenum)GL_INVALID_VALUE, upload(OP_glTexSubImage2D, 0x44, kNeeded - 1));
+            EXPECT_EQ(std::vector<uint8_t>(kFull, 0x33), contents());
+            EXPECT_EQ((GLenum)GL_NO_ERROR, upload(OP_glTexSubImage2D, 0x55, kNeeded));
+            EXPECT_EQ(std::vector<uint8_t>(kFull, 0x55), contents());
+        }
+
+        EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+        mFb->destroyEmulatedEglWindowSurface(surface);
+        mFb->destroyEmulatedEglContext(context);
+    }
+}
+
+// Prints how fast the decoder uploads pixels, for a comparison by hand.
+TEST_F(FrameBufferTest, TextureUploadRate) {
+    const HandleType context = mFb->createEmulatedEglContext(0, 0, GLESApi_3_0);
+    const HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_TRUE(mFb->bindContext(context, surface, surface));
+    auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
+    GuardedReplyStream ioStream;
+    ChecksumCalculator checksumCalc;
+    GLuint texture = 0;
+    gl2.glGenTextures(1, &texture);
+    gl2.glBindTexture(GL_TEXTURE_2D, texture);
+    for (GLsizei side : {1, 16, 64, 256, 1024}) {
+        gl2.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, side, side, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                         nullptr);
+        const std::vector<uint8_t> pixels(side * side * 4, 0x5A);
+        WirePacket pkt(OP_glTexSubImage2D);
+        pkt.Put32(GL_TEXTURE_2D).Put32(0).Put32(0).Put32(0).Put32(side).Put32(side).Put32(GL_RGBA)
+            .Put32(GL_UNSIGNED_BYTE).PutBuffer(pixels.data(), pixels.size());
+        std::vector<double> rounds;
+        for (int round = 0; round < 7; ++round) {
+            const int count = side >= 1024 ? 100 : 2000;
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < count; ++i) {
+                gl2.decode(pkt.data(), pkt.size(), &ioStream, &checksumCalc);
+            }
+            gl2.glFinish();
+            const std::chrono::duration<double, std::micro> took =
+                std::chrono::steady_clock::now() - start;
+            rounds.push_back(took.count() / count);
+        }
+        std::sort(rounds.begin(), rounds.end());
+        printf("TextureUploadRate %dx%d: median %.3f us, fastest %.3f us per upload\n", side, side,
+               rounds[rounds.size() / 2], rounds.front());
+    }
+    EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglWindowSurface(surface);
+    mFb->destroyEmulatedEglContext(context);
 }
 
 TEST_F(FrameBufferTest, ReadColorBufferNeedsAPlaceForThePixels) {
