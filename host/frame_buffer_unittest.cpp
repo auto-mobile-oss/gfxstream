@@ -3518,6 +3518,98 @@ TEST_F(RenderThreadDeadlockTest, ExpValidCommandWhenChannelProcessDies) {
         teardown.join();
     }
 }
+// ---- Throwaway experiments, round 2. Not for upstream.
+namespace teardown_exp2 {
+
+uint32_t EnvU32(const char* name, uint32_t fallback) {
+    const char* value = std::getenv(name);
+    return value ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : fallback;
+}
+
+// Run under gdb, which stops at SIGUSR2 and prints every thread's stack, then lets it go on.
+void Stacks(const char* why) {
+    std::fprintf(stderr, "=== STACKS: %s\n", why);
+    std::fflush(stderr);
+    raise(SIGUSR2);
+}
+
+RenderChannel::Buffer ChannelBytes(const std::vector<uint8_t>& packet) {
+    RenderChannel::Buffer buffer;
+    buffer.resize(4 + packet.size());
+    std::memset(buffer.data(), 0, 4);
+    std::memcpy(buffer.data() + 4, packet.data(), packet.size());
+    return buffer;
+}
+
+std::vector<uint8_t> Malformed(uint32_t seqno) {
+    std::vector<uint8_t> packet(12, 0);
+    const uint32_t opcode = 200000000;  // OP_vkCreateInstance
+    const uint32_t packetLen = 12;
+    std::memcpy(packet.data(), &opcode, sizeof(opcode));
+    std::memcpy(packet.data() + 4, &packetLen, sizeof(packetLen));
+    std::memcpy(packet.data() + 8, &seqno, sizeof(seqno));
+    return packet;
+}
+
+// ReproDeadlockOnTeardown's own teardown, as upstream has it: on a timeout the thread is left.
+void ChannelTeardown(FrameBuffer* fb, uint32_t contextId, std::unique_ptr<RenderChannelImpl> channel,
+                     const char* what) {
+    auto promise = std::make_shared<std::promise<void>>();
+    std::future<void> future = promise->get_future();
+    std::thread teardown([fb, contextId, channel = std::move(channel), promise]() mutable {
+        fb->signalGuestProcessDead(contextId);
+        fb->waitForAllPendingCleanups();
+        channel->stop();
+        channel.reset();
+        promise->set_value();
+    });
+    if (future.wait_for(std::chrono::seconds(3)) == std::future_status::timeout) {
+        Stacks(what);
+        teardown.detach();
+        ADD_FAILURE() << "Deadlock detected! " << what;
+    } else {
+        teardown.join();
+    }
+}
+
+}  // namespace teardown_exp2
+
+// ReproDeadlockOnTeardown as upstream has it, with its number and sleep from the environment and
+// stacks at the timeout. After a timeout the run goes on as upstream's does, to the crash.
+TEST_F(RenderThreadDeadlockTest, Exp2MalformedChannelAsUpstream) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) GTEST_SKIP();
+    const uint32_t contextId = 12345;
+    fb->createGraphicsProcessResources(contextId);
+    auto channel = std::make_unique<RenderChannelImpl>(nullptr, contextId);
+    const uint32_t seqno = teardown_exp2::EnvU32("EXP_SEQNO", 2);
+    const uint32_t sleepMs = teardown_exp2::EnvU32("EXP_SLEEP_MS", 80);
+    std::fprintf(stderr, "EXP2 channel malformed seqno=%u sleep=%u ms\n", seqno, sleepMs);
+    channel->tryWrite(teardown_exp2::ChannelBytes(teardown_exp2::Malformed(seqno)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+    teardown_exp2::ChannelTeardown(fb, contextId, std::move(channel),
+                                   "channel teardown timed out after 3 s");
+}
+
+// A valid, complete command in its turn (number 1) through a channel, then the same teardown.
+TEST_F(RenderThreadDeadlockTest, Exp2InOrderValidChannel) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) GTEST_SKIP();
+    const uint32_t contextId = 12700;
+    fb->createGraphicsProcessResources(contextId);
+    auto channel = std::make_unique<RenderChannelImpl>(nullptr, contextId);
+    std::fprintf(stderr, "EXP2 channel valid seqno=1\n");
+    channel->tryWrite(
+        teardown_exp2::ChannelBytes(seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(1)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    teardown_exp2::ChannelTeardown(fb, contextId, std::move(channel),
+                                   "channel teardown timed out after 3 s");
+}
+
+// ---- End of round 2.
+
 // ---- End of the throwaway experiments.
 
 TEST_F(FrameBufferTest, CleanupProcGLObjects) {
