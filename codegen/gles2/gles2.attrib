@@ -1898,3 +1898,25 @@ glGetProgramResourceIndex
 glGetProgramResourceLocation
     decoder_check inptr_name.get() != nullptr && size_name > 0 && static_cast<const char*>(inptr_name.get())[size_name - 1] == '\0'
     decoder_check_retval -1
+
+# Pixels, counted with the glPixelStorei() values of the context. No bytes are no pixels.
+glReadPixels
+    decoder_check gles2PackFits(this, size_pixels, var_width, var_height, var_format, var_type)
+
+glTexImage2D
+    decoder_check size_pixels == 0 || gles2UnpackFits(this, size_pixels, var_width, var_height, var_format, var_type)
+
+glTexSubImage2D
+    decoder_check gles2UnpackFits(this, size_pixels, var_width, var_height, var_format, var_type)
+
+glTexImage3DOES
+    decoder_check size_pixels == 0 || gles2UnpackFits3D(this, size_pixels, var_width, var_height, var_depth, var_format, var_type)
+
+glTexSubImage3DOES
+    decoder_check gles2UnpackFits3D(this, size_pixels, var_width, var_height, var_depth, var_format, var_type)
+
+glTexImage3D
+    decoder_check size_data == 0 || gles2UnpackFits3D(this, size_data, var_width, var_height, var_depth, var_format, var_type)
+
+glTexSubImage3D
+    decoder_check gles2UnpackFits3D(this, size_data, var_width, var_height, var_depth, var_format, var_type)

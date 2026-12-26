@@ -25063,7 +25063,8 @@ TEST(VkDecoderGlobalStateExternalBlobTest,
 // The size of the buffer that a copy of a whole image of ASTC data asks for. Nothing if it asks for
 // none. The data isn't read: the buffer isn't created.
 std::optional<VkDeviceSize> AstcDecompressedSize(uint32_t side, uint32_t block, uint32_t layerCount,
-                                                 size_t astcDataSize) {
+                                                 size_t astcDataSize, uint32_t imageLayers = 1,
+                                                 uint32_t depth = 1) {
     static std::optional<VkDeviceSize> sBufferSize;
     sBufferSize.reset();
     VulkanDispatch vk = {};
@@ -25073,11 +25074,11 @@ std::optional<VkDeviceSize> AstcDecompressedSize(uint32_t side, uint32_t block, 
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     };
 
-    AstcTexture texture(&vk, VK_NULL_HANDLE, VK_NULL_HANDLE, {side, side, 1}, block, block,
-                        &AstcCpuDecompressor::get());
+    AstcTexture texture(&vk, VK_NULL_HANDLE, VK_NULL_HANDLE, {side, side, depth}, imageLayers,
+                        block, block, &AstcCpuDecompressor::get());
     VkBufferImageCopy region = {};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layerCount};
-    region.imageExtent = {side, side, 1};
+    region.imageExtent = {side, side, depth};
     uint8_t unread = 0;
     texture.on_vkCmdCopyBufferToImage(VK_NULL_HANDLE, &unread, astcDataSize, VK_NULL_HANDLE,
                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
@@ -25101,7 +25102,14 @@ TEST(AstcTextureTest, CompressedSizeOfALargeImageHasFullWidth) {
 TEST(AstcTextureTest, OneLayerAtATime) {
     constexpr size_t kLayer = 4 * 4 * 16;
     EXPECT_EQ(std::optional<VkDeviceSize>(16 * 16 * 4), AstcDecompressedSize(16, 4, 1, kLayer));
-    EXPECT_EQ(std::nullopt, AstcDecompressedSize(16, 4, 2, 2 * kLayer));
+    EXPECT_EQ(std::nullopt, AstcDecompressedSize(16, 4, 2, 2 * kLayer, 2));
+    // The layers that are left: one of one, and two of two.
+    EXPECT_EQ(std::optional<VkDeviceSize>(16 * 16 * 4),
+              AstcDecompressedSize(16, 4, VK_REMAINING_ARRAY_LAYERS, kLayer));
+    EXPECT_EQ(std::nullopt,
+              AstcDecompressedSize(16, 4, VK_REMAINING_ARRAY_LAYERS, 2 * kLayer, 2));
+    // And one slice.
+    EXPECT_EQ(std::nullopt, AstcDecompressedSize(16, 4, 1, 2 * kLayer, 1, 2));
 }
 
 }  // namespace

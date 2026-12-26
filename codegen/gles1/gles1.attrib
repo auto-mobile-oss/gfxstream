@@ -816,3 +816,16 @@ glExtGetProgramsQCOM
 
 glReadnPixelsEXT
     decoder_check var_bufSize >= 0 && static_cast<uint64_t>(var_bufSize) <= size_data
+
+# Pixels, counted with the glPixelStorei() values of the context. No bytes are no pixels.
+glReadPixels
+    decoder_check gles1PackFits(this, size_pixels, var_width, var_height, 1, var_format, var_type)
+
+glTexImage2D
+    decoder_check size_pixels == 0 || gles1UnpackFits(this, size_pixels, var_width, var_height, var_format, var_type)
+
+glTexSubImage2D
+    decoder_check gles1UnpackFits(this, size_pixels, var_width, var_height, var_format, var_type)
+
+glExtGetTexSubImageQCOM
+    decoder_check gles1PackFits(this, size_texels, var_width, var_height, var_depth, var_format, var_type)
