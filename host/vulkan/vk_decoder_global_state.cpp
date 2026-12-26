@@ -1782,7 +1782,11 @@ class VkDecoderGlobalState::Impl {
                 const auto& device = it->second.device;
                 const auto& deviceInfo = gfxstream::base::find(mDeviceInfo, device);
                 VulkanDispatch* dvk = dispatch_VkDevice(deviceInfo->boxed);
-                dvk->vkResetFences(device, 1, &unboxedFence);
+                // Submissions are not replayed, so nothing is pending on the fence, even if it was
+                // in flight when the snapshot was saved.
+                if (dvk->vkResetFences(device, 1, &unboxedFence) == VK_SUCCESS) {
+                    it->second.setState(FenceInfo::State::kNotWaitable);
+                }
             }
 #ifdef CONFIG_AEMU
             if (!mInstanceInfo.empty()) {
