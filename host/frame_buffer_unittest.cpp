@@ -12710,6 +12710,17 @@ TEST_F(FrameBufferTest, TextureUploadRate) {
                 std::chrono::steady_clock::now() - start;
             rounds.push_back(took.count() / count);
         }
+        {
+            bool fits = true;
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < 100000; ++i) {
+                fits &= gles2UnpackFits(&gl2, pixels.size(), side, side, GL_RGBA, GL_UNSIGNED_BYTE);
+            }
+            const std::chrono::duration<double, std::micro> took =
+                std::chrono::steady_clock::now() - start;
+            EXPECT_TRUE(fits);
+            printf("TextureUploadRate: the check takes %.4f us\n", took.count() / 100000);
+        }
         std::sort(rounds.begin(), rounds.end());
         printf("TextureUploadRate %dx%d: median %.3f us, fastest %.3f us per upload\n", side, side,
                rounds[rounds.size() / 2], rounds.front());
