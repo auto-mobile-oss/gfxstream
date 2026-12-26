@@ -3386,6 +3386,87 @@ TEST_F(RenderThreadDeadlockTest, DetachedRingOfADeadGuestEndsUnfinishedLargeTran
     destroyContextInsideLargeTransfer(/*ctxId=*/12376, /*ringDetached=*/true);
 }
 
+// A guest process sends its first Vulkan command and dies before the host's render thread reads
+// it. Its kernel detaches the ring's blob, whose handle the frontend destroys later on the cleanup
+// thread, and then destroys the context, which removes the process. The render thread reads the
+// command only then, so it finds no process. The command is dropped instead of taking a turn of a
+// counter that is gone, and the thread reads on.
+TEST_F(RenderThreadDeadlockTest, FirstCommandOfAProcessThatIsGoneIsDropped) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
+    }
+
+    constexpr uint32_t kCtxId = 12377;
+    constexpr uint32_t kResourceId = 1;
+    auto renderer = std::make_shared<RendererImpl>();
+    seqno_drain_test::InstallRendererConsumer(renderer);
+    auto ops = GetAsgOperations();
+
+    FeatureSet blobFeatures = {};
+    struct stream_renderer_create_blob blobArgs = {
+        .blob_mem = STREAM_BLOB_MEM_HOST3D,
+        .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+        .blob_id = 0,
+        .size = kAsgConsumerRingStorageSize + kAsgWriteBufferSize,
+    };
+    auto resourceOpt = VirtioGpuResource::Create(blobFeatures, /*pageSize=*/4096, kCtxId,
+                                                 kResourceId, /*createArgs=*/nullptr, &blobArgs,
+                                                 /*handle=*/nullptr);
+    ASSERT_TRUE(resourceOpt.has_value());
+    auto contextOpt = VirtioGpuContext::Create(renderer, kCtxId, "gone-process", /*capsetId=*/0);
+    ASSERT_TRUE(contextOpt.has_value());
+    seqno_drain_test::AsgProcessGuard guard{fb, kCtxId};
+
+    ASSERT_EQ(0, contextOpt->CreateAddressSpaceGraphicsInstance(ops, *resourceOpt));
+    const auto asgIt = contextOpt->AsgInstances().find(kResourceId);
+    ASSERT_NE(asgIt, contextOpt->AsgInstances().end());
+    const uint32_t asgHandle = asgIt->second;
+
+    void* mappedAddr = nullptr;
+    uint64_t mappedSize = 0;
+    ASSERT_EQ(0, resourceOpt->Map(&mappedAddr, &mappedSize));
+    ASSERT_NE(nullptr, mappedAddr);
+    asg_context guestCtx = seqno_drain_test::AttachAsgView(static_cast<char*>(mappedAddr));
+    uint32_t writeOffset = 0;
+    auto notify = [ops, asgHandle]() {
+        AddressSpaceDevicePingInfo ping = {.metadata = ASG_NOTIFY_AVAILABLE};
+        ops.ping_at_hva(asgHandle, &ping);
+    };
+    ASSERT_TRUE(seqno_drain_test::PerformAsgHandshake(notify, guestCtx, writeOffset));
+
+    const std::optional<uint32_t> detachedRing =
+        contextOpt->TakeAddressSpaceGraphicsHandle(kResourceId);
+    ASSERT_TRUE(detachedRing.has_value());
+    ASSERT_EQ(0, contextOpt->Destroy(ops));
+    ASSERT_EQ(nullptr, fb->getProcessResources(kCtxId));
+    guard.signalDeadOnExit = false;
+
+    // What the guest sent before it died, as the render thread gets to it: a numbered command, then
+    // one with a reply, which shows that the thread read past the first.
+    const auto command = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/1, /*traceId=*/377);
+    seqno_drain_test::SendAsgBytes(notify, guestCtx, writeOffset, command.data(),
+                                   static_cast<uint32_t>(command.size()));
+    const uint32_t getRendererVersion[] = {OP_rcGetRendererVersion, 8};
+    seqno_drain_test::SendAsgBytes(notify, guestCtx, writeOffset, getRendererVersion,
+                                   sizeof(getRendererVersion));
+    EXPECT_TRUE(seqno_drain_test::WaitAsgReplyBytes(guestCtx, sizeof(GLint),
+                                                    seqno_drain_test::kWaitTimeout));
+
+    auto destroyPromise = std::make_shared<std::promise<void>>();
+    std::future<void> destroyFuture = destroyPromise->get_future();
+    seqno_drain_test::ScopedJoinThread destroyWorker{
+        std::thread([ops, ring = *detachedRing, destroyPromise]() {
+            ops.destroy_handle(ring);
+            destroyPromise->set_value();
+        }),
+        {},
+    };
+    EXPECT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)))
+        << "the detached ring's render thread didn't finish";
+}
+
 TEST_F(FrameBufferTest, CleanupProcGLObjects) {
     if (!mFb->hasEmulationGl()) {
         GTEST_SKIP() << "GL emulation not enabled.";
