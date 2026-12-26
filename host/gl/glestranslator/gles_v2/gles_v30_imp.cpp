@@ -495,7 +495,8 @@ static void internal_glWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeo
 }
 
 // The EGL translator's waits: for the fences of images and of EmulatedEglFenceSync, which are both
-// flushed when they are made. A guest's own GLES 3.0 fence may not be, so its waits must not flush.
+// flushed when they are made. A guest's own GLES 3.0 fence may not be, so its waits don't add a
+// flush (internal_glWaitSync above). Other calls of the same context can still flush them.
 static void internal_waitForFlushedFence(GLsync wait_on, GLbitfield, GLuint64) {
     GET_CTX();
     ctx->waitForFlushedFence(wait_on);

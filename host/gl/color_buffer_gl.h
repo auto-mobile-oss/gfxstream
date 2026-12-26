@@ -241,6 +241,10 @@ class ColorBufferGl {
 
     bool isReadbackToFormatSupported(GfxstreamFormat outputFormat);
 
+    // Destroys m_eglImage before another image replaces it. The image owns the fence in m_sync,
+    // which is deleted with it, so m_sync must not outlive it.
+    void destroyEglImageAndFence();
+
     const GLuint m_width = 0;
     const GLuint m_height = 0;
     GfxstreamFormat m_format;

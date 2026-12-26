@@ -1615,11 +1615,12 @@ EGLAPI void EGLAPIENTRY eglBlitFromCurrentReadBufferANDROID(EGLDisplay dpy, EGLI
 // the write operations on |image| have finished on the GPU when we start
 // reading, so we call eglSetImageFenceANDROID at the end of writing operations
 // in Thread A, and then wait on the fence in Thread B.
+// The image owns the fence. For an unknown |image| there is none: returns null.
 EGLAPI void* EGLAPIENTRY eglSetImageFenceANDROID(EGLDisplay dpy, EGLImageKHR image) {
     unsigned int imagehndl = SafeUIntFromPointer(image);
     ImagePtr img = getEGLImage(imagehndl);
     const GLESiface* iface = g_eglInfo->getIface(GLES_2_0);
-    if (!img) return iface->fenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!img) return nullptr;
 
     if (img->sync) {
         iface->deleteSync((GLsync)img->sync);
