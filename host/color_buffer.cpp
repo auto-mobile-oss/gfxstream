@@ -655,6 +655,11 @@ bool ColorBuffer::Impl::readToBytes(int x, int y, int width, int height,
                                     uint64_t outPixelsSize) {
     touch();
 
+    if (!outPixels) {
+        GFXSTREAM_ERROR("Failed to read ColorBuffer:%u: null pixels pointer.", mHandle);
+        return false;
+    }
+
 #if GFXSTREAM_ENABLE_HOST_GLES
     if (mColorBufferGl && (supportsColorBufferGlByteSync(mFormat) || !mColorBufferVk)) {
         std::lock_guard<std::mutex> lock(mSyncMutex);
@@ -785,6 +790,11 @@ bool ColorBuffer::Impl::readYuvFromVk(int x, int y, int width, int height, void*
 bool ColorBuffer::Impl::readYuvToBytes(int x, int y, int width, int height, void* outPixels,
                                        uint32_t outPixelsSize) {
     touch();
+
+    if (!outPixels) {
+        GFXSTREAM_ERROR("Failed to read ColorBuffer:%u: null pixels pointer.", mHandle);
+        return false;
+    }
 
 #if GFXSTREAM_ENABLE_HOST_GLES
     if (mColorBufferGl && (supportsColorBufferGlByteSync(mFormat) || !mColorBufferVk)) {
@@ -917,7 +927,8 @@ bool ColorBuffer::Impl::updateFromBytes(int x, int y, int width, int height,
             }
             // The full-frame Vulkan write above succeeded, so GL holds nothing newer to flush.
             mGlTexDirty = false;
-            return mColorBufferGl->subUpdate(x, y, width, height, pixelsFormat, pixels, metadata);
+            return mColorBufferGl->subUpdate(x, y, width, height, pixelsFormat, pixels, pixelsSize,
+                                             metadata);
         }
         if (mColorBufferVk && mHasVkImageBacking && !mGlAndVkAreSharingExternalMemory &&
             cannotReadYuvGl) {
@@ -947,7 +958,8 @@ bool ColorBuffer::Impl::updateFromBytes(int x, int y, int width, int height,
                 return false;
             }
         }
-        bool res = mColorBufferGl->subUpdate(x, y, width, height, pixelsFormat, pixels, metadata);
+        bool res = mColorBufferGl->subUpdate(x, y, width, height, pixelsFormat, pixels, pixelsSize,
+                                             metadata);
         if (res) {
             return flushFromGlLocked();
         }

@@ -96,7 +96,7 @@ class ReadbackWorkerGl : public ReadbackWorker {
         uint32_t mPrevReadPixelsIndex = 1;
         uint32_t mMapCopyIndex = 0;
         bool mIsCopying = false;
-        uint32_t mBufferSize = 0;
+        uint64_t mBufferSize = 0;
         std::vector<GLuint> mBuffers = {};
         uint32_t m_readbackCount = 0;
         uint32_t mDisplayId = 0;

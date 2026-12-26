@@ -63,10 +63,13 @@ class YUVConverter {
     void drawConvertFromFormat(GfxstreamFormat format, int x, int y, int width, int height,
                                const char* pixels, void* metadata = nullptr);
 
-    uint32_t getDataSize();
+    // The bytes of the image as it is now.
+    uint64_t getDataSize() const;
+    // The bytes drawConvertFromFormat() reads from its pixels.
+    uint64_t getUploadSize(GfxstreamFormat format, int width, int height) const;
     // read YUV data into pixels, exactly pixels_size bytes;
-    // if size mismatches, will read nothing.
-    void readPixels(uint8_t* pixels, uint32_t pixels_size);
+    // if size mismatches, will read nothing and return false.
+    bool readPixels(uint8_t* pixels, uint64_t pixels_size);
 
     // Returns true if the active GLES dispatch provides glGetTexImage for YUV texture readback.
     static bool canReadPixels();

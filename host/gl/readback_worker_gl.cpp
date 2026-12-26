@@ -30,7 +30,7 @@ namespace host {
 namespace gl {
 
 ReadbackWorkerGl::TrackedDisplay::TrackedDisplay(uint32_t displayId, uint32_t w, uint32_t h)
-    : mBufferSize(4 * w * h /* RGBA8 (4 bpp) */),
+    : mBufferSize(uint64_t{4} * w * h /* RGBA8 (4 bpp) */),
       mBuffers(4 /* mailbox */,
                0),  // Note, last index is used for duplicating buffer on flush
       mDisplayId(displayId) {}

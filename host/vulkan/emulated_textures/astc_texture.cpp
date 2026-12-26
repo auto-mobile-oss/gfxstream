@@ -179,7 +179,7 @@ void AstcTexture::on_vkCmdCopyBufferToImageImpl(VkCommandBuffer commandBuffer, u
     struct RegionInfo {
         uint32_t width;           // actual width (ie: mipmap width)
         uint32_t height;          // actual height (ie: mipmap height)
-        uint32_t compressedSize;  // size of ASTC data for that region
+        size_t compressedSize;    // size of ASTC data for that region
     };
 
     std::vector<RegionInfo> regionInfos;
@@ -202,9 +202,10 @@ void AstcTexture::on_vkCmdCopyBufferToImageImpl(VkCommandBuffer commandBuffer, u
         const uint32_t mipLevel = decompRegion.imageSubresource.mipLevel;
         const uint32_t width = mipmapSize(mImgSize.width, mipLevel);
         const uint32_t height = mipmapSize(mImgSize.height, mipLevel);
-        const uint32_t numAstcBlocks = ((width + mBlockWidth - 1) / mBlockWidth) *
-                                       ((height + mBlockHeight - 1) / mBlockHeight);
-        const uint32_t compressedSize = numAstcBlocks * 16;
+        const size_t numAstcBlocks =
+            static_cast<size_t>((width + mBlockWidth - 1) / mBlockWidth) *
+            ((height + mBlockHeight - 1) / mBlockHeight);
+        const size_t compressedSize = numAstcBlocks * 16;
         // We haven't updated decompRegion.bufferOffset yet, so it's still the _compressed_ offset.
         // Keep the full 64-bit width: bufferOffset is guest-controlled and the read below uses the
         // untruncated value, so truncating to uint32_t here would let a large offset (e.g.
@@ -222,7 +223,7 @@ void AstcTexture::on_vkCmdCopyBufferToImageImpl(VkCommandBuffer commandBuffer, u
         }
 
         decompRegion.bufferOffset = decompSize;
-        decompSize += width * height * 4;
+        decompSize += static_cast<size_t>(width) * height * 4;
         regionInfos.push_back({width, height, compressedSize});
     }
 

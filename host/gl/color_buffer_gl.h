@@ -110,7 +110,7 @@ class ColorBufferGl {
 
     // Read the ColorBufferGl instance's pixel values into host memory.
     bool readPixels(int x, int y, int width, int height, GfxstreamFormat pixelsFormat, void* pixels,
-                    uint32_t pixels_size);
+                    uint64_t pixels_size);
     // Read the ColorBuffer instance's pixel values by first scaling
     // to the size of width x height, then clipping a |rect| from the
     // screen defined by width x height.
@@ -124,7 +124,7 @@ class ColorBufferGl {
                              int width,
                              int height,
                              void* pixels,
-                             uint32_t pixels_size);
+                             uint64_t pixels_size);
 
     void swapYUVTextures(GfxstreamFormat texture_type, GLuint* textures);
 
@@ -133,9 +133,12 @@ class ColorBufferGl {
     // and data type.
     // Otherwise, subUpdate() will explicitly convert |pixels|
     // to be in |p_format|.
+    // Fails if the rectangle isn't inside the ColorBuffer, or if |pixelsSize|, where the caller
+    // knows it, is smaller than what the rectangle takes.
     bool subUpdate(int x, int y, int width, int height,
                    GfxstreamFormat pixelsFormat,
-                   const void* pixels, void* metadata = nullptr);
+                   const void* pixels, std::optional<uint64_t> pixelsSize = std::nullopt,
+                   void* metadata = nullptr);
 
     // Completely replaces contents, assuming that |pixels| is a buffer
     // that is allocated and filled with the same format.
@@ -240,6 +243,9 @@ class ColorBufferGl {
                   ContextHelper* helper, TextureDraw* textureDraw, PixelReadFormats& pixelReadFormats);
 
     bool isReadbackToFormatSupported(GfxstreamFormat outputFormat);
+
+    // Whether the rectangle has no negative side and lies inside the ColorBuffer.
+    bool containsRect(int x, int y, int width, int height) const;
 
     const GLuint m_width = 0;
     const GLuint m_height = 0;

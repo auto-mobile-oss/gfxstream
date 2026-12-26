@@ -16,11 +16,13 @@
 #include "color_buffer_gl.h"
 
 #include <GLES2/gl2ext.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
 #include <cmath>
 #include <glm/gtc/type_ptr.hpp>
+#include <limits>
 
 #include "OpenGLESDispatch/DispatchTables.h"
 #include "OpenGLESDispatch/EGLDispatch.h"
@@ -256,6 +258,16 @@ std::optional<GLenum> GetPixelDataType(GfxstreamFormat format) {
     }
 }
 
+// The bytes of |width| x |height| tightly packed pixels, or the largest value if that doesn't fit.
+// None of the three is negative.
+uint64_t GetPackedSize(int width, int height, int bpp) {
+    const uint64_t pixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    if (bpp != 0 && pixels > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(bpp)) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return pixels * static_cast<uint64_t>(bpp);
+}
+
 struct FormatOpenglParams {
     // Used for texture specification (e.g. `glTexImage2D()`).
     GLint internalFormat;
@@ -311,6 +323,11 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
         gfxstream::host::GfxstreamFormat format, HandleType hndl, ContextHelper* helper,
         TextureDraw* textureDraw, bool fastBlitSupported, const gfxstream::host::FeatureSet& features,
         PixelReadFormats& pixelReadFormats) {
+    if (p_width < 0 || p_height < 0) {
+        GFXSTREAM_ERROR("ColorBufferGl::create: invalid size %dx%d.", p_width, p_height);
+        return nullptr;
+    }
+
     auto formatOpenglParamsOpt = GetFormatOpenglParameters(format);
     if (!formatOpenglParamsOpt) {
         const std::string formatString = ToString(format);
@@ -319,15 +336,14 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::create(
     }
     FormatOpenglParams& formatOpenglParams = *formatOpenglParamsOpt;
 
-    const unsigned long bufsize = ((unsigned long)formatOpenglParams.bpp) * p_width * p_height;
-
     // This constructor is private, so std::make_unique can't be used.
     std::unique_ptr<ColorBufferGl> cb{new ColorBufferGl(p_display, hndl, p_width, p_height, helper,
                                                         textureDraw, pixelReadFormats)};
 
     cb->m_format = format;
     cb->m_fastBlitSupported = fastBlitSupported;
-    cb->m_numBytes = (size_t)bufsize;
+    cb->m_numBytes =
+        static_cast<size_t>(GetPackedSize(p_width, p_height, formatOpenglParams.bpp));
 
     RecursiveScopedContextBind context(helper);
     if (!context.isOk()) {
@@ -470,7 +486,7 @@ ColorBufferGl::~ColorBufferGl() {
 
 
 static void convertRgbaPixels(void* dst, const void* src, uint32_t w, uint32_t h, GfxstreamFormat format) {
-    const size_t pixelCount = w * h;
+    const size_t pixelCount = static_cast<size_t>(w) * h;
     const uint32_t* srcPixels = reinterpret_cast<const uint32_t*>(src);
 
     if (format == GfxstreamFormat::R8G8B8_UNORM) {
@@ -538,8 +554,14 @@ bool ColorBufferGl::isReadbackToFormatSupported(GfxstreamFormat outputFormat) {
         outputParams.pixelDataType);
 }
 
+bool ColorBufferGl::containsRect(int x, int y, int width, int height) const {
+    return x >= 0 && y >= 0 && width >= 0 && height >= 0 &&
+           static_cast<uint64_t>(x) + static_cast<uint64_t>(width) <= m_width &&
+           static_cast<uint64_t>(y) + static_cast<uint64_t>(height) <= m_height;
+}
+
 bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFormat pixelFormat,
-                               void* pixels, uint32_t pixelsSize) {
+                               void* pixels, uint64_t pixelsSize) {
     RecursiveScopedContextBind context(m_helper);
     if (!context.isOk()) {
         return false;
@@ -556,7 +578,13 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
     }
     const FormatOpenglParams& formatParams = *formatParamsOpt;
 
-    uint32_t sizeNeeded = width * height * formatParams.bpp;
+    if (!containsRect(x, y, width, height)) {
+        GFXSTREAM_ERROR("ColorBufferGl::readPixels: (%d,%d %dx%d) is outside ColorBuffer:%d (%ux%u).",
+                        x, y, width, height, mHndl, m_width, m_height);
+        return false;
+    }
+
+    const uint64_t sizeNeeded = GetPackedSize(width, height, formatParams.bpp);
     if (pixelsSize < sizeNeeded) {
         GFXSTREAM_ERROR("Insufficiently sized buffer for glReadPixels().");
         return false;
@@ -582,7 +610,7 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
         // support conversions from RGBA to some commonly requested formats.
         if (pixelFormat == GfxstreamFormat::R5G6B5_UNORM ||
             pixelFormat == GfxstreamFormat::R8G8B8_UNORM) {
-            std::vector<uint8_t> tmpPixels(width * height * 4);
+            std::vector<uint8_t> tmpPixels(GetPackedSize(width, height, /*bpp=*/4));
             s_gles2.glReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, tmpPixels.data());
             convertRgbaPixels(pixels, tmpPixels.data(), width, height, pixelFormat);
         } else if (pixelFormat == GfxstreamFormat::B8G8R8A8_UNORM) {
@@ -751,7 +779,7 @@ bool ColorBufferGl::readPixelsScaled(int width, int height, int rotation, const 
 }
 
 bool ColorBufferGl::readPixelsYUVCached(int x, int y, int width, int height, void* pixels,
-                                        uint32_t pixels_size) {
+                                        uint64_t pixels_size) {
     RecursiveScopedContextBind context(m_helper);
     if (!context.isOk()) {
         return false;
@@ -763,9 +791,7 @@ bool ColorBufferGl::readPixelsYUVCached(int x, int y, int width, int height, voi
         return false;
     }
 
-    m_yuv_converter->readPixels((uint8_t*)pixels, pixels_size);
-
-    return true;
+    return m_yuv_converter->readPixels((uint8_t*)pixels, pixels_size);
 }
 
 void ColorBufferGl::reformat(GfxstreamFormat format) {
@@ -805,7 +831,7 @@ void ColorBufferGl::reformat(GfxstreamFormat format) {
     s_gles2.glBindTexture(GL_TEXTURE_2D, 0);
 
     m_format = format;
-    m_numBytes = formatOpenglParams.bpp * m_width * m_height;
+    m_numBytes = static_cast<size_t>(GetPackedSize(m_width, m_height, formatOpenglParams.bpp));
 }
 
 void ColorBufferGl::swapYUVTextures(GfxstreamFormat format, uint32_t* textures) {
@@ -820,13 +846,41 @@ void ColorBufferGl::swapYUVTextures(GfxstreamFormat format, uint32_t* textures) 
 
 bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
                               GfxstreamFormat pixelsFormat, const void* pixels,
-                              void* metadata) {
+                              std::optional<uint64_t> pixelsSize, void* metadata) {
+    const bool isYuvColorBuffer = IsYuvFormat(m_format);
+
+    if (!containsRect(x, y, width, height)) {
+        GFXSTREAM_ERROR("ColorBufferGl::subUpdate: (%d,%d %dx%d) is outside ColorBuffer:%d (%ux%u).",
+                        x, y, width, height, mHndl, m_width, m_height);
+        return false;
+    }
+
+    // Without pixels, the YUV textures were swapped in and nothing is read.
+    if (pixels && pixelsSize.has_value()) {
+        uint64_t sizeNeeded = 0;
+        if (isYuvColorBuffer) {
+            sizeNeeded = m_yuv_converter->getUploadSize(m_format, width, height);
+        } else {
+            auto formatOpenglParamsOpt = GetFormatOpenglParameters(pixelsFormat);
+            if (!formatOpenglParamsOpt) {
+                const std::string formatString = ToString(pixelsFormat);
+                GFXSTREAM_ERROR("Unsupported format:%s.", formatString.c_str());
+                return false;
+            }
+            sizeNeeded = GetPackedSize(width, height, formatOpenglParamsOpt->bpp);
+        }
+        if (*pixelsSize < sizeNeeded) {
+            GFXSTREAM_ERROR("ColorBufferGl::subUpdate: %dx%d of ColorBuffer:%d needs %" PRIu64
+                            " bytes, got %" PRIu64 ".",
+                            width, height, mHndl, sizeNeeded, *pixelsSize);
+            return false;
+        }
+    }
+
     RecursiveScopedContextBind context(m_helper);
     if (!context.isOk()) {
         return false;
     }
-
-    const bool isYuvColorBuffer = IsYuvFormat(m_format);
 
     if (m_needFormatCheck) {
         if (!isYuvColorBuffer && m_format != pixelsFormat) {
@@ -889,7 +943,7 @@ bool ColorBufferGl::replaceContents(const void* newContents, size_t numBytes) {
             mHndl, m_width, m_height, formatString.c_str(), numBytes, needed);
         return false;
     }
-    return subUpdate(0, 0, m_width, m_height, m_format, newContents);
+    return subUpdate(0, 0, m_width, m_height, m_format, newContents, numBytes);
 }
 
 bool ColorBufferGl::canReadYuvContents() const {
@@ -1268,7 +1322,7 @@ std::unique_ptr<ColorBufferGl> ColorBufferGl::onLoad(gfxstream::Stream* stream,
     FormatOpenglParams& formatOpenglParams = *formatOpenglParamsOpt;
 
     // TODO: set m_BRSwizzle properly
-    cb->m_numBytes = ((unsigned long)formatOpenglParams.bpp) * width * height;
+    cb->m_numBytes = static_cast<size_t>(GetPackedSize(width, height, formatOpenglParams.bpp));
     return cb;
 }
 
