@@ -37,38 +37,55 @@
 
 namespace gfxstream {
 
+namespace {
+
+// The host's context has all of these names, also for a guest's GLES 2 context, where they keep
+// their initial values.
+const PixelStore& getUnpackStore(gles2_decoder_context_t* ctx) {
+    std::optional<PixelStore>& store = PixelStoreCache::get().gles2Unpack;
+    if (!store) {
+        store.emplace();
+        ctx->glGetIntegerv(GL_UNPACK_ALIGNMENT, &store->alignment);
+        ctx->glGetIntegerv(GL_UNPACK_ROW_LENGTH, &store->rowLength);
+        ctx->glGetIntegerv(GL_UNPACK_IMAGE_HEIGHT, &store->imageHeight);
+        ctx->glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &store->skipPixels);
+        ctx->glGetIntegerv(GL_UNPACK_SKIP_ROWS, &store->skipRows);
+        ctx->glGetIntegerv(GL_UNPACK_SKIP_IMAGES, &store->skipImages);
+    }
+    return *store;
+}
+
+const PixelStore& getPackStore(gles2_decoder_context_t* ctx) {
+    std::optional<PixelStore>& store = PixelStoreCache::get().gles2Pack;
+    if (!store) {
+        store.emplace();
+        ctx->glGetIntegerv(GL_PACK_ALIGNMENT, &store->alignment);
+        ctx->glGetIntegerv(GL_PACK_ROW_LENGTH, &store->rowLength);
+        ctx->glGetIntegerv(GL_PACK_SKIP_PIXELS, &store->skipPixels);
+        ctx->glGetIntegerv(GL_PACK_SKIP_ROWS, &store->skipRows);
+    }
+    return *store;
+}
+
+}  // namespace
+
 bool gles2UnpackFits(gles2_decoder_context_t* ctx, uint32_t size, GLsizei width, GLsizei height,
                      GLenum format, GLenum type) {
-    // The host's context has all of these names, also for a guest's GLES 2 context, where they keep
-    // their initial values.
-    PixelStore store;
-    ctx->glGetIntegerv(GL_UNPACK_ALIGNMENT, &store.alignment);
-    ctx->glGetIntegerv(GL_UNPACK_ROW_LENGTH, &store.rowLength);
-    ctx->glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &store.skipPixels);
-    ctx->glGetIntegerv(GL_UNPACK_SKIP_ROWS, &store.skipRows);
+    // glTexImage2D() and glTexSubImage2D() ignore these two.
+    PixelStore store = getUnpackStore(ctx);
+    store.imageHeight = 0;
+    store.skipImages = 0;
     return GetPixelDataSize(width, height, 1, format, type, store) <= size;
 }
 
 bool gles2UnpackFits3D(gles2_decoder_context_t* ctx, uint32_t size, GLsizei width, GLsizei height,
                        GLsizei depth, GLenum format, GLenum type) {
-    PixelStore store;
-    ctx->glGetIntegerv(GL_UNPACK_ALIGNMENT, &store.alignment);
-    ctx->glGetIntegerv(GL_UNPACK_ROW_LENGTH, &store.rowLength);
-    ctx->glGetIntegerv(GL_UNPACK_IMAGE_HEIGHT, &store.imageHeight);
-    ctx->glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &store.skipPixels);
-    ctx->glGetIntegerv(GL_UNPACK_SKIP_ROWS, &store.skipRows);
-    ctx->glGetIntegerv(GL_UNPACK_SKIP_IMAGES, &store.skipImages);
-    return GetPixelDataSize(width, height, depth, format, type, store) <= size;
+    return GetPixelDataSize(width, height, depth, format, type, getUnpackStore(ctx)) <= size;
 }
 
 bool gles2PackFits(gles2_decoder_context_t* ctx, uint32_t size, GLsizei width, GLsizei height,
                    GLenum format, GLenum type) {
-    PixelStore store;
-    ctx->glGetIntegerv(GL_PACK_ALIGNMENT, &store.alignment);
-    ctx->glGetIntegerv(GL_PACK_ROW_LENGTH, &store.rowLength);
-    ctx->glGetIntegerv(GL_PACK_SKIP_PIXELS, &store.skipPixels);
-    ctx->glGetIntegerv(GL_PACK_SKIP_ROWS, &store.skipRows);
-    return GetPixelDataSize(width, height, 1, format, type, store) <= size;
+    return GetPixelDataSize(width, height, 1, format, type, getPackStore(ctx)) <= size;
 }
 
 namespace host {
@@ -111,6 +128,11 @@ struct ContextTemplateLoader {
 static ContextTemplateLoader* sContextTemplate() {
     static ContextTemplateLoader* c = new ContextTemplateLoader;
     return c;
+}
+
+static void gles2_APIENTRY pixelStoreiAndDropCache(GLenum pname, GLint param) {
+    PixelStoreCache::drop();
+    sContextTemplate()->context.glPixelStorei(pname, param);
 }
 
 GLESv2Decoder::GLESv2Decoder()
@@ -201,6 +223,10 @@ int GLESv2Decoder::initGL(get_proc_func_t getProcFunc, void *getProcFuncData)
     onInvalidParam = s_onInvalidParam;
     onOutOfMemory = s_onOutOfMemory;
 
+    PixelStoreCache::drop();
+    if (glPixelStorei) {
+        glPixelStorei = pixelStoreiAndDropCache;
+    }
     glGetCompressedTextureFormats = s_glGetCompressedTextureFormats;
     glVertexAttribPointerData = s_glVertexAttribPointerData;
     glVertexAttribPointerOffset = s_glVertexAttribPointerOffset;

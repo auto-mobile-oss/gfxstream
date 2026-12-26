@@ -12372,6 +12372,8 @@ struct PixelCall {
 
 template <typename Decoder>
 void ExpectPixelCallsNeedTheirBytes(Decoder& decoder, const std::vector<PixelCall>& calls) {
+    // The stub values changed without a call that the decoder sees.
+    decoder.setContextData(nullptr);
     CapturingPoisonedIOStream ioStream;
     ChecksumCalculator checksumCalc;
     for (const PixelCall& call : calls) {
@@ -12444,6 +12446,38 @@ TEST(DecoderHardeningReproTest, Gles2PixelCallsNeedTheirBytes) {
                    .skipRows = 2, .skipImages = 1};
     ExpectPixelCallsNeedTheirBytes(
         gl2, calls((1 + 3) * 21 + 7 * 3, (2 + 3) * 28 + 6 * 3, ((1 + 2) * 6 + 2 + 3) * 28 + 6 * 3));
+}
+
+// GL is asked for the pixel store values once, and again when they can have changed.
+TEST(DecoderHardeningReproTest, PixelStoreIsAskedForOnce) {
+    static int sQueries = 0;
+    StubGles1Decoder gl1;
+    StubGles2Decoder gl2;
+    gl2.glGetIntegerv = [](GLenum pname, GLint* params) {
+        ++sQueries;
+        StubPixelStoreGetIntegerv(pname, params);
+    };
+    gl2.glTexSubImage2D = [](GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum,
+                             const GLvoid*) {};
+    sStubUnpack = {};
+    CapturingPoisonedIOStream ioStream;
+    ChecksumCalculator checksumCalc;
+    auto queriesOfAnUpload = [&] {
+        WirePacket pkt(OP_glTexSubImage2D);
+        pkt.Put32(GL_TEXTURE_2D).Put32(0).Put32(0).Put32(0).Put32(1).Put32(1).Put32(GL_RGBA)
+            .Put32(GL_UNSIGNED_BYTE).Put32(4).Put32(0);
+        sQueries = 0;
+        EXPECT_EQ(pkt.size(), gl2.decode(pkt.data(), pkt.size(), &ioStream, &checksumCalc));
+        EXPECT_EQ((GLenum)GL_NO_ERROR, gl2.getGLerror());
+        return sQueries;
+    };
+    EXPECT_LT(0, queriesOfAnUpload());
+    EXPECT_EQ(0, queriesOfAnUpload());
+    gl2.setContextData(nullptr);
+    EXPECT_LT(0, queriesOfAnUpload());
+    gl1.setContextData(nullptr);
+    EXPECT_LT(0, queriesOfAnUpload());
+    EXPECT_EQ(0, queriesOfAnUpload());
 }
 
 TEST(DecoderHardeningReproTest, Gles1PixelCallsNeedTheirBytes) {
@@ -12533,6 +12567,26 @@ TEST_F(FrameBufferTest, PixelCallsUseTheContextsPixelStore) {
             EXPECT_EQ(std::vector<uint8_t>(kFull, 0x33), contents());
             EXPECT_EQ((GLenum)GL_NO_ERROR, upload(OP_glTexSubImage2D, 0x55, kNeeded));
             EXPECT_EQ(std::vector<uint8_t>(kFull, 0x55), contents());
+
+            // Another context has its own values, and this one still has them afterwards.
+            const HandleType other = mFb->createEmulatedEglContext(0, context, api);
+            ASSERT_TRUE(mFb->bindContext(other, surface, surface));
+            gl2.glBindTexture(GL_TEXTURE_2D, texture);
+            EXPECT_EQ((GLenum)GL_INVALID_VALUE, upload(OP_glTexSubImage2D, 0x66, kFull - 1));
+            EXPECT_EQ((GLenum)GL_NO_ERROR, upload(OP_glTexSubImage2D, 0x66, kFull));
+            ASSERT_TRUE(mFb->bindContext(context, surface, surface));
+            EXPECT_EQ((GLenum)GL_INVALID_VALUE, upload(OP_glTexSubImage2D, 0x77, kNeeded - 1));
+            EXPECT_EQ(std::vector<uint8_t>(kFull, 0x66), contents());
+
+            // A value that a packet changes counts for the next upload.
+            WirePacket pixelStore(OP_glPixelStorei);
+            pixelStore.Put32(GL_UNPACK_SKIP_ROWS).Put32(3);
+            EXPECT_EQ(pixelStore.size(), gl2.decode(pixelStore.data(), pixelStore.size(), &ioStream,
+                                                    &checksumCalc));
+            EXPECT_EQ((GLenum)GL_INVALID_VALUE, upload(OP_glTexSubImage2D, 0x77, kNeeded));
+            EXPECT_EQ((GLenum)GL_NO_ERROR, upload(OP_glTexSubImage2D, 0x88, kNeeded + 24));
+            EXPECT_EQ(std::vector<uint8_t>(kFull, 0x88), contents());
+            mFb->destroyEmulatedEglContext(other);
         }
 
         EXPECT_TRUE(mFb->bindContext(0, 0, 0));

@@ -36,16 +36,20 @@ namespace gfxstream {
 
 bool gles1UnpackFits(gles1_decoder_context_t* ctx, uint32_t size, GLsizei width, GLsizei height,
                      GLenum format, GLenum type) {
-    PixelStore store;
-    ctx->glGetIntegerv(GL_UNPACK_ALIGNMENT, &store.alignment);
-    return GetPixelDataSize(width, height, 1, format, type, store) <= size;
+    std::optional<PixelStore>& store = PixelStoreCache::get().gles1Unpack;
+    if (!store) {
+        ctx->glGetIntegerv(GL_UNPACK_ALIGNMENT, &store.emplace().alignment);
+    }
+    return GetPixelDataSize(width, height, 1, format, type, *store) <= size;
 }
 
 bool gles1PackFits(gles1_decoder_context_t* ctx, uint32_t size, GLsizei width, GLsizei height,
                    GLsizei depth, GLenum format, GLenum type) {
-    PixelStore store;
-    ctx->glGetIntegerv(GL_PACK_ALIGNMENT, &store.alignment);
-    return GetPixelDataSize(width, height, depth, format, type, store) <= size;
+    std::optional<PixelStore>& store = PixelStoreCache::get().gles1Pack;
+    if (!store) {
+        ctx->glGetIntegerv(GL_PACK_ALIGNMENT, &store.emplace().alignment);
+    }
+    return GetPixelDataSize(width, height, depth, format, type, *store) <= size;
 }
 
 namespace host {
@@ -100,6 +104,11 @@ static ContextTemplateLoader* sContextTemplate() {
     return t;
 }
 
+static void gles1_APIENTRY pixelStoreiAndDropCache(GLenum pname, GLint param) {
+    PixelStoreCache::drop();
+    sContextTemplate()->context.glPixelStorei(pname, param);
+}
+
 GLESv1Decoder::GLESv1Decoder()
 {
     m_contextData = NULL;
@@ -151,6 +160,10 @@ int GLESv1Decoder::initGL(get_proc_func_t getProcFunc, void *getProcFuncData)
     onInvalidParam = s_onInvalidParam;
     onOutOfMemory = s_onOutOfMemory;
 
+    PixelStoreCache::drop();
+    if (glPixelStorei) {
+        glPixelStorei = pixelStoreiAndDropCache;
+    }
     glGetCompressedTextureFormats = s_glGetCompressedTextureFormats;
     glVertexPointerOffset = s_glVertexPointerOffset;
     glColorPointerOffset = s_glColorPointerOffset;
