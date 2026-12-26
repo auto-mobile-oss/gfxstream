@@ -1,0 +1,25 @@
+name: waiting command, host tests
+on:
+  push:
+    branches: ['try/5250-*']
+permissions:
+  contents: read
+jobs:
+  lavapipe:
+    uses: ./.github/workflows/presubmit_bazel.yml
+    with:
+      runner: ubuntu-22.04
+      cache-config: lavapipe
+      run-build: false
+      additional-bazel-args: --graphics_drivers=gles_angle_vulkan_lavapipe
+      additional-bazel-test-args: --test_filter=-FrameBufferTest.SnapshotKeepsCommandsThatRanEarly
+      test-targets: host:gfxstream_framebuffer_tests host:gfxstream_ring_stream_tests
+  swiftshader:
+    uses: ./.github/workflows/presubmit_bazel.yml
+    with:
+      runner: ubuntu-22.04
+      cache-config: swiftshader
+      run-build: false
+      additional-bazel-args: --graphics_drivers=gles_angle_vulkan_swiftshader
+      additional-bazel-test-args: --test_filter=-FrameBufferTest.SnapshotKeepsCommandsThatRanEarly
+      test-targets: host:gfxstream_framebuffer_tests host:gfxstream_ring_stream_tests
