@@ -41,7 +41,8 @@ uint32_t mipmapSize(uint32_t size, uint32_t mipLevel) {
     return std::max<uint32_t>(size >> mipLevel, 1);
 }
 
-bool isRegionValid(const VkBufferImageCopy& region, uint32_t width, uint32_t height) {
+bool isRegionValid(const VkBufferImageCopy& region, uint32_t width, uint32_t height,
+                   uint32_t imageLayers) {
     // TODO(gregschlom) deal with those cases. See details at:
     // https://registry.khronos.org/vulkan/specs/1.0-extensions/html/chap20.html#copies-buffers-images-addressing
     // https://stackoverflow.com/questions/46501832/vulkan-vkbufferimagecopy-for-partial-transfer
@@ -54,8 +55,16 @@ bool isRegionValid(const VkBufferImageCopy& region, uint32_t width, uint32_t hei
         GFXSTREAM_WARNING("ASTC CPU decompression skipped: imageOffset is non-zero");
         return false;
     }
-    if (region.imageSubresource.layerCount != 1) {
+    const VkImageSubresourceLayers& subresource = region.imageSubresource;
+    const uint32_t layers = subresource.layerCount == VK_REMAINING_ARRAY_LAYERS
+                                ? imageLayers - std::min(imageLayers, subresource.baseArrayLayer)
+                                : subresource.layerCount;
+    if (layers != 1) {
         GFXSTREAM_WARNING("ASTC CPU decompression skipped: more than one layer");
+        return false;
+    }
+    if (region.imageExtent.depth != 1) {
+        GFXSTREAM_WARNING("ASTC CPU decompression skipped: more than one slice");
         return false;
     }
     if (region.imageExtent.width != width || region.imageExtent.height != height) {
@@ -69,12 +78,13 @@ bool isRegionValid(const VkBufferImageCopy& region, uint32_t width, uint32_t hei
 }  // namespace
 
 AstcTexture::AstcTexture(VulkanDispatch* vk, VkDevice device, VkPhysicalDevice physicalDevice,
-                         VkExtent3D imgSize, uint32_t blockWidth, uint32_t blockHeight,
+                         VkExtent3D imgSize, uint32_t layerCount, uint32_t blockWidth, uint32_t blockHeight,
                          AstcCpuDecompressor* decompressor)
     : mVk(vk),
       mDevice(device),
       mPhysicalDevice(physicalDevice),
       mImgSize(imgSize),
+      mLayerCount(layerCount),
       mBlockWidth(blockWidth),
       mBlockHeight(blockHeight),
       mDecompressor(decompressor) {}
@@ -217,7 +227,7 @@ void AstcTexture::on_vkCmdCopyBufferToImageImpl(VkCommandBuffer commandBuffer, u
         const VkDeviceSize compressedDataOffset = decompRegion.bufferOffset;
 
         // Do all the precondition checks
-        if (!isRegionValid(decompRegion, width, height)) return;
+        if (!isRegionValid(decompRegion, width, height, mLayerCount)) return;
         if (compressedDataOffset > astcDataSize || compressedSize > astcDataSize - compressedDataOffset) {
             GFXSTREAM_WARNING(
                 "ASTC CPU decompression: data out of bounds. Offset: %llu, Size: %llu, Total %llu",
