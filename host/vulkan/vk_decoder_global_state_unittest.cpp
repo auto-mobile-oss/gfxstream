@@ -9201,6 +9201,40 @@ TEST_F(VkDecoderSequenceOrderTest, EarlyWaitEndsItsTurnBeforeItWaits) {
     EXPECT_FALSE(mResources->getSequenceOrder()->hasEarly());
 }
 
+// ---- Throwaway experiments: a process dies while its command that ran early is in a long wait in
+// the driver, or while its command still waits for its turn. Not for upstream.
+TEST_F(VkDecoderSequenceOrderTest, ExpEarlyCommandInALongWaitWhenTheProcessDies) {
+    Stream stream1(9130);
+    Stream stream2(9130);
+    std::future<bool> wait2 = decodeWait(stream2, 2);
+    ASSERT_TRUE(waitFor([] { return sWaiting == 1; })) << "command 2 didn't run early";
+    EXPECT_EQ(0u, count());
+    mResources->setGuestProcessDead(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(std::future_status::timeout, wait2.wait_for(std::chrono::milliseconds(0)));
+    sRelease = true;
+    ASSERT_EQ(std::future_status::ready, wait2.wait_for(std::chrono::seconds(2)));
+    EXPECT_TRUE(wait2.get());
+    // After the death, a command that would wait for its turn returns without running.
+    std::future<bool> later = decodeOther(stream1, 5);
+    ASSERT_EQ(std::future_status::ready, later.wait_for(std::chrono::seconds(1)));
+    EXPECT_FALSE(later.get());
+}
+
+TEST_F(VkDecoderSequenceOrderTest, ExpWaitingCommandWhenTheProcessDies) {
+    Stream stream1(9131);
+    Stream stream2(9131);
+    std::future<bool> waiting = decodeOther(stream2, 2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    mResources->setGuestProcessDead(true);
+    ASSERT_EQ(std::future_status::ready, waiting.wait_for(std::chrono::seconds(1)));
+    // It ran early only if 10 ms were more than the stall on this host.
+    const bool ran = waiting.get();
+    std::fprintf(stderr, "EXP decoder waiting command %s\n", ran ? "ran" : "returned without running");
+    EXPECT_FALSE(mResources->getSequenceOrder()->hasEarly() && !ran);
+}
+// ---- End of the throwaway experiments.
+
 class VkDecoderGlobalStateExportFenceRecycleTest : public VkDecoderGlobalStateTest {
    protected:
     struct DeviceRig {
