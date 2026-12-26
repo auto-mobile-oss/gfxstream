@@ -229,7 +229,8 @@ void* RingStream::allocBuffer(size_t minSize) {
 
 bool RingStream::isGuestGone() const {
     return mGuestGone.load(std::memory_order_acquire) ||
-           (mGuestProcess && *mGuestProcess && (*mGuestProcess)->isGuestProcessDead());
+           (mGuestProcess && *mGuestProcess && (*mGuestProcess)->isGuestProcessDead()) ||
+           (mGuestContext && *mGuestContext && (*mGuestContext)->isGuestProcessDead());
 }
 
 int RingStream::commitBuffer(size_t size) {

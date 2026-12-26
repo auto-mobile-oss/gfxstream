@@ -66,11 +66,13 @@ class RingStream final : public IOStream, public host::SequenceStream {
     // of waiting for the rest of a transfer, and commitBuffer() doesn't wait for room.
     void setGuestGone() { mGuestGone.store(true, std::memory_order_release); }
 
-    // The guest is also gone once the process that `*process` holds is marked dead. The render
-    // thread that reads this stream owns `*process` and may change it: call this on that thread,
-    // and keep `*process` for as long as the stream is read or written.
-    void setGuestProcess(const std::shared_ptr<const host::ProcessResources>* process) {
+    // The guest is also gone once the process that `*process` holds is marked dead, or the one that
+    // `*context` holds. The render thread that reads this stream owns both and may change them:
+    // call this on that thread, and keep them for as long as the stream is read or written.
+    void setGuestProcess(const std::shared_ptr<const host::ProcessResources>* process,
+                         const std::shared_ptr<const host::ProcessResources>* context = nullptr) {
         mGuestProcess = process;
+        mGuestContext = context;
     }
 
   protected:
@@ -118,6 +120,7 @@ class RingStream final : public IOStream, public host::SequenceStream {
     std::atomic<bool> mShouldExit{false};
     std::atomic<bool> mGuestGone{false};
     const std::shared_ptr<const host::ProcessResources>* mGuestProcess = nullptr;
+    const std::shared_ptr<const host::ProcessResources>* mGuestContext = nullptr;
     std::atomic<bool> mAbortedReadForSnapshot{false};
     mutable std::mutex mSnapshotStateMutex;
     bool mShouldExitForSnapshot = false;

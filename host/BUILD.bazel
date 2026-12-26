@@ -152,6 +152,7 @@ cc_library(
         "//host/renderdoc:gfxstream_host_renderdoc",
         "//host/tracing:gfxstream_host_tracing",
         "//host/vulkan:gfxstream_vulkan_server",
+        "//host/vulkan/cereal:gfxstream_vulkan_cereal_headers",
         "//third_party/drm:gfxstream_drm_headers",
         "//third_party/opengl:gfxstream_egl_headers",
         "//third_party/opengl:gfxstream_gles2_headers",

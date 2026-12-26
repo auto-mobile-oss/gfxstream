@@ -38,7 +38,7 @@ constexpr uint64_t kNext = SequenceOrder::kNextStallUs;
 
 class FakeStream : public SequenceStream {
    public:
-    explicit FakeStream(uint64_t process) { join(process); }
+    explicit FakeStream(uint64_t process, bool mayMove = false) { join(process, mayMove); }
     ~FakeStream() override { leave(); }
 
     // The reader finds the stream empty.
@@ -227,6 +227,91 @@ TEST_F(SequenceOrderTest, ANewStreamCountsUntilItLeaves) {
     EXPECT_FALSE(runsEarly(stream, 2));
     other.reset();
     EXPECT_TRUE(runsEarly(stream, 2)) << "another process's stream doesn't count";
+}
+
+// What a new stream holds may be a command of any process, until its guest says which one it is of.
+TEST_F(SequenceOrderTest, AStreamThatMayMoveCountsForEveryProcess) {
+    FakeStream stream(mProcess);
+    FakeStream other(++sLastProcess, /*mayMove=*/true);
+    EXPECT_FALSE(runsEarly(stream, 2)) << "the other thread hasn't read yet";
+    other.readNothing();
+    EXPECT_TRUE(runsEarly(stream, 2));
+    other.unread = true;
+    EXPECT_FALSE(runsEarly(stream, 4)) << "the other stream has unread bytes";
+    other.settle();
+    EXPECT_TRUE(runsEarly(stream, 4)) << "another process's stream doesn't count";
+}
+
+// A thread that waits for its turn in another order, or runs a command of it, is of its process.
+TEST_F(SequenceOrderTest, AStreamInAnotherOrderDoesntCount) {
+    FakeStream stream(mProcess);
+    FakeStream other(++sLastProcess, /*mayMove=*/true);
+    other.unread = true;
+    {
+        SequenceOrder otherOrder;
+        SequenceOrder::EarlyRun run;
+        SequenceOrder::Wait wait(otherOrder, &other, 5);
+        EXPECT_FALSE(wait.mayRunEarly(0, &run));
+        EXPECT_TRUE(runsEarly(stream, 2));
+    }
+    EXPECT_FALSE(runsEarly(stream, 4));
+    other.onLastPacket(5);
+    EXPECT_TRUE(runsEarly(stream, 4));
+}
+
+TEST_F(SequenceOrderTest, AStreamThatMovesCountsForItsNewProcess) {
+    FakeStream stream(mProcess);
+    const uint64_t oldProcess = ++sLastProcess;
+    FakeStream sibling(oldProcess);
+    FakeStream moving(oldProcess, /*mayMove=*/true);
+    moving.moveTo(mProcess);
+    moving.settle();
+    EXPECT_FALSE(runsEarly(stream, 2)) << "the thread that moved holds something";
+    {
+        SequenceOrder oldOrder;
+        SequenceOrder::EarlyRun run;
+        SequenceOrder::Wait wait(oldOrder, &sibling, 2);
+        EXPECT_FALSE(wait.mayRunEarly(0, &run));
+        EXPECT_TRUE(wait.mayRunEarly(kFirst, &run)) << "its old process goes on without it";
+    }
+    moving.readNothing();
+    EXPECT_TRUE(runsEarly(stream, 2));
+    // Its own commands now wait among those of the new process.
+    stream.onTake();
+    EXPECT_FALSE(runsEarly(moving, 4));
+    stream.readNothing();
+    EXPECT_TRUE(runsEarly(moving, 4));
+}
+
+TEST_F(SequenceOrderTest, CommandsGoOnWithoutOneThatWasGivenUp) {
+    FakeStream stream(mProcess);
+    mOrder.giveUp(2);
+    EXPECT_FALSE(mOrder.skipEarly()) << "command 1 is still to come";
+    runInOrder(1);
+    runInOrder(3);
+    EXPECT_EQ(count(), 3u);
+    mOrder.giveUp(4);
+    runInOrder(5);
+
+    // Those that had their turn already, in order or early, stay as they are.
+    mOrder.giveUp(3);
+    EXPECT_FALSE(mOrder.hasEarly());
+    EXPECT_TRUE(runsEarly(stream, 7));
+    mOrder.giveUp(7);
+    runInOrder(6);
+    runInOrder(8);
+    EXPECT_EQ(count(), 8u);
+    EXPECT_FALSE(mOrder.hasEarly());
+}
+
+TEST_F(SequenceOrderTest, GivingUpIsBounded) {
+    for (uint32_t i = 1; i <= 2 * SequenceOrder::kMaxEarlyRanges; ++i) {
+        mOrder.giveUp(2 * i);
+    }
+    MemStream saved;
+    mOrder.saveEarly(&saved);
+    SequenceOrder loaded;
+    EXPECT_TRUE(loaded.loadEarly(&saved));
 }
 
 TEST_F(SequenceOrderTest, NeverWhereAStreamCantTell) {

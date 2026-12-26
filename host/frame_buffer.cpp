@@ -2802,8 +2802,10 @@ void FrameBuffer::Impl::cleanupGuestProcess(uint64_t puid,
         bool exists = false;
         RenderThreadInfo::forAllRenderThreadInfos(
             [puid, guestProcessResources, &exists](RenderThreadInfo* i) {
+                // A thread that uses another context's resources counts for both.
                 if ((guestProcessResources && i->m_processResources)
-                        ? (i->m_processResources.get() == guestProcessResources)
+                        ? (i->m_processResources.get() == guestProcessResources ||
+                           i->m_contextResources.get() == guestProcessResources)
                         : (i->m_puid == puid)) {
                     exists = true;
                 }

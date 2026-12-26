@@ -41,6 +41,8 @@ struct RenderThreadInfoVk {
 
     uint32_t ctx_id = 0;
     std::shared_ptr<const ProcessResources> m_processResources;
+    // As RenderThreadInfo::m_contextResources.
+    std::shared_ptr<const ProcessResources> m_contextResources;
     VkDecoder m_vkDec;
 };
 

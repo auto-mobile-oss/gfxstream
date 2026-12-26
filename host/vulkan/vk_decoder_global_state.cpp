@@ -6825,7 +6825,7 @@ class VkDecoderGlobalState::Impl {
                     pendingUses.size(), device);
                 return VK_SUCCESS;
             }
-            if (processResources && processResources->isGuestProcessDead()) {
+            if (isGuestThreadGone(processResources.get())) {
                 GFXSTREAM_WARNING(
                     "on_vkResetFences: aborting wait for %zu pending fence uses on VkDevice:%p "
                     "because guest process is dead.",
@@ -7271,6 +7271,15 @@ class VkDecoderGlobalState::Impl {
         return renderThreadInfo->m_processResources;
     }
 
+    // Whether nobody waits for this thread's command any more: its process, whose resources these
+    // are, is dead, or only the guest's thread is, where each guest thread has a context.
+    static bool isGuestThreadGone(const ProcessResources* processResources) {
+        if (processResources && processResources->isGuestProcessDead()) return true;
+        auto* renderThreadInfo = RenderThreadInfoVk::get();
+        return renderThreadInfo && renderThreadInfo->m_contextResources &&
+               renderThreadInfo->m_contextResources->isGuestProcessDead();
+    }
+
     class ScopedAsyncDeviceOp {
        public:
         ScopedAsyncDeviceOp() = default;
@@ -7361,7 +7370,7 @@ class VkDecoderGlobalState::Impl {
         uint64_t remainingTimeoutNs = timeoutNs;
         auto lastTime = std::chrono::steady_clock::now();
         while (true) {
-            if (shouldAbort() || (processResources && processResources->isGuestProcessDead())) {
+            if (shouldAbort() || isGuestThreadGone(processResources.get())) {
                 return VK_TIMEOUT;
             }
             const uint64_t stepTimeoutNs = std::min(remainingTimeoutNs, stepSliceNs);

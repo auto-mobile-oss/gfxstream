@@ -2644,6 +2644,16 @@ std::vector<uint8_t> BuildVkTraceAsyncPacket(uint32_t seqno, uint64_t traceId) {
     return pkt;
 }
 
+std::vector<uint8_t> BuildRcSetPuidPacket(uint64_t puid) {
+    std::vector<uint8_t> pkt(16, 0);
+    const uint32_t opcode = OP_rcSetPuid;
+    const uint32_t packetLen = static_cast<uint32_t>(pkt.size());
+    std::memcpy(pkt.data(), &opcode, sizeof(opcode));
+    std::memcpy(pkt.data() + 4, &packetLen, sizeof(packetLen));
+    std::memcpy(pkt.data() + 8, &puid, sizeof(puid));
+    return pkt;
+}
+
 std::vector<uint8_t> BuildVkEnumerateInstanceVersionPacket(uint32_t seqno) {
     std::vector<uint8_t> pkt(16, 0);
     const uint32_t opcode = OP_vkEnumerateInstanceVersion;
@@ -3259,7 +3269,11 @@ TEST_F(RenderThreadDeadlockTest, VirtioGpuContextDestroyUnblocksStuckAsgHandlePr
 // Destroys a context whose guest was killed inside a large transfer. With `ringDetached`, the
 // guest's kernel has detached the ring's blob before, and the cleanup thread gets to the ring only
 // after the context is gone, when FrameBuffer no longer knows the process.
-static void destroyContextInsideLargeTransfer(uint32_t ctxId, bool ringDetached) {
+//
+// With `processCtxId`, the context is one of a process that this other context stands for, and
+// which lives on.
+static void destroyContextInsideLargeTransfer(uint32_t ctxId, bool ringDetached,
+                                              uint32_t processCtxId = 0) {
     auto fb = FrameBuffer::getFB();
     ASSERT_NE(nullptr, fb);
     if (!fb->hasEmulationVk()) {
@@ -3286,6 +3300,12 @@ static void destroyContextInsideLargeTransfer(uint32_t ctxId, bool ringDetached)
     auto contextOpt =
         VirtioGpuContext::Create(renderer, ctxId, "ctx-destroy-large-xfer", /*capsetId=*/0);
     ASSERT_TRUE(contextOpt.has_value());
+    std::optional<VirtioGpuContext> processContext;
+    if (processCtxId) {
+        processContext =
+            VirtioGpuContext::Create(renderer, processCtxId, "process", /*capsetId=*/0);
+        ASSERT_TRUE(processContext.has_value());
+    }
     seqno_drain_test::AsgProcessGuard guard{fb, ctxId};
 
     ASSERT_EQ(0, contextOpt->CreateAddressSpaceGraphicsInstance(ops, *resourceOpt));
@@ -3305,6 +3325,12 @@ static void destroyContextInsideLargeTransfer(uint32_t ctxId, bool ringDetached)
         ops.ping_at_hva(asgHandle, &ping);
     };
     ASSERT_TRUE(seqno_drain_test::PerformAsgHandshake(notify, guestCtx, writeOffset));
+
+    if (processCtxId) {
+        const auto setPuid = seqno_drain_test::BuildRcSetPuidPacket(processCtxId);
+        seqno_drain_test::SendAsgBytes(notify, guestCtx, writeOffset, setPuid.data(),
+                                       static_cast<uint32_t>(setPuid.size()));
+    }
 
     // The guest announces a large transfer and is killed before it writes any of it. The transfer is
     // announced before another small packet: the read that follows the packet is the one that starts
@@ -3345,6 +3371,10 @@ static void destroyContextInsideLargeTransfer(uint32_t ctxId, bool ringDetached)
     ASSERT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)))
         << "the teardown waited for the rest of a dead guest's large transfer";
     guard.signalDeadOnExit = false;
+    if (processCtxId) {
+        EXPECT_FALSE(fb->getProcessResources(processCtxId)->isGuestProcessDead());
+        fb->signalGuestProcessDead(processCtxId);
+    }
 }
 
 TEST_F(RenderThreadDeadlockTest, VirtioGpuContextDestroyEndsUnfinishedLargeTransferPromptly) {
@@ -3391,6 +3421,329 @@ TEST_F(FrameBufferTest, CleanupProcGLObjects) {
 
 // A snapshot has the commands that ran early only if there are any. Without them its format is the
 // one it had before they were kept.
+TEST_F(RenderThreadDeadlockTest, ThreadContextDestroyEndsUnfinishedLargeTransferPromptly) {
+    destroyContextInsideLargeTransfer(12381, /*ringDetached=*/false, /*processCtxId=*/12382);
+}
+
+namespace seqno_drain_test {
+
+constexpr size_t kVersionReplySize = sizeof(uint32_t) + sizeof(VkResult);
+
+// A virtio-gpu context with one ring, as a guest makes it that opens a context for each thread.
+class ThreadContext {
+   public:
+    ThreadContext(const std::shared_ptr<RendererImpl>& renderer, uint32_t ctxId,
+                  uint32_t capsetId = 0)
+        : mOps(GetAsgOperations()) {
+        struct stream_renderer_create_blob blobArgs = {
+            .blob_mem = STREAM_BLOB_MEM_HOST3D,
+            .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+            .blob_id = 0,
+            .size = kAsgConsumerRingStorageSize + kAsgWriteBufferSize,
+        };
+        mResource = VirtioGpuResource::Create(FeatureSet{}, /*pageSize=*/4096, ctxId, kResourceId,
+                                              /*createArgs=*/nullptr, &blobArgs,
+                                              /*handle=*/nullptr);
+        mContext = VirtioGpuContext::Create(renderer, ctxId, "thread", capsetId);
+        if (!mResource || !mContext ||
+            mContext->CreateAddressSpaceGraphicsInstance(mOps, *mResource) != 0) {
+            return;
+        }
+        mHandle = mContext->AsgInstances().at(kResourceId);
+        void* address = nullptr;
+        uint64_t size = 0;
+        if (mResource->Map(&address, &size) != 0) return;
+        mGuest = AttachAsgView(static_cast<char*>(address));
+        mOk = PerformAsgHandshake([this] { notify(); }, mGuest, mWriteOffset);
+    }
+    ~ThreadContext() { destroy(); }
+
+    bool ok() const { return mOk; }
+
+    void destroy() {
+        if (!mContext) return;
+        EXPECT_EQ(0, mContext->Destroy(mOps));
+        mContext.reset();
+    }
+
+    void send(const std::vector<uint8_t>& bytes) {
+        SendAsgBytes([this] { notify(); }, mGuest, mWriteOffset, bytes.data(),
+                     static_cast<uint32_t>(bytes.size()));
+    }
+    bool drained() { return WaitAsgToHostDrained(mGuest, kWaitTimeout); }
+    // Whether the reply to one vkEnumerateInstanceVersion comes.
+    bool replied(std::chrono::milliseconds timeout = kWaitTimeout) {
+        return WaitAsgReplyBytes(mGuest, kVersionReplySize, timeout);
+    }
+    bool runs(uint32_t seqno) {
+        send(BuildVkEnumerateInstanceVersionPacket(seqno));
+        return replied();
+    }
+
+   private:
+    static constexpr uint32_t kResourceId = 1;
+
+    void notify() {
+        AddressSpaceDevicePingInfo ping = {.metadata = ASG_NOTIFY_AVAILABLE};
+        mOps.ping_at_hva(mHandle, &ping);
+    }
+
+    address_space_device_control_ops mOps;
+    std::optional<VirtioGpuResource> mResource;
+    std::optional<VirtioGpuContext> mContext;
+    asg_context mGuest = {};
+    uint32_t mHandle = 0;
+    uint32_t mWriteOffset = 0;
+    bool mOk = false;
+};
+
+bool WaitForCount(const ProcessResources& process, uint32_t count) {
+    const auto deadline = std::chrono::steady_clock::now() + kWaitTimeout;
+    while (process.getSequenceNumberPtr()->load() != count) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+}  // namespace seqno_drain_test
+
+// Guests that open a context for each thread, and count the commands of all of them together.
+class ThreadContextsTest : public RenderThreadDeadlockTest {
+   protected:
+    using ThreadContext = seqno_drain_test::ThreadContext;
+    static constexpr uint32_t kProcess = 12401;
+    static constexpr uint32_t kThread = 12402;
+
+    void SetUp() override {
+        RenderThreadDeadlockTest::SetUp();
+        if (IsSkipped()) return;
+        mFb = FrameBuffer::getFB();
+        ASSERT_NE(nullptr, mFb);
+        if (!mFb->hasEmulationVk()) {
+            GTEST_SKIP() << "Vulkan emulation not supported on this host.";
+        }
+        mRenderer = std::make_shared<RendererImpl>();
+        seqno_drain_test::InstallRendererConsumer(mRenderer);
+        mProcess.emplace(mRenderer, kProcess);
+        ASSERT_TRUE(mProcess->ok());
+        mProcessResources = mFb->getProcessResources(kProcess);
+        ASSERT_NE(nullptr, mProcessResources);
+    }
+
+    void TearDown() override {
+        // Also ends threads that wait for a command that never comes.
+        if (mProcessResources) mProcessResources->setGuestProcessDead();
+        mThread.reset();
+        mProcess.reset();
+        mProcessResources.reset();
+        if (mFb) {
+            EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(5)));
+        }
+        mRenderer.reset();
+        RenderThreadDeadlockTest::TearDown();
+    }
+
+    // Opens the thread's context and says which process it is of.
+    void openThread(uint64_t puid = kProcess, uint32_t capsetId = 0) {
+        mThread.emplace(mRenderer, kThread, capsetId);
+        ASSERT_TRUE(mThread->ok());
+        mThread->send(seqno_drain_test::BuildRcSetPuidPacket(puid));
+    }
+
+    uint32_t processCount() { return mProcessResources->getSequenceNumberPtr()->load(); }
+    uint32_t threadCount() {
+        return mFb->getProcessResources(kThread)->getSequenceNumberPtr()->load();
+    }
+
+    FrameBuffer* mFb = nullptr;
+    std::shared_ptr<RendererImpl> mRenderer;
+    std::optional<ThreadContext> mProcess;
+    std::optional<ThreadContext> mThread;
+    std::shared_ptr<const ProcessResources> mProcessResources;
+};
+
+TEST_F(ThreadContextsTest, ShareOneOrder) {
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    EXPECT_TRUE(mProcess->runs(1));
+    EXPECT_TRUE(mThread->runs(2));
+    EXPECT_TRUE(mProcess->runs(3));
+    EXPECT_TRUE(mThread->runs(4));
+    EXPECT_TRUE(seqno_drain_test::WaitForCount(*mProcessResources, 4));
+    EXPECT_EQ(0u, threadCount());
+}
+
+TEST_F(ThreadContextsTest, ThreadThatJoinsLateWaitsForItsTurn) {
+    for (uint32_t i = 1; i <= 5; ++i) ASSERT_TRUE(mProcess->runs(i));
+    // Otherwise command 7 may run before 6 is sent.
+    SequenceStream cantTell;
+    cantTell.join(kProcess);
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    mThread->send(seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(7));
+    EXPECT_FALSE(mThread->replied(std::chrono::milliseconds(200)));
+    EXPECT_EQ(5u, processCount());
+    EXPECT_TRUE(mProcess->runs(6));
+    EXPECT_TRUE(mThread->replied());
+    EXPECT_TRUE(mProcess->runs(8));
+}
+
+// What the thread holds counts for the process, so that nothing overtakes it.
+TEST_F(ThreadContextsTest, NothingRunsBeforeWhatAThreadHolds) {
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    ASSERT_TRUE(mThread->runs(1));
+    const auto seqno2 = seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/602);
+    mThread->send({seqno2.begin(), seqno2.begin() + 12});
+    ASSERT_TRUE(mThread->drained());
+    mProcess->send(seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(3));
+    EXPECT_FALSE(mProcess->replied(std::chrono::milliseconds(200)));
+    mThread->send({seqno2.begin() + 12, seqno2.end()});
+    EXPECT_TRUE(mProcess->replied());
+
+    // But if the thread holds nothing, then a command that it was to send doesn't stop the others.
+    EXPECT_TRUE(mProcess->runs(5));
+    EXPECT_TRUE(mThread->runs(4));
+    EXPECT_TRUE(mProcess->runs(6));
+}
+
+TEST_F(ThreadContextsTest, ProcessLivesOnWithoutAThread) {
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    ASSERT_TRUE(mThread->runs(1));
+    mThread->destroy();
+    EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(5)));
+    EXPECT_FALSE(mProcessResources->isGuestProcessDead());
+    EXPECT_TRUE(mProcess->runs(2));
+
+    // The guest gives the number of the context to a new thread.
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    EXPECT_TRUE(mThread->runs(3));
+    EXPECT_TRUE(mProcess->runs(4));
+}
+
+// A thread that ends has sent commands that the process's later ones wait for.
+TEST_F(ThreadContextsTest, ThreadThatEndsRunsWhatItSent) {
+    SequenceStream cantTell;
+    cantTell.join(kProcess);
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    mThread->send(seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/702));
+    ASSERT_TRUE(mThread->drained());
+    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+
+    auto destroyed = std::async(std::launch::async, [this] { mThread->destroy(); });
+    EXPECT_EQ(std::future_status::timeout, destroyed.wait_for(seqno_drain_test::kSettleDelay));
+    EXPECT_TRUE(mProcess->runs(1));
+    EXPECT_EQ(std::future_status::ready, destroyed.wait_for(std::chrono::seconds(2)));
+    EXPECT_TRUE(mProcess->runs(3));
+    destroyed.wait();
+    EXPECT_FALSE(mProcessResources->getSequenceOrder()->hasEarly());
+}
+
+// If the command's turn never comes the thread is stopped in the end, and the process goes on.
+TEST_F(ThreadContextsTest, ProcessGoesOnWithoutACommandOfAStoppedThread) {
+    SequenceStream cantTell;
+    cantTell.join(kProcess);
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    mThread->send(seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/802));
+    ASSERT_TRUE(mThread->drained());
+    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+    mThread->destroy();
+    EXPECT_FALSE(mProcessResources->isGuestProcessDead());
+    EXPECT_TRUE(mProcess->runs(1));
+    EXPECT_TRUE(mProcess->runs(3));
+}
+
+TEST_F(ThreadContextsTest, DeadProcessEndsItsThreads) {
+    SequenceStream cantTell;
+    cantTell.join(kProcess);
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    mThread->send(seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/902));
+    ASSERT_TRUE(mThread->drained());
+    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+
+    const auto start = std::chrono::steady_clock::now();
+    mProcess->destroy();
+    // This waits for the thread, whose own context is still there.
+    EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(2)));
+    EXPECT_TRUE(mProcessResources->isGuestProcessDead());
+    mThread->destroy();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(3));
+}
+
+// The thread stays in its own context's order, and leaves the process alone.
+TEST_F(ThreadContextsTest, OnlyALiveUntypedContextIsShared) {
+    constexpr uint32_t kTyped = 12403;
+    constexpr uint32_t kDead = 12404;
+    constexpr uint64_t kUnknown = 12405;
+    ThreadContext typed(mRenderer, kTyped, /*capsetId=*/3);
+    ASSERT_TRUE(typed.ok());
+    ThreadContext dead(mRenderer, kDead);
+    ASSERT_TRUE(dead.ok());
+    dead.destroy();
+
+    for (const uint64_t puid :
+         {std::numeric_limits<uint64_t>::max(), uint64_t{0}, uint64_t{kTyped}, uint64_t{kDead},
+          kUnknown, uint64_t{kProcess} | uint64_t{1} << 32}) {
+        ASSERT_NO_FATAL_FAILURE(openThread(puid));
+        EXPECT_TRUE(mThread->runs(1)) << puid;
+        EXPECT_TRUE(seqno_drain_test::WaitForCount(*mFb->getProcessResources(kThread), 1)) << puid;
+        mThread.reset();
+        EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(5)));
+    }
+    ASSERT_NO_FATAL_FAILURE(openThread(kProcess, /*capsetId=*/3));
+    EXPECT_TRUE(mThread->runs(1)) << "a context with a type is a process";
+    EXPECT_EQ(0u, processCount());
+    EXPECT_EQ(0u, mFb->getProcessResources(kTyped)->getSequenceNumberPtr()->load());
+    EXPECT_TRUE(mProcess->runs(1));
+}
+
+// Commands had their turn in the context's own order, as in a snapshot from before orders were
+// shared. The numbers of the two don't fit together.
+TEST_F(ThreadContextsTest, ThreadWithAnOrderOfItsOwnKeepsIt) {
+    ASSERT_NO_FATAL_FAILURE(openThread(std::numeric_limits<uint64_t>::max()));
+    ASSERT_TRUE(mThread->runs(1));
+    mThread->send(seqno_drain_test::BuildRcSetPuidPacket(kProcess));
+    EXPECT_TRUE(mThread->runs(2));
+    EXPECT_EQ(0u, processCount());
+}
+
+TEST_F(ThreadContextsTest, SnapshotKeepsThreadInTheProcess) {
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    ASSERT_TRUE(mThread->runs(1));
+    // The threads look for their process again when they go on.
+    ASSERT_EQ(0, gfxstream_address_space_pre_save());
+    ASSERT_EQ(0, gfxstream_address_space_post_save());
+    EXPECT_TRUE(mProcess->runs(2));
+    EXPECT_TRUE(mThread->runs(3));
+    EXPECT_TRUE(seqno_drain_test::WaitForCount(*mProcessResources, 3));
+    EXPECT_EQ(0u, threadCount());
+}
+
+// What a thread makes belongs to the process, and its context's cleanup waits for the thread.
+TEST_F(ThreadContextsTest, ObjectsLiveAsLongAsTheProcess) {
+    mFb->createGraphicsProcessResources(kThread);
+    std::atomic<bool> freed{false};
+    std::promise<void> registered;
+    std::promise<void> end;
+    std::thread thread([&] {
+        RenderThreadInfo info;
+        info.setPuid(kProcess);
+        info.setProcessResources(mProcessResources, mFb->getProcessResources(kThread));
+        EXPECT_TRUE(mFb->registerProcessCleanupCallback(&freed, kProcess, [&] { freed = true; }));
+        registered.set_value();
+        end.get_future().wait();
+    });
+    registered.get_future().wait();
+    mFb->signalGuestProcessDead(kThread);
+    EXPECT_FALSE(mFb->waitForAllPendingCleanups(std::chrono::milliseconds(200)));
+    end.set_value();
+    thread.join();
+    EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(5)));
+    EXPECT_FALSE(freed.load());
+
+    mProcess->destroy();
+    EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(5)));
+    EXPECT_TRUE(freed.load());
+}
+
 TEST_F(FrameBufferTest, SnapshotKeepsCommandsThatRanEarly) {
     constexpr uint64_t kPuid = 0x1122334455667788ull;
     constexpr uint64_t kHaveEarlyCommands = 1ull << 63;
