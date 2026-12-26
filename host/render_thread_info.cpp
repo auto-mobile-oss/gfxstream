@@ -109,17 +109,24 @@ void propagateProcessNameMetadata(const PendingMetadataUpdate& update) {
 }  // namespace
 
 void RenderThreadInfo::setProcessResources(
-    std::shared_ptr<const ProcessResources> processResources) {
+    std::shared_ptr<const ProcessResources> processResources,
+    std::shared_ptr<const ProcessResources> contextResources) {
     std::shared_ptr<const ProcessResources> dropped;
     std::shared_ptr<const ProcessResources> droppedVk;
+    std::shared_ptr<const ProcessResources> droppedContext;
+    std::shared_ptr<const ProcessResources> droppedContextVk;
     std::optional<PendingMetadataUpdate> pendingMetadata;
     {
         AutoLock lock(sRegistry.lock);
         dropped = std::move(m_processResources);
         m_processResources = std::move(processResources);
+        droppedContext = std::move(m_contextResources);
+        m_contextResources = std::move(contextResources);
         if (m_vkInfo) {
             droppedVk = std::move(m_vkInfo->m_processResources);
             m_vkInfo->m_processResources = m_processResources;
+            droppedContextVk = std::move(m_vkInfo->m_contextResources);
+            m_vkInfo->m_contextResources = m_contextResources;
         }
         if (m_processResources && m_processName && !m_processName->empty()) {
             pendingMetadata = PendingMetadataUpdate{

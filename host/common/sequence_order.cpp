@@ -28,6 +28,20 @@ namespace {
 struct StreamRegistry {
     std::mutex mutex;
     std::unordered_map<uint64_t, std::vector<SequenceStream*>> streams GUARDED_BY(mutex);
+    // Those of them that may turn out to be of another process.
+    std::vector<SequenceStream*> mayMove GUARDED_BY(mutex);
+
+    void add(SequenceStream* stream, uint64_t process) REQUIRES(mutex) {
+        streams[process].push_back(stream);
+    }
+    void remove(SequenceStream* stream, uint64_t process) REQUIRES(mutex) {
+        auto it = streams.find(process);
+        erase(it->second, stream);
+        if (it->second.empty()) streams.erase(it);
+    }
+    static void erase(std::vector<SequenceStream*>& from, SequenceStream* stream) {
+        from.erase(std::remove(from.begin(), from.end(), stream), from.end());
+    }
 };
 
 StreamRegistry& registry() {
@@ -44,23 +58,43 @@ constexpr uint32_t kPassed = 1u << 31;
 
 SequenceStream::~SequenceStream() { leave(); }
 
-void SequenceStream::join(uint64_t process) {
+void SequenceStream::join(uint64_t process, bool mayMove) {
     leave();
     if (!process) return;
     StreamRegistry& all = registry();
     std::lock_guard<std::mutex> lock(all.mutex);
-    all.streams[process].push_back(this);
+    all.add(this, process);
     mProcess = process;
+    if (mayMove) {
+        all.mayMove.push_back(this);
+        mMayMove.store(true, std::memory_order_relaxed);
+    }
+}
+
+void SequenceStream::moveTo(uint64_t process) {
+    StreamRegistry& all = registry();
+    std::lock_guard<std::mutex> lock(all.mutex);
+    // In one step, so that no look at the streams of `process` misses it.
+    if (mProcess == process) return;
+    if (mProcess) all.remove(this, mProcess);
+    if (process) all.add(this, process);
+    mProcess = process;
+}
+
+void SequenceStream::settleSlow() {
+    StreamRegistry& all = registry();
+    std::lock_guard<std::mutex> lock(all.mutex);
+    StreamRegistry::erase(all.mayMove, this);
+    mMayMove.store(false, std::memory_order_relaxed);
 }
 
 void SequenceStream::leave() {
     StreamRegistry& all = registry();
     std::lock_guard<std::mutex> lock(all.mutex);
     if (!mProcess) return;
-    auto it = all.streams.find(mProcess);
-    auto& streams = it->second;
-    streams.erase(std::remove(streams.begin(), streams.end(), this), streams.end());
-    if (streams.empty()) all.streams.erase(it);
+    if (mMayMove.exchange(false, std::memory_order_relaxed))
+        StreamRegistry::erase(all.mayMove, this);
+    all.remove(this, mProcess);
     mProcess = 0;
 }
 
@@ -106,6 +140,15 @@ bool SequenceOrder::othersHoldNothingLocked(const SequenceStream& mine) const {
     StreamRegistry& all = registry();
     std::lock_guard<std::mutex> lock(all.mutex);
     if (!mine.mProcess) return false;
+    for (const SequenceStream* stream : all.mayMove) {
+        if (stream->mProcess == mine.mProcess) continue;
+        // As below, but the command of kWaiting and kRunning is of another order. So its stream is
+        // of another process, though it hasn't settled yet.
+        const bool unread = stream->hasUnread();
+        const State state =
+            static_cast<State>(stream->mState.load(std::memory_order_seq_cst) >> 32);
+        if (state == State::kBusy || (state == State::kIdle && unread)) return false;
+    }
     for (const SequenceStream* stream : all.streams[mine.mProcess]) {
         if (stream == &mine) continue;
         // First the stream, then its reader: a reader that takes bytes says so before they are gone
@@ -183,6 +226,18 @@ void SequenceOrder::finish(Early* early) {
         addDoneLocked(early->number);
     }
     mRunning.remove_if([early](const Early& e) { return &e == early; });
+    updateEarlyCountLocked();
+}
+
+void SequenceOrder::giveUp(uint32_t number) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (turnHasEndedLocked(number) || mRunning.size() + mDone.size() >= kMaxEarlyRanges) return;
+    // The guest gave the number twice, and the other command runs.
+    if (std::any_of(mRunning.begin(), mRunning.end(),
+                    [number](const Early& e) { return e.number == number; })) {
+        return;
+    }
+    addDoneLocked(number);
     updateEarlyCountLocked();
 }
 

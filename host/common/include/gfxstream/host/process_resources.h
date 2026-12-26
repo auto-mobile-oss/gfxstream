@@ -56,6 +56,14 @@ class ProcessResources {
         return mGuestProcessDead.load(std::memory_order_relaxed);
     }
 
+    // Whether the threads of other virtio-gpu contexts may use these resources, once the guest says
+    // that they are of one process. So only for contexts that were created without a type, by the
+    // guests that open one for each thread. Set before the guest can use the context.
+    void setShareable(bool shareable) const {
+        mShareable.store(shareable, std::memory_order_relaxed);
+    }
+    bool isShareable() const { return mShareable.load(std::memory_order_relaxed); }
+
     static constexpr size_t kMaxProcessNameLength = 256;
 
     // Sanitizes an untrusted guest process name by capping length to
@@ -197,6 +205,7 @@ class ProcessResources {
     ProcessResources() = default;
     mutable SequenceOrder mSequenceOrder;
     mutable std::atomic<bool> mGuestProcessDead{false};
+    mutable std::atomic<bool> mShareable{false};
     mutable std::atomic<bool> mSnapshottable{true};
     mutable std::mutex mMetadataMutex;
     mutable std::optional<std::string> mProcessName GUARDED_BY(mMetadataMutex);

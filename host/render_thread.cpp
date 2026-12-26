@@ -24,6 +24,7 @@
 #include <unistd.h>
 #endif
 #include <unordered_map>
+#include <utility>
 
 #include "channel_stream.h"
 #include "frame_buffer.h"
@@ -38,6 +39,7 @@
 #include "gfxstream/synchronization/Lock.h"
 #include "gfxstream/synchronization/MessageChannel.h"
 #include "gfxstream/system/System.h"
+#include "goldfish_vk_marshaling.h"
 #include "render_thread_info.h"
 #include "vulkan/vk_common_operations.h"
 #include "vulkan/vk_decoder_context.h"
@@ -154,10 +156,14 @@ SequenceStream& RenderThread::sequenceStream() {
 }
 
 void RenderThread::joinProcess() {
-    // As in lookupProcessResources(). A thread that has no context id yet can't tell its process
+    // As in attachToProcess(). A thread that has no context id yet can't tell its process
     // from here on, so its commands never run early.
     if ((mChannel || mRingStream) && mContextId && mContextId != INVALID_CONTEXT_ID) {
-        sequenceStream().join(mContextId);
+        // A guest whose contexts have no type may yet say that this one is of another's process. A
+        // render channel can't tell what it holds, so it isn't one of all processes until then: it
+        // would hold back the commands of every process.
+        const bool mayMove = mRingStream && mCapsetId == 0;
+        sequenceStream().join(mContextId, mayMove);
     }
 }
 
@@ -305,17 +311,86 @@ bool RenderThread::doSnapshotOp(const SnapshotObjects& objects, SnapshotState ex
     return true;
 }
 
-std::shared_ptr<const ProcessResources> RenderThread::lookupProcessResources(
-    const RenderThreadInfo& threadInfo) const {
+// The puid is the guest's word, as it already is for whose GL objects a thread makes. What is
+// checked:
+// - Both contexts have no type. A guest that gives its contexts a type has one for each process
+//   and is as it was.
+// - The other context is live. A dead process or a number that is no context, such as one that a
+//   host's own GLProcessPipe made up, is never joined.
+// - Nothing had its turn in the thread's own order.
+//
+// The end of a thread's own context never marks the shared resources dead or frees what they hold.
+//
+// The thread keeps its own context's resources if commands had their turn in that order. This can
+// be in a snapshot from before contexts shared an order. Otherwise their count is 0, also after a
+// snapshot, and so the same process is found again then.
+bool RenderThread::attachToProcess(RenderThreadInfo& threadInfo,
+                                   std::shared_ptr<const ProcessResources>* processResources) {
+    FrameBuffer* fb = FrameBuffer::getFB();
+    const uint64_t puid = threadInfo.getPuid();
+    const bool hasPuid = puid && puid != INVALID_CONTEXT_ID;
+    if (!mContextId || mContextId == INVALID_CONTEXT_ID) {
+        *processResources = fb && hasPuid ? fb->getProcessResources(puid) : nullptr;
+        threadInfo.setProcessResources(*processResources);
+        return *processResources != nullptr;
+    }
+
     // With virtio-gpu, process resources are keyed by the context id. m_puid may
     // have been overwritten by rcSetPuid() with an unrelated GLProcessPipe id.
-    const uint64_t processResourcesId =
-        (mContextId && mContextId != INVALID_CONTEXT_ID) ? mContextId : threadInfo.getPuid();
-    if (!processResourcesId || processResourcesId == INVALID_CONTEXT_ID) {
-        return nullptr;
+    std::shared_ptr<const ProcessResources> own =
+        fb ? fb->getProcessResources(mContextId) : nullptr;
+    if (own && own->isShareable() && hasPuid && puid != mContextId &&
+        own->getSequenceNumberPtr()->load(std::memory_order_seq_cst) == 0 &&
+        !own->getSequenceOrder()->hasEarly()) {
+        auto shared = fb->getProcessResources(puid);
+        if (shared && shared->isShareable() && !shared->isGuestProcessDead()) {
+            // The stream first: from here on no command of the process runs early while this
+            // thread holds one.
+            sequenceStream().moveTo(puid);
+            *processResources = shared;
+            threadInfo.setProcessResources(std::move(shared), std::move(own));
+            return true;
+        }
     }
-    FrameBuffer* fb = FrameBuffer::getFB();
-    return fb ? fb->getProcessResources(processResourcesId) : nullptr;
+    sequenceStream().moveTo(mContextId);
+    *processResources = own;
+    threadInfo.setProcessResources(std::move(own));
+    return *processResources != nullptr;
+}
+
+void RenderThread::giveUpCommands(ReadBuffer& readBuffer,
+                                  const ProcessResources* processResources) {
+    if (!processResources || processResources->isGuestProcessDead() ||
+        !FrameBuffer::getFB()->getFeatures().VulkanQueueSubmitWithCommands.enabled()) {
+        return;
+    }
+    // A packet starts with its opcode and its length, and that of a Vulkan command goes on with the
+    // command's number. The last packet may be a part of one: the rest won't come.
+    struct {
+        uint32_t opcode;
+        uint32_t length;
+    } header;
+    uint32_t number;
+    const unsigned char* at = readBuffer.buf();
+    size_t left = readBuffer.validData();
+    uint32_t count = 0;
+    while (left >= sizeof(header)) {
+        std::memcpy(&header, at, sizeof(header));
+        const bool isVulkan = (header.opcode >= OP_vkFirst && header.opcode < OP_vkLast) ||
+                              (header.opcode >= OP_vkFirst_old && header.opcode < OP_vkLast_old);
+        if (header.length < sizeof(header)) break;
+        if (isVulkan && std::min<size_t>(header.length, left) >= sizeof(header) + sizeof(number)) {
+            std::memcpy(&number, at + sizeof(header), sizeof(number));
+            processResources->getSequenceOrder()->giveUp(number);
+            ++count;
+        }
+        if (header.length >= left) break;
+        at += header.length;
+        left -= header.length;
+    }
+    if (count) {
+        GFXSTREAM_WARNING("RenderThread @%p ended before it ran %u Vulkan commands.", this, count);
+    }
 }
 
 // Every RenderThread that survives a snapshot load passes through doSnapshotOp():
@@ -326,9 +401,7 @@ void RenderThread::refreshProcessResourcesOnOwnThread(const SnapshotObjects& obj
     if (!mNeedReloadProcessResources.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
-    std::shared_ptr<const ProcessResources> refreshed = lookupProcessResources(*objects.threadInfo);
-    *objects.processResources = refreshed;
-    objects.threadInfo->setProcessResources(std::move(refreshed));
+    attachToProcess(*objects.threadInfo, objects.processResources);
 }
 
 bool RenderThread::loadSnapshot(const SnapshotObjects& objects) {
@@ -437,6 +510,9 @@ void RenderThread::addressSpaceGraphicsReloadRingConfig() {
 }
 
 void RenderThread::setFinished() {
+    // Nobody reads the stream any more. The object may live on for as long as its context does, and
+    // meanwhile a new process can get the old one's number.
+    sequenceStream().leave();
     // Make sure it never happens that we wait forever for the thread to
     // save to snapshot while it was not even going to.
     {
@@ -513,7 +589,7 @@ intptr_t RenderThread::main() {
         }
     } guestProcessScope{mRingStream.get()};
     if (mRingStream) {
-        mRingStream->setGuestProcess(&processResources);
+        mRingStream->setGuestProcess(&processResources, &tInfo->m_contextResources);
     }
 
     // Framebuffer initialization is asynchronous, so we need to make sure
@@ -660,10 +736,7 @@ intptr_t RenderThread::main() {
             }
 
             if (!processResources) {
-                if (auto lookedUp = lookupProcessResources(*tInfo)) {
-                    processResources = std::move(lookedUp);
-                    tInfo->setProcessResources(processResources);
-                }
+                attachToProcess(*tInfo, &processResources);
             }
 
             progress = false;
@@ -692,6 +765,7 @@ intptr_t RenderThread::main() {
                     }
                     readBuf.consume(last);
                     progress = true;
+                    sequenceStream().settle();
                 }
             }
 
@@ -726,6 +800,7 @@ intptr_t RenderThread::main() {
                     if (last > 0) {
                         progress = true;
                         readBuf.consume(last);
+                        sequenceStream().settle();
                     }
                 }
 
@@ -740,6 +815,7 @@ intptr_t RenderThread::main() {
                     if (last > 0) {
                         progress = true;
                         readBuf.consume(last);
+                        sequenceStream().settle();
                     }
                 }
             }
@@ -758,6 +834,11 @@ intptr_t RenderThread::main() {
                     readBuf.consume(last);
                     progress = true;
                 }
+                // Before the next command, which may be a Vulkan one that has a number already.
+                if (std::exchange(tInfo->m_puidReceived, false)) {
+                    attachToProcess(*tInfo, &processResources);
+                    sequenceStream().settle();
+                }
             }
 #endif
         } while (progress);
@@ -773,6 +854,7 @@ intptr_t RenderThread::main() {
     }
 #endif
 
+    giveUpCommands(readBuf, processResources.get());
     setFinished();
     // Since we now control when the thread exits, we must make sure the RenderThreadInfo is
     // destroyed after the RenderThread is finished, as the RenderThreadInfo cleanup thread is

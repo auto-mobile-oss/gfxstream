@@ -55,7 +55,9 @@ struct RenderThreadInfo {
 
     void setPuid(uint64_t puid);
     uint64_t getPuid() const { return m_puid; };
-    void setProcessResources(std::shared_ptr<const ProcessResources> processResources);
+    // `contextResources` are those of the thread's own virtio-gpu context, if it uses another's.
+    void setProcessResources(std::shared_ptr<const ProcessResources> processResources,
+                             std::shared_ptr<const ProcessResources> contextResources = nullptr);
     std::shared_ptr<const ProcessResources> getProcessResources() const {
         return m_processResources;
     }
@@ -68,6 +70,11 @@ struct RenderThreadInfo {
     // lock-free.
     uint64_t m_puid = 0;
     std::shared_ptr<const ProcessResources> m_processResources;
+    // Set only if the thread uses the resources of another virtio-gpu context of its process. They
+    // are marked dead when the thread's own context is destroyed. Same thread safety.
+    std::shared_ptr<const ProcessResources> m_contextResources;
+    // The guest has just said which process the thread is of. The RenderThread takes this.
+    bool m_puidReceived = false;
     std::optional<std::string> m_processName;
 
 #if GFXSTREAM_ENABLE_HOST_GLES

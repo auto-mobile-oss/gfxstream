@@ -1257,6 +1257,10 @@ static int rcDestroySyncKHR(uint64_t handle) {
 }
 
 static void rcSetPuid(uint64_t puid) {
+    RenderThreadInfo* tInfo = RenderThreadInfo::get();
+    // The RenderThread looks for its process again, also if the answer is that it has none but its
+    // context.
+    tInfo->m_puidReceived = true;
     if (puid == kInvalidPUID) {
         // The host process pipe implementation (GLProcessPipe) has been updated
         // to not generate a unique pipe id when running with virtio gpu and
@@ -1265,7 +1269,6 @@ static void rcSetPuid(uint64_t puid) {
         return;
     }
 
-    RenderThreadInfo *tInfo = RenderThreadInfo::get();
     tInfo->setPuid(puid);
 
     // TODO(b/560140165): remove RenderThreadInfoVk::get and separate thread local storage

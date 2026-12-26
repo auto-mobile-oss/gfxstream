@@ -46,6 +46,9 @@
 // or in the hands of a reader, or it has had its turn. What a reader takes after we looked at its
 // stream came later than that.
 //
+// This needs to know the process of every stream. Some guests open a stream before they say which
+// process it is of. Until then such a stream counts as one of every process.
+//
 // Time decides nothing about safety. It only keeps the check away from ordinary waits.
 
 namespace gfxstream {
@@ -61,10 +64,18 @@ class SequenceStream {
     virtual ~SequenceStream();
     DISALLOW_COPY_ASSIGN_AND_MOVE(SequenceStream);
 
-    // Makes this one of the streams of `process`. Must be done before the guest can write to it.
-    void join(uint64_t process);
+    // Makes this one of the streams of `process`. Must be done before the guest can write to it. If
+    // the guest may still say that it is of another process, then `mayMove` is true. The stream
+    // counts as one of every process until settle().
+    void join(uint64_t process, bool mayMove = false);
     // After this returns no other thread looks at the stream.
     void leave();
+    // The stream turns out to be one of `process`. Called by the reader's thread.
+    void moveTo(uint64_t process);
+    // The stream won't move from here on. Called by the reader's thread, for each command it runs.
+    void settle() {
+        if (mMayMove.load(std::memory_order_relaxed)) settleSlow();
+    }
 
     // The rest is for the thread that reads the stream.
 
@@ -106,6 +117,8 @@ class SequenceStream {
         kRunning,
     };
 
+    void settleSlow();
+
     void setState(State state, uint32_t number = 0) {
         const uint64_t packed = static_cast<uint64_t>(state) << 32 | number;
         if (mState.load(std::memory_order_relaxed) != packed) {
@@ -117,8 +130,9 @@ class SequenceStream {
     // number is always that state's.
     std::atomic<uint64_t> mState{0};
     bool mReaderEmpty = false;
-    // 0 is no process. Written under the registry's lock.
+    // 0 is no process. This and mMayMove are written under the registry's lock.
     uint64_t mProcess = 0;
+    std::atomic<bool> mMayMove{false};
 };
 
 class SequenceOrder {
@@ -147,6 +161,10 @@ class SequenceOrder {
     bool skipEarly() {
         return mEarlyCount.load(std::memory_order_seq_cst) != 0 && skipEarlySlow();
     }
+
+    // Command `number` will never run: its thread ended before it had its turn. The commands after
+    // it go on without it.
+    void giveUp(uint32_t number);
 
     // One command that runs early, for as long as it runs.
     class EarlyRun {

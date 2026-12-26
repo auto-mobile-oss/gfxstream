@@ -34,6 +34,7 @@ namespace gfxstream {
 namespace host {
 
 class ProcessResources;
+class ReadBuffer;
 class RenderChannelImpl;
 struct RenderThreadInfo;
 
@@ -108,8 +109,18 @@ class RenderThread : public gfxstream::base::Thread {
     void initFromLoadStream(gfxstream::Stream* load);
     bool doSnapshotOp(const SnapshotObjects& objects, SnapshotState expectedState,
                       std::function<void()> op, std::function<void()> postResume);
-    std::shared_ptr<const ProcessResources> lookupProcessResources(
-        const RenderThreadInfo& threadInfo) const;
+    // Finds the resources of the thread's guest process and makes `threadInfo`, `*processResources`
+    // and the sequence stream use them. Returns whether there are any.
+    //
+    // They are those of the thread's virtio-gpu context, which is a guest process. But a guest
+    // whose contexts have no type may open one for each thread. It numbers the Vulkan commands of
+    // all of them from one counter, and expects its objects to live as long as the process. Such a
+    // guest sends rcSetPuid with the id of the one context that stands for the process, and then
+    // the thread uses the resources of that one. See the comment in the .cpp for which ids count.
+    bool attachToProcess(RenderThreadInfo& threadInfo,
+                         std::shared_ptr<const ProcessResources>* processResources);
+    // Lets the process's other commands go on without those that this thread didn't get to run.
+    void giveUpCommands(ReadBuffer& readBuffer, const ProcessResources* processResources);
     void refreshProcessResourcesOnOwnThread(const SnapshotObjects& objects);
 
     bool loadSnapshot(const SnapshotObjects& objects);

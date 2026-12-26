@@ -19,6 +19,19 @@
 
 namespace gfxstream {
 namespace host {
+namespace {
+
+// Guests that open a context for each thread know no context types.
+void allowSharingIfUntyped(VirtioGpuContextId contextId, uint32_t capsetId) {
+    if (capsetId != 0) return;
+    if (auto* fb = FrameBuffer::getFB()) {
+        if (auto processResources = fb->getProcessResources(contextId)) {
+            processResources->setShareable(true);
+        }
+    }
+}
+
+}  // namespace
 
 /*static*/
 std::optional<VirtioGpuContext> VirtioGpuContext::Create(RendererPtr renderer,
@@ -33,6 +46,7 @@ std::optional<VirtioGpuContext> VirtioGpuContext::Create(RendererPtr renderer,
     context.mHostPipe = std::make_shared<VirtioGpuPipe>(renderer, contextId);
 
     renderer->onGuestGraphicsProcessCreate(contextId);
+    allowSharingIfUntyped(contextId, capsetId);
 
     return context;
 }
@@ -42,6 +56,12 @@ int VirtioGpuContext::Destroy(const address_space_device_control_ops& asgOps) {
         // The guest process is gone; mark it dead before destroying any
         // remaining ASG handles so RenderThreads blocked on an earlier seqno
         // exit promptly instead of waiting for the graceful drain timeout.
+        //
+        // If this context's threads use the resources of another one, then only
+        // a guest thread is gone, and its process may live on. That one isn't
+        // marked. The threads still run what they were sent, since later
+        // commands of the process wait for its turn, but they don't wait for
+        // more bytes or for the GPU.
         if (auto* fb = FrameBuffer::getFB()) {
             if (auto processResources = fb->getProcessResources(mId)) {
                 processResources->setGuestProcessDead(true);
@@ -234,6 +254,9 @@ std::optional<VirtioGpuContext> VirtioGpuContext::Restore(
     context.mAddressSpaceHandles.insert(contextSnapshot.resource_asgs().begin(),
                                         contextSnapshot.resource_asgs().end());
     // TODO(b/369615058): Handle mHostPipe.
+    // The renderer has loaded the process's resources before this, and the render threads that look
+    // for them come after.
+    allowSharingIfUntyped(context.mId, context.mCapsetId);
     return context;
 }
 
