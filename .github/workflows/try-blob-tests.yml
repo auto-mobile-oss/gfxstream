@@ -1,0 +1,25 @@
+name: order fix, host tests
+on:
+  push:
+    branches: ['try/seqno-tests-*']
+permissions:
+  contents: read
+jobs:
+  lavapipe:
+    uses: ./.github/workflows/presubmit_bazel.yml
+    with:
+      runner: ubuntu-22.04
+      cache-config: lavapipe
+      run-build: false
+      additional-bazel-args: --graphics_drivers=gles_angle_vulkan_lavapipe
+      additional-bazel-test-args: --keep_going
+      test-targets: host:gfxstream_virtio_gpu_resource_tests host/vulkan:gfxstream_vk_decoder_global_state_tests host/vulkan:vk_common_operations_tests host/vulkan:gfxstream_compositorvk_tests host/vulkan:gfxstream_emulatedphysicalmemory_tests host:gfxstream_ring_stream_tests host:gfxstream_sequence_order_tests host:gfxstream_framebuffer_tests
+  swiftshader:
+    uses: ./.github/workflows/presubmit_bazel.yml
+    with:
+      runner: ubuntu-22.04
+      cache-config: swiftshader
+      run-build: false
+      additional-bazel-args: --graphics_drivers=gles_angle_vulkan_swiftshader
+      additional-bazel-test-args: --keep_going
+      test-targets: host:gfxstream_virtio_gpu_resource_tests host/vulkan:gfxstream_vk_decoder_global_state_tests host/vulkan:vk_common_operations_tests host/vulkan:gfxstream_compositorvk_tests host/vulkan:gfxstream_emulatedphysicalmemory_tests host:gfxstream_ring_stream_tests host:gfxstream_sequence_order_tests
