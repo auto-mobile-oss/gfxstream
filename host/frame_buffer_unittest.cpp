@@ -11577,11 +11577,11 @@ TEST_F(FrameBufferEmulationGlImportTest, YuvFrameLargerThanTheColorBufferIsClipp
             const std::pair<int, int> sizes[] = {{32, 16}, {32, 24}, {64, 24}};
             for (const auto& [width, height] : sizes) {
                 SCOPED_TRACE(::testing::Message() << width << "x" << height);
-                const std::vector<uint8_t> blank(kWidth * kHeight * 3 / 2, 0x33);
+                std::vector<uint8_t> blank(kWidth * kHeight * 3 / 2, 0x33);
                 ASSERT_TRUE(mFb->updateColorBuffer(cb, 0, 0, kWidth, kHeight, format, blank.data(),
                                                    blank.size()));
                 ASSERT_TRUE(mFb->invalidateColorBufferForVk(cb));
-                const std::vector<uint8_t> frame = image(format, width, height);
+                std::vector<uint8_t> frame = image(format, width, height);
                 EXPECT_TRUE(mFb->updateColorBuffer(cb, 0, 0, width, height, format, frame.data(),
                                                    frame.size()));
                 EXPECT_TRUE(mFb->invalidateColorBufferForVk(cb));
