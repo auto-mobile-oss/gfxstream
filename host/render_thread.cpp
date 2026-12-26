@@ -311,16 +311,15 @@ bool RenderThread::doSnapshotOp(const SnapshotObjects& objects, SnapshotState ex
     return true;
 }
 
-// The puid is a number that the guest sends, so any guest process can send that of another one. It
-// already is what says whose GL objects a thread makes. With the other's resources a thread can
-// also stop the other's Vulkan commands, by using up their numbers. That isn't more than it can do
-// without: the handles of Vulkan objects are guessable numbers too, and nothing checks whose they
-// are, so it can destroy the other's device. What sharing resources must not do is reach further:
-// - Only contexts without a type share. A guest that gives its contexts a type has one for each
-//   process, and is as it was.
-// - Only the resources of a live context are shared, never those of a dead process or a number that
-//   is no context, such as one that a host's own GLProcessPipe made up.
-// - A thread's own context never marks the shared resources dead or frees what they hold.
+// The puid is the guest's word, as it already is for whose GL objects a thread makes. What is
+// checked:
+// - Both contexts have no type. A guest that gives its contexts a type has one for each process
+//   and is as it was.
+// - The other context is live. A dead process or a number that is no context, such as one that a
+//   host's own GLProcessPipe made up, is never joined.
+// - Nothing had its turn in the thread's own order.
+//
+// The end of a thread's own context never marks the shared resources dead or frees what they hold.
 //
 // The thread keeps its own context's resources if commands had their turn in that order. This can
 // be in a snapshot from before contexts shared an order. Otherwise their count is 0, also after a
@@ -370,8 +369,8 @@ void RenderThread::giveUpCommands(ReadBuffer& readBuffer,
     struct {
         uint32_t opcode;
         uint32_t length;
-        uint32_t number;
     } header;
+    uint32_t number;
     const unsigned char* at = readBuffer.buf();
     size_t left = readBuffer.validData();
     uint32_t count = 0;
@@ -379,9 +378,12 @@ void RenderThread::giveUpCommands(ReadBuffer& readBuffer,
         std::memcpy(&header, at, sizeof(header));
         const bool isVulkan = (header.opcode >= OP_vkFirst && header.opcode < OP_vkLast) ||
                               (header.opcode >= OP_vkFirst_old && header.opcode < OP_vkLast_old);
-        if (!isVulkan || header.length < sizeof(header)) break;
-        processResources->getSequenceOrder()->giveUp(header.number);
-        ++count;
+        if (header.length < sizeof(header)) break;
+        if (isVulkan && std::min<size_t>(header.length, left) >= sizeof(header) + sizeof(number)) {
+            std::memcpy(&number, at + sizeof(header), sizeof(number));
+            processResources->getSequenceOrder()->giveUp(number);
+            ++count;
+        }
         if (header.length >= left) break;
         at += header.length;
         left -= header.length;
@@ -508,6 +510,9 @@ void RenderThread::addressSpaceGraphicsReloadRingConfig() {
 }
 
 void RenderThread::setFinished() {
+    // Nobody reads the stream any more. The object may live on for as long as its context does, and
+    // meanwhile a new process can get the old one's number.
+    sequenceStream().leave();
     // Make sure it never happens that we wait forever for the thread to
     // save to snapshot while it was not even going to.
     {
@@ -850,7 +855,6 @@ intptr_t RenderThread::main() {
 #endif
 
     giveUpCommands(readBuf, processResources.get());
-    sequenceStream().settle();
     setFinished();
     // Since we now control when the thread exits, we must make sure the RenderThreadInfo is
     // destroyed after the RenderThread is finished, as the RenderThreadInfo cleanup thread is
