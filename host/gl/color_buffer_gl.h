@@ -247,6 +247,10 @@ class ColorBufferGl {
     // Whether the rectangle has no negative side and lies inside the ColorBuffer.
     bool containsRect(int x, int y, int width, int height) const;
 
+    // Destroys m_eglImage before another image replaces it. The image owns the fence in m_sync,
+    // which is deleted with it, so m_sync must not outlive it.
+    void destroyEglImageAndFence();
+
     const GLuint m_width = 0;
     const GLuint m_height = 0;
     GfxstreamFormat m_format;
