@@ -792,7 +792,7 @@ void ColorBufferGl::reformat(GfxstreamFormat format) {
     // EGL images need to be recreated because the EGL_KHR_image_base spec
     // states that respecifying an image (i.e. glTexImage2D) will generally
     // result in orphaning of the EGL image.
-    s_egl.eglDestroyImageKHR(m_display, m_eglImage);
+    destroyEglImageAndFence();
     m_eglImage = s_egl.eglCreateImageKHR(
             m_display, s_egl.eglGetCurrentContext(), EGL_GL_TEXTURE_2D_KHR,
             (EGLClientBuffer)SafePointerFromUInt(m_tex), NULL);
@@ -1144,6 +1144,13 @@ void ColorBufferGl::setSync(bool debug) {
     if (debug) fprintf(stderr, "%s: %u to %p\n", __func__, getHndl(), m_sync);
 }
 
+void ColorBufferGl::destroyEglImageAndFence() {
+    std::lock_guard<std::mutex> lock(m_syncMutex);
+    s_egl.eglDestroyImageKHR(m_display, m_eglImage);
+    m_eglImage = nullptr;
+    m_sync = nullptr;
+}
+
 void ColorBufferGl::waitSync(bool debug) {
     std::lock_guard<std::mutex> lock(m_syncMutex);
     if (debug) fprintf(stderr, "%s: %u sync %p\n", __func__, getHndl(), m_sync);
@@ -1366,7 +1373,7 @@ bool ColorBufferGl::importMemory(ManagedDescriptor externalDescriptor, uint64_t 
     m_scaleRotationFbo = 0;
     s_gles2.glDeleteFramebuffers(1, &m_yuv_conversion_fbo);
     m_yuv_conversion_fbo = 0;
-    s_egl.eglDestroyImageKHR(m_display, m_eglImage);
+    destroyEglImageAndFence();
 
     s_gles2.glGenTextures(1, &m_tex);
     s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);
@@ -1448,7 +1455,7 @@ bool ColorBufferGl::importEglNativePixmap(void* pixmap, bool preserveContent) {
     }
 
     s_gles2.glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (GLeglImageOES)NULL);
-    s_egl.eglDestroyImageKHR(m_display, m_eglImage);
+    destroyEglImageAndFence();
 
     m_eglImage = image;
     s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);

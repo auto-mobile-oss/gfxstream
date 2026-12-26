@@ -91,6 +91,7 @@
 #include "gfxstream/msvc.h"
 #else
 #include <sys/time.h>
+#include <unistd.h>
 #endif
 
 namespace gfxstream {
@@ -10616,6 +10617,109 @@ TEST_F(FrameBufferTest, GuestWaitSyncDoesNotFlush) {
     mFb->destroyEmulatedEglContext(ctx);
     mFb->destroyEmulatedEglWindowSurface(surface);
 }
+
+// An image owns its fence: there is none for an image that doesn't exist.
+TEST_F(FrameBufferTest, UnknownImageHasNoFence) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    ASSERT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    EXPECT_EQ(nullptr,
+              gl::s_egl.eglSetImageFenceANDROID(gl::s_egl.eglGetCurrentDisplay(),
+                                                reinterpret_cast<EGLImageKHR>(0x7ffffff0)));
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
+#ifndef _WIN32
+// Lets ColorBufferGl::importMemory() succeed with any descriptor and any driver, until it goes out
+// of scope: the texture gets storage of its own.
+class ScopedFakeMemoryObjects {
+  public:
+    ScopedFakeMemoryObjects() {
+        gl::s_gles2.glCreateMemoryObjectsEXT = [](GLsizei n, GLuint* objects) {
+            std::fill(objects, objects + n, 1u);
+        };
+        gl::s_gles2.glDeleteMemoryObjectsEXT = [](GLsizei, const GLuint*) {};
+        gl::s_gles2.glImportMemoryFdEXT = [](GLuint, GLuint64, GLenum, GLint fd) {
+            // The driver would own the descriptor now.
+            close(fd);
+            // importMemory() asks next whether the import failed: forget older errors.
+            while (gl::s_gles2.glGetError() != GL_NO_ERROR) {
+            }
+        };
+        gl::s_gles2.glTexStorageMem2DEXT = [](GLenum target, GLsizei, GLenum, GLsizei width,
+                                              GLsizei height, GLuint, GLuint64) {
+            gl::s_gles2.glTexImage2D(target, 0, GL_RGBA, width, height, 0, GL_RGBA,
+                                     GL_UNSIGNED_BYTE, nullptr);
+        };
+    }
+    ~ScopedFakeMemoryObjects() {
+        gl::s_gles2.glCreateMemoryObjectsEXT = mCreate;
+        gl::s_gles2.glDeleteMemoryObjectsEXT = mDelete;
+        gl::s_gles2.glImportMemoryFdEXT = mImport;
+        gl::s_gles2.glTexStorageMem2DEXT = mStorage;
+    }
+
+  private:
+    const decltype(gl::s_gles2.glCreateMemoryObjectsEXT) mCreate =
+        gl::s_gles2.glCreateMemoryObjectsEXT;
+    const decltype(gl::s_gles2.glDeleteMemoryObjectsEXT) mDelete =
+        gl::s_gles2.glDeleteMemoryObjectsEXT;
+    const decltype(gl::s_gles2.glImportMemoryFdEXT) mImport = gl::s_gles2.glImportMemoryFdEXT;
+    const decltype(gl::s_gles2.glTexStorageMem2DEXT) mStorage = gl::s_gles2.glTexStorageMem2DEXT;
+};
+
+// The fence of a color buffer's image is deleted with the image. When another image replaces it and
+// the contents aren't kept, nothing makes a new fence, and the old one must not be waited for.
+TEST_F(FrameBufferTest, ColorBufferForgetsTheFenceOfAReplacedImage) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    ASSERT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    {
+        ScopedFakeMemoryObjects memoryObjects;
+        auto cb = mFb->getEmulationGl()->createColorBuffer(
+            mWidth, mHeight, GfxstreamFormat::R8G8B8A8_UNORM, /*handle=*/1002);
+        ASSERT_NE(nullptr, cb);
+        auto waits = [&cb] {
+            ScopedWaitCounter counter;
+            cb->waitSync();
+            return counter.waits;
+        };
+
+        cb->setSync();
+        EXPECT_EQ(1u, waits());
+
+        const int fd = dup(STDERR_FILENO);
+        ASSERT_GE(fd, 0);
+        ASSERT_TRUE(cb->importMemory(gfxstream::base::ManagedDescriptor(fd), /*size=*/4096,
+                                     /*dedicated=*/false, /*linearTiling=*/false,
+                                     /*preserveContents=*/false));
+        EXPECT_EQ(0u, waits());
+
+        // The new image gets fences as the old one did.
+        cb->setSync();
+        EXPECT_EQ(1u, waits());
+    }
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+#endif  // !_WIN32
 
 // Native fences owned by Timeline must not be over-released when guest destroys race
 // with sweep(), must not steal an active waiter's reference on sweep(), and must still
