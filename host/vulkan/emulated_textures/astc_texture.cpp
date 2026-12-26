@@ -54,6 +54,10 @@ bool isRegionValid(const VkBufferImageCopy& region, uint32_t width, uint32_t hei
         GFXSTREAM_WARNING("ASTC CPU decompression skipped: imageOffset is non-zero");
         return false;
     }
+    if (region.imageSubresource.layerCount != 1) {
+        GFXSTREAM_WARNING("ASTC CPU decompression skipped: more than one layer");
+        return false;
+    }
     if (region.imageExtent.width != width || region.imageExtent.height != height) {
         GFXSTREAM_WARNING(
             "ASTC CPU decompression skipped: imageExtent is less than the entire image");

@@ -133,8 +133,8 @@ class ColorBufferGl {
     // and data type.
     // Otherwise, subUpdate() will explicitly convert |pixels|
     // to be in |p_format|.
-    // Fails if the rectangle isn't inside the ColorBuffer, or if |pixelsSize|, where the caller
-    // knows it, is smaller than what the rectangle takes.
+    // Fails if |pixelsSize|, where the caller knows it, is smaller than what the rectangle takes.
+    // The rectangle must be inside the ColorBuffer, except for a YUV one, which clips it.
     bool subUpdate(int x, int y, int width, int height,
                    GfxstreamFormat pixelsFormat,
                    const void* pixels, std::optional<uint64_t> pixelsSize = std::nullopt,

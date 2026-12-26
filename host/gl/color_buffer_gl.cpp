@@ -578,9 +578,10 @@ bool ColorBufferGl::readPixels(int x, int y, int width, int height, GfxstreamFor
     }
     const FormatOpenglParams& formatParams = *formatParamsOpt;
 
-    if (!containsRect(x, y, width, height)) {
-        GFXSTREAM_ERROR("ColorBufferGl::readPixels: (%d,%d %dx%d) is outside ColorBuffer:%d (%ux%u).",
-                        x, y, width, height, mHndl, m_width, m_height);
+    // The rectangle may reach outside the ColorBuffer: glReadPixels() clips it.
+    if (width < 0 || height < 0) {
+        GFXSTREAM_ERROR("ColorBufferGl::readPixels: invalid size %dx%d for ColorBuffer:%d.", width,
+                        height, mHndl);
         return false;
     }
 
@@ -849,8 +850,10 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
                               std::optional<uint64_t> pixelsSize, void* metadata) {
     const bool isYuvColorBuffer = IsYuvFormat(m_format);
 
-    if (!containsRect(x, y, width, height)) {
-        GFXSTREAM_ERROR("ColorBufferGl::subUpdate: (%d,%d %dx%d) is outside ColorBuffer:%d (%ux%u).",
+    // A YUV frame is drawn, and what of it is outside the ColorBuffer is clipped: a decoder's frames
+    // may be higher than the ColorBuffer. glTexSubImage2D() has no clipping.
+    if (width < 0 || height < 0 || (!isYuvColorBuffer && !containsRect(x, y, width, height))) {
+        GFXSTREAM_ERROR("ColorBufferGl::subUpdate: (%d,%d %dx%d) doesn't fit ColorBuffer:%d (%ux%u).",
                         x, y, width, height, mHndl, m_width, m_height);
         return false;
     }
@@ -934,7 +937,7 @@ bool ColorBufferGl::subUpdate(int x, int y, int width, int height,
 }
 
 bool ColorBufferGl::replaceContents(const void* newContents, size_t numBytes) {
-    const size_t needed = m_yuv_converter ? m_yuv_converter->getDataSize() : m_numBytes;
+    const size_t needed = getRequiredDataSize();
     if (numBytes < needed) {
         const std::string formatString = ToString(m_format);
         GFXSTREAM_ERROR(
@@ -951,7 +954,9 @@ bool ColorBufferGl::canReadYuvContents() const {
 }
 
 size_t ColorBufferGl::getRequiredDataSize() const {
-    return m_yuv_converter ? m_yuv_converter->getDataSize() : m_numBytes;
+    // Not the size of the converter's textures: those are as large as the last frame.
+    return m_yuv_converter ? m_yuv_converter->getUploadSize(m_format, m_width, m_height)
+                           : m_numBytes;
 }
 
 void ColorBufferGl::disableFormatCheck() { m_needFormatCheck = false; }
