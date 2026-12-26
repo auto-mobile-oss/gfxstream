@@ -45,6 +45,7 @@
 #include <unistd.h>
 #endif
 
+#include "emulated_textures/astc_texture.h"
 #include "gfxstream/BumpPool.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
 #include "gfxstream/host/mem_stream.h"
@@ -24577,6 +24578,33 @@ TEST(VkDecoderGlobalStateExternalBlobTest,
     state->on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
     state->on_vkDestroyInstance(&pool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
     EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+TEST(AstcTextureTest, DecompressedSizeOfALargeImageHasFullWidth) {
+    static VkDeviceSize sBufferSize;
+    sBufferSize = 0;
+    VulkanDispatch vk = {};
+    // Stops there: the size is all this looks at.
+    vk.vkCreateBuffer = [](VkDevice, const VkBufferCreateInfo* info, const VkAllocationCallbacks*,
+                           VkBuffer*) -> VkResult {
+        sBufferSize = info->size;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    };
+
+    constexpr uint32_t kSide = 16384;
+    constexpr uint32_t kBlock = 12;
+    constexpr size_t kBlocks = (kSide + kBlock - 1) / kBlock;
+    AstcTexture texture(&vk, VK_NULL_HANDLE, VK_NULL_HANDLE, {kSide, kSide, 1}, kBlock, kBlock,
+                        &AstcCpuDecompressor::get());
+    VkBufferImageCopy region = {};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {kSide, kSide, 1};
+    uint8_t unread = 0;
+    texture.on_vkCmdCopyBufferToImage(VK_NULL_HANDLE, &unread, kBlocks * kBlocks * 16,
+                                      VK_NULL_HANDLE, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                      &region, VkDecoderContext{});
+    EXPECT_EQ(VkDeviceSize{kSide} * kSide * 4, sBufferSize);
+    EXPECT_FALSE(texture.successfullyDecompressed());
 }
 
 }  // namespace
