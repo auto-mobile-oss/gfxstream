@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         driver: [lavapipe, swiftshader]
-        case: [{"name": "orig", "target": "//host:gfxstream_framebuffer_tests", "filter": "RenderThreadDeadlockTest.ReproDeadlockOnTeardown:RenderThreadDeadlockTest.ReproAsgFullMessageChannelDeadlockOnTeardown", "runs": 100, "env": ""}, {"name": "malformed-seqno1-50ms", "target": "//host:gfxstream_framebuffer_tests", "filter": "RenderThreadDeadlockTest.ExpMalformed*", "runs": 30, "env": "EXP_SEQNO=1 EXP_SLEEP_MS=50"}, {"name": "valid", "target": "//host:gfxstream_framebuffer_tests", "filter": "RenderThreadDeadlockTest.ExpValid*", "runs": 50, "env": ""}]
+        case: [{"name": "r2-channel-as-upstream-seqno1-50ms", "target": "//host:gfxstream_framebuffer_tests", "filter": "RenderThreadDeadlockTest.Exp2MalformedChannelAsUpstream", "runs": 20, "env": "EXP_SEQNO=1 EXP_SLEEP_MS=50"}, {"name": "r2-asg-seqno1-50ms", "target": "//host:gfxstream_framebuffer_tests", "filter": "RenderThreadDeadlockTest.ExpMalformedAsg", "runs": 30, "env": "EXP_SEQNO=1 EXP_SLEEP_MS=50"}, {"name": "r2-inorder-valid-channel", "target": "//host:gfxstream_framebuffer_tests", "filter": "RenderThreadDeadlockTest.Exp2InOrderValidChannel", "runs": 30, "env": ""}]
     name: ${{ matrix.driver }} ${{ matrix.case.name }}
     steps:
     - name: Free disk space
