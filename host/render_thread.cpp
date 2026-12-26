@@ -651,6 +651,10 @@ intptr_t RenderThread::main() {
 
     GfxApiLogger gfxLogger;
 
+    // What the buffer holds is tried again after a snapshot, before more is read. A Vulkan command
+    // that waits for its turn stops waiting when the thread is paused, and the guest may send
+    // nothing more until it has the reply.
+    bool tryHeldPacket = needRestoreFromSnapshot;
     bool anyProgress = false;
     while (true) {
         // Let's make sure we read enough data for at least some processing.
@@ -669,7 +673,7 @@ intptr_t RenderThread::main() {
             // time.
             packetSize = 8;
         }
-        if (!anyProgress) {
+        if (!anyProgress && !std::exchange(tryHeldPacket, false)) {
             // If we didn't make any progress last time, then make sure we read at least one
             // extra byte.
             packetSize = std::max(packetSize, static_cast<uint32_t>(readBuf.validData() + 1));
@@ -682,6 +686,7 @@ intptr_t RenderThread::main() {
                 mRingStream && mRingStream->consumeAbortedReadForSnapshot();
             if (stat <= 0) {
                 if (saveSnapshot(snapshotObjects) || abortedForSnapshot) {
+                    tryHeldPacket = true;
                     continue;
                 } else {
                     break;
@@ -689,15 +694,16 @@ intptr_t RenderThread::main() {
             }
             if (abortedForSnapshot &&
                 (saveSnapshot(snapshotObjects) || readBuf.validData() < packetSize)) {
+                tryHeldPacket = true;
                 continue;
             }
-            if (needRestoreFromSnapshot) {
-                // If we're using RingStream that might load before FrameBuffer
-                // restores the contexts from the handles, so check again here.
+        }
+        if (needRestoreFromSnapshot) {
+            // If we're using RingStream that might load before FrameBuffer
+            // restores the contexts from the handles, so check again here.
 
-                tInfo->postLoadRefreshCurrentContextSurfacePtrs();
-                needRestoreFromSnapshot = false;
-            }
+            tInfo->postLoadRefreshCurrentContextSurfacePtrs();
+            needRestoreFromSnapshot = false;
         }
         if (mNeedReloadProcessResources.exchange(false, std::memory_order_acq_rel)) {
             processResources = nullptr;

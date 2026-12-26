@@ -3790,6 +3790,85 @@ TEST_F(ThreadContextsTest, SnapshotKeepsThreadInTheProcess) {
     EXPECT_EQ(0u, threadCount());
 }
 
+// A thread that is paused for a snapshot stops waiting for a command's turn, and the guest sends
+// nothing more until it has the reply. The thread tries the command again when it goes on.
+TEST_F(ThreadContextsTest, WaitingCommandRunsAfterASnapshotIsSaved) {
+    // Otherwise the command may run before its turn.
+    SequenceStream cantTell;
+    cantTell.join(kProcess);
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    mThread->send(seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(2));
+    ASSERT_TRUE(mThread->drained());
+    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+    // Twice: the second time the command waits again.
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(0, gfxstream_address_space_pre_save());
+        ASSERT_EQ(0, gfxstream_address_space_post_save());
+        EXPECT_FALSE(mThread->replied(std::chrono::milliseconds(100)));
+    }
+    EXPECT_EQ(0u, processCount());
+    EXPECT_TRUE(mProcess->runs(1));
+    EXPECT_TRUE(mThread->replied());
+    EXPECT_TRUE(mProcess->runs(3));
+}
+
+// The same for the thread that a snapshot is loaded into, with what it held in its first read.
+TEST_F(ThreadContextsTest, WaitingCommandRunsAfterASnapshotIsLoaded) {
+    constexpr uint32_t kLoaded = 12406;
+    const auto replied = [](RenderChannelImpl& channel) {
+        const auto deadlineUs = gfxstream::base::getUnixTimeUs() + kSyncReadTimeoutUs;
+        size_t size = 0;
+        while (size < seqno_drain_test::kVersionReplySize) {
+            RenderChannel::Buffer reply;
+            if (channel.readBefore(&reply, deadlineUs) != RenderChannel::IoResult::Ok) return false;
+            size += reply.size();
+        }
+        return size == seqno_drain_test::kVersionReplySize;
+    };
+    const auto send = [](RenderChannelImpl& channel, uint32_t seqno) {
+        const auto packet = seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(seqno);
+        RenderChannel::Buffer buffer;
+        buffer.resize(packet.size());
+        std::memcpy(buffer.data(), packet.data(), packet.size());
+        return channel.tryWrite(std::move(buffer)) == RenderChannel::IoResult::Ok;
+    };
+
+    mFb->createGraphicsProcessResources(kLoaded);
+    MemStream snapshot;
+    {
+        RenderChannelGuard saved(std::make_unique<RenderChannelImpl>(nullptr, kLoaded));
+        ASSERT_NO_FATAL_FAILURE(sendInitPacketsAndSync(saved.channel.get(), std::nullopt));
+        ASSERT_TRUE(send(*saved.channel, 2));
+        std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+        saved.channel->renderThread()->pausePreSnapshot();
+        saved.channel->onSave(&snapshot);
+    }
+    // The threads and the processes of before are gone when a snapshot is loaded.
+    mFb->removeGraphicsProcessResources(kLoaded);
+    ASSERT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(5)));
+    mFb->createGraphicsProcessResources(kLoaded);
+    snapshot.rewind();
+
+    RenderChannelGuard loaded(std::make_unique<RenderChannelImpl>(&snapshot, kLoaded));
+    ASSERT_NE(nullptr, loaded.channel->renderThread());
+    loaded.channel->renderThread()->resume();
+    const auto process = mFb->getProcessResources(kLoaded);
+    ASSERT_NE(nullptr, process);
+    EXPECT_EQ(0u, process->getSequenceNumberPtr()->load());
+
+    // Command 1 comes from another thread of the process.
+    RenderChannelGuard other(std::make_unique<RenderChannelImpl>(nullptr, kLoaded));
+    ASSERT_NO_FATAL_FAILURE(sendInitPacketsAndSync(other.channel.get(), std::nullopt));
+    ASSERT_TRUE(send(*other.channel, 1));
+    EXPECT_TRUE(replied(*other.channel));
+    EXPECT_TRUE(replied(*loaded.channel));
+    EXPECT_TRUE(seqno_drain_test::WaitForCount(*process, 2));
+
+    loaded.stopAndReset();
+    other.stopAndReset();
+    mFb->removeGraphicsProcessResources(kLoaded);
+}
+
 // What a thread makes belongs to the process, and its context's cleanup waits for the thread.
 TEST_F(ThreadContextsTest, ObjectsLiveAsLongAsTheProcess) {
     mFb->createGraphicsProcessResources(kThread);
