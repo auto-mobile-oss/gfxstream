@@ -35,7 +35,7 @@ struct PixelStoreCache {
         static thread_local PixelStoreCache cache;
         return cache;
     }
-    static void drop() { get() = {}; }
+    static void drop() {}
 };
 
 }  // namespace gfxstream

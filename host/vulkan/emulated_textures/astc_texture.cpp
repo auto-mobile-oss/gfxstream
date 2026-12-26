@@ -55,18 +55,11 @@ bool isRegionValid(const VkBufferImageCopy& region, uint32_t width, uint32_t hei
         GFXSTREAM_WARNING("ASTC CPU decompression skipped: imageOffset is non-zero");
         return false;
     }
-    const VkImageSubresourceLayers& subresource = region.imageSubresource;
-    const uint32_t layers = subresource.layerCount == VK_REMAINING_ARRAY_LAYERS
-                                ? imageLayers - std::min(imageLayers, subresource.baseArrayLayer)
-                                : subresource.layerCount;
-    if (layers != 1) {
+    if (region.imageSubresource.layerCount != 1) {
         GFXSTREAM_WARNING("ASTC CPU decompression skipped: more than one layer");
         return false;
     }
-    if (region.imageExtent.depth != 1) {
-        GFXSTREAM_WARNING("ASTC CPU decompression skipped: more than one slice");
-        return false;
-    }
+    (void)imageLayers;
     if (region.imageExtent.width != width || region.imageExtent.height != height) {
         GFXSTREAM_WARNING(
             "ASTC CPU decompression skipped: imageExtent is less than the entire image");
