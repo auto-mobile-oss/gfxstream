@@ -40,6 +40,7 @@
 #include "gfxstream/host/hwc2.h"
 #include "gfxstream/host/mem_stream.h"
 #include "gfxstream/host/sequence_order.h"
+#include "gfxstream/host/sync_device.h"
 #include "gfxstream/host/testing/GLSnapshotTesting.h"
 #include "gfxstream/host/testing/GLTestUtils.h"
 #include "gfxstream/host/testing/OSWindow.h"
@@ -9853,6 +9854,187 @@ TEST_F(FrameBufferTest, DuplicateRcDestroySyncKhrDoesNotOverRelease) {
     mFb->destroyEmulatedEglWindowSurface(surface);
 }
 
+// Answers that a sync device exists, as with the goldfish sync device, until it goes out of scope.
+class ScopedSyncDevice {
+  public:
+    ScopedSyncDevice() : mBefore(gfxstream_sync_device_exists) {
+        set_gfxstream_sync_device_exists([] { return true; });
+    }
+    ~ScopedSyncDevice() { set_gfxstream_sync_device_exists(mBefore); }
+
+  private:
+    gfxstream_sync_device_exists_t mBefore;
+};
+
+// Without a sync device or virtio-gpu fences nothing moves the timeline on, so the guest's destroy
+// has to free a native fence.
+TEST_F(FrameBufferTest, NativeFenceWithoutSyncDeviceIsFreedByGuestDestroy) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    renderControl_decoder_context_t rcDec = {};
+    initRenderControlContext(&rcDec);
+
+    ASSERT_FALSE(gfxstream_sync_device_exists());
+    for (const bool destroyWhenSignaled : {false, true}) {
+        uint64_t handle = 0;
+        mFb->createEmulatedEglFenceSync(EGL_SYNC_NATIVE_FENCE_ANDROID, destroyWhenSignaled,
+                                        &handle);
+        ASSERT_NE(0u, handle);
+        EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(handle) != nullptr);
+        rcDec.rcDestroySyncKHR(handle);
+        EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(handle) == nullptr);
+    }
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
+// A process that is killed never destroys its fences: its cleanup does, and leaves the others alone.
+// A fence that the timeline holds stays until the timeline is done with it.
+TEST_F(FrameBufferTest, FencesOfADeadProcessAreFreed) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    constexpr uint64_t kDeadPuid = 0x100000051ULL;
+    constexpr uint64_t kLivePuid = 0x100000052ULL;
+    auto create = [&](uint64_t puid, EGLenum type) {
+        mRenderThreadInfo->setPuid(puid);
+        uint64_t handle = 0;
+        mFb->createEmulatedEglFenceSync(type, /*destroyWhenSignaled=*/false, &handle);
+        mRenderThreadInfo->setPuid(0);
+        EXPECT_NE(0u, handle);
+        return handle;
+    };
+    auto exists = [](uint64_t handle) {
+        return gl::EmulatedEglFenceSync::acquireFromHandle(handle) != nullptr;
+    };
+
+    mFb->createGraphicsProcessResources(kDeadPuid);
+    const uint64_t fence = create(kDeadPuid, EGL_SYNC_FENCE_KHR);
+    const uint64_t native = create(kDeadPuid, EGL_SYNC_NATIVE_FENCE_ANDROID);
+    const uint64_t waited = create(kDeadPuid, EGL_SYNC_FENCE_KHR);
+    const uint64_t otherProcess = create(kLivePuid, EGL_SYNC_FENCE_KHR);
+    const uint64_t noProcess = create(0, EGL_SYNC_FENCE_KHR);
+    uint64_t held = 0;
+    {
+        ScopedSyncDevice syncDevice;
+        held = create(kDeadPuid, EGL_SYNC_NATIVE_FENCE_ANDROID);
+    }
+    auto waiter = gl::EmulatedEglFenceSync::acquireFromHandle(waited);
+    ASSERT_TRUE(waiter != nullptr);
+
+    mRenderThreadInfo->setProcessResources(nullptr);
+    mFb->signalGuestProcessDead(kDeadPuid);
+    ASSERT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(30)));
+
+    EXPECT_FALSE(exists(fence));
+    EXPECT_FALSE(exists(native));
+    EXPECT_TRUE(exists(otherProcess));
+    EXPECT_TRUE(exists(noProcess));
+    EXPECT_TRUE(exists(waited));
+    EXPECT_TRUE(waiter.release()->decRef());
+    EXPECT_TRUE(exists(held));
+    for (int i = 0; i < 16; ++i) {
+        gl::EmulatedEglFenceSync::incrementTimelineAndDeleteOldFences();
+    }
+    EXPECT_FALSE(exists(held));
+
+    for (const uint64_t handle : {otherProcess, noProcess}) {
+        EXPECT_TRUE(
+            gl::EmulatedEglFenceSync::acquireFromHandle(handle)->releaseGuestRef() == false);
+        EXPECT_FALSE(exists(handle));
+    }
+    mFb->removeGraphicsProcessResources(kDeadPuid);
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
+// With virtio-gpu fences and no sync device, the waits for them move the timeline on. They free a
+// fence that the guest never destroys, and one that it destroys early is still there to wait for.
+TEST_F(FrameBufferTest, NativeFenceWithVirtioGpuNativeSyncIsFreedByTimeline) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+
+    delete mRenderThreadInfo;
+    mRenderThreadInfo = nullptr;
+    FrameBuffer::finalize();
+    mFb = nullptr;
+
+    FeatureSet features = {};
+    features.EglOnEgl.setEnabled(!shouldUseHostGpu());
+    features.VirtioGpuNativeSync.setEnabled(true);
+    ASSERT_TRUE(FrameBuffer::initialize(mWidth, mHeight, features, mUseSubWindow));
+    mFb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, mFb);
+    if (mUseSubWindow) {
+        mFb->setupSubWindow((FBNativeWindowType)(uintptr_t)mWindow->getFramebufferNativeWindow(), 0,
+                            0, mWidth, mHeight, mWidth, mHeight, mWindow->getDevicePixelRatio(), 0,
+                            false, false);
+        mWindow->messageLoop();
+    }
+    mRenderThreadInfo = new RenderThreadInfo();
+    mRenderThreadInfo->initGl(mFb->getEmulationGl());
+
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    renderControl_decoder_context_t rcDec = {};
+    initRenderControlContext(&rcDec);
+    ASSERT_FALSE(gfxstream_sync_device_exists());
+
+    uint64_t neverDestroyed = 0;
+    mFb->createEmulatedEglFenceSync(EGL_SYNC_NATIVE_FENCE_ANDROID, /*destroyWhenSignaled=*/true,
+                                    &neverDestroyed);
+    ASSERT_NE(0u, neverDestroyed);
+
+    // As many waits as the timeline keeps a fence for.
+    for (int i = 0; i < 16; ++i) {
+        uint64_t handle = 0;
+        mFb->createEmulatedEglFenceSync(EGL_SYNC_NATIVE_FENCE_ANDROID,
+                                        /*destroyWhenSignaled=*/false, &handle);
+        ASSERT_NE(0u, handle);
+        rcDec.rcDestroySyncKHR(handle);
+        auto done = std::make_shared<std::promise<void>>();
+        auto waited = done->get_future();
+        mFb->asyncWaitForGpuWithCb(handle, [done] { done->set_value(); });
+        ASSERT_EQ(std::future_status::ready, waited.wait_for(std::chrono::seconds(10)));
+    }
+
+    // The sweep comes after the last wait's callback.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (gl::EmulatedEglFenceSync::acquireFromHandle(neverDestroyed) != nullptr &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(gl::EmulatedEglFenceSync::acquireFromHandle(neverDestroyed) == nullptr);
+
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
 // Native fences owned by Timeline must not be over-released when guest destroys race
 // with sweep(), must not steal an active waiter's reference on sweep(), and must still
 // be released by Timeline::sweep() after FenceRegistry::onLoad() clears pre-load handles.
@@ -9861,6 +10043,7 @@ TEST_F(FrameBufferTest, NativeFenceTimelineSweepAcrossSnapshotAndDuplicateDestro
         GTEST_SKIP() << "GL emulation not enabled.";
     }
 
+    ScopedSyncDevice syncDevice;
     HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
     ASSERT_NE((HandleType)0, ctx);
     HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
@@ -9948,6 +10131,7 @@ TEST_F(FrameBufferTest, ConcurrentCreateAndSpeculativeDestroyDoesNotRace) {
         GTEST_SKIP() << "GL emulation not enabled.";
     }
 
+    ScopedSyncDevice syncDevice;
     HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
     ASSERT_NE((HandleType)0, ctx);
     HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);

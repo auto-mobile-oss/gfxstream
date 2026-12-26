@@ -37,6 +37,7 @@
 #include "gfxstream/host/guest_operations.h"
 #include "gfxstream/host/renderer_operations.h"
 #include "gfxstream/host/stream_utils.h"
+#include "gfxstream/host/sync_device.h"
 #include "gfxstream/misc/StringUtils.h"
 #include "gfxstream/strings.h"
 #include "gles_version_detector.h"
@@ -917,8 +918,13 @@ std::unique_ptr<EmulatedEglContext> EmulationGl::loadEmulatedEglContext(
 }
 
 uint64_t EmulationGl::createEmulatedEglFenceSync(EGLenum type, int destroyWhenSignaled) {
-    const bool hasNativeFence = type == EGL_SYNC_NATIVE_FENCE_ANDROID;
-    return EmulatedEglFenceSync::create(mEglDisplay, hasNativeFence, destroyWhenSignaled);
+    // The timeline moves on after a wait for a sync device (rcTriggerWait) or for a virtio-gpu
+    // fence (GFXSTREAM_CREATE_EXPORT_SYNC). A guest with neither has only its own destroy to free
+    // a native fence.
+    const bool heldByTimeline =
+        type == EGL_SYNC_NATIVE_FENCE_ANDROID &&
+        (gfxstream_sync_device_exists() || mFeatures.VirtioGpuNativeSync.enabled());
+    return EmulatedEglFenceSync::create(mEglDisplay, heldByTimeline, destroyWhenSignaled);
 }
 
 HandleType EmulationGl::createEmulatedEglImage(HandleType contextHandle, EGLenum target,
@@ -1412,6 +1418,8 @@ std::vector<HandleType> EmulationGl::cleanupProcGLObjects(uint64_t puid) {
             mProcOwnedEmulatedEglContexts.erase(procContextsIt);
         }
     }
+
+    EmulatedEglFenceSync::releaseGuestRefsOfProcess(puid);
     return colorBuffersToCleanUp;
 }
 

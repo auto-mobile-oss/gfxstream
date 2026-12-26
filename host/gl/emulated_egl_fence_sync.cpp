@@ -76,6 +76,19 @@ class FenceRegistry {
         return it->second;
     }
 
+    // The fences that process |puid| created, each with a reference taken for the caller.
+    std::vector<EmulatedEglFenceSync*> acquireOfProcess(uint64_t puid) {
+        std::vector<EmulatedEglFenceSync*> fences;
+        gfxstream::base::AutoReadLock lock(mLock);
+        for (const auto& [handle, fence] : mFences) {
+            // Null for a handle that came with a snapshot.
+            if (fence && fence->puid() == puid && fence->tryIncRef()) {
+                fences.push_back(fence);
+            }
+        }
+        return fences;
+    }
+
     void onSave(gfxstream::Stream* stream) {
         gfxstream::base::AutoReadLock lock(mLock);
         saveCollection(
@@ -185,7 +198,7 @@ void EmulatedEglFenceSync::incrementTimelineAndDeleteOldFences() {
 // static
 uint64_t EmulatedEglFenceSync::create(
         EGLDisplay display,
-        bool hasNativeFence,
+        bool heldByTimeline,
         bool destroyWhenSignaled) {
     // Assumes that there is a valid + current OpenGL context.
     assert(RenderThreadInfoGl::get());
@@ -201,15 +214,16 @@ uint64_t EmulatedEglFenceSync::create(
 
     auto* fence = new EmulatedEglFenceSync(display,
                                            sync,
-                                           hasNativeFence,
+                                           heldByTimeline,
                                            destroyWhenSignaled);
+    fence->mPuid = RenderThreadInfoGl::get()->m_puid;
 
     // Publish the handle only after |fence| is completely initialized (including
     // its initial refcount). registerFence() stores |fence->mHandle| while
     // holding FenceRegistry::mLock, so once registerFence() returns, |fence|
     // must not be touched unless we still hold Timeline's separate reference.
     const uint64_t handle = sFenceRegistry()->registerFence(fence, &fence->mHandle);
-    if (hasNativeFence) {
+    if (heldByTimeline) {
         // |fence| started with mCount == 2 (guest ref + Timeline ref), and
         // releaseGuestRef() can drop at most the guest ref, so |fence| stays
         // alive until Timeline::sweep() drops its ref.
@@ -220,10 +234,10 @@ uint64_t EmulatedEglFenceSync::create(
 
 EmulatedEglFenceSync::EmulatedEglFenceSync(EGLDisplay display,
                                            EGLSyncKHR sync,
-                                           bool hasNativeFence,
+                                           bool heldByTimeline,
                                            bool destroyWhenSignaled)
     : mDestroyWhenSignaled(destroyWhenSignaled),
-      mCount(hasNativeFence ? 2 : 1),
+      mCount(heldByTimeline ? 2 : 1),
       mDisplay(display),
       mSync(sync) {}
 
@@ -257,6 +271,18 @@ bool EmulatedEglFenceSync::isSignaled() {
 
 void EmulatedEglFenceSync::destroy() {
     s_egl.eglDestroySyncKHR(mDisplay, mSync);
+}
+
+// static
+void EmulatedEglFenceSync::releaseGuestRefsOfProcess(uint64_t puid) {
+    if (!puid) {
+        return;
+    }
+    // Outside the registry's lock, which a fence's destructor takes.
+    for (EmulatedEglFenceSync* fence : sFenceRegistry()->acquireOfProcess(puid)) {
+        fence->releaseGuestRef();
+        fence->decRef();
+    }
 }
 
 // Snapshots for EmulatedEglFenceSync//////////////////////////////////////////////////////

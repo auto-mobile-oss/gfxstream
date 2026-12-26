@@ -62,13 +62,14 @@ class EmulatedEglFenceSync {
   public:
     // Creates a fence wrapping eglCreateSyncKHR on the host OpenGL driver and
     // returns its opaque guest-visible handle, or 0 on failure.
-    // |hasNativeFence| specifies whether this sync object
-    // is of EGL_SYNC_NATIVE_FENCE_ANDROID nature (2), and
+    // |heldByTimeline| specifies whether something other than the guest is to be done with this
+    // sync object as well before it is deleted (2). Only for an EGL_SYNC_NATIVE_FENCE_ANDROID one,
+    // and only where incrementTimelineAndDeleteOldFences() is called: nothing else lets go of it.
     // |destroyWhenSignaled| specifies whether or not to destroy
     // the sync object when the native fence FD becomes signaled (3).
     static uint64_t create(
         EGLDisplay display,
-        bool hasNativeFence,
+        bool heldByTimeline,
         bool destroyWhenSignaled);
 
     ~EmulatedEglFenceSync();
@@ -156,6 +157,7 @@ class EmulatedEglFenceSync {
     }
 
     uint64_t handle() const { return mHandle; }
+    uint64_t puid() const { return mPuid; }
 
     // A held reference to a fence, dropped with decRef() when it goes out of scope.
     struct RefReleaser {
@@ -169,6 +171,11 @@ class EmulatedEglFenceSync {
     // destroyed, or restored from a snapshot.
     static Ref acquireFromHandle(uint64_t handle);
 
+    // Drops the guest's reference on every fence that process |puid| created, as if it had
+    // destroyed them: a process that was killed never does. Fences created without a process
+    // (0) stay.
+    static void releaseGuestRefsOfProcess(uint64_t puid);
+
     // Functions for snapshotting all fence state at once
     static void onSave(gfxstream::Stream* stream);
     static void onLoad(gfxstream::Stream* stream);
@@ -176,10 +183,12 @@ class EmulatedEglFenceSync {
   private:
     EmulatedEglFenceSync(EGLDisplay display,
                          EGLSyncKHR sync,
-                         bool hasNativeFence,
+                         bool heldByTimeline,
                          bool destroyWhenSignaled);
 
     uint64_t mHandle = 0;
+    // The guest process that created the fence, or 0. Set before the fence is registered.
+    uint64_t mPuid = 0;
     bool mDestroyWhenSignaled;
     std::atomic<int> mCount;
     std::atomic<bool> mGuestRefReleased {false};
