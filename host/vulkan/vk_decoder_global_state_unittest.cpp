@@ -45,11 +45,13 @@
 #include <unistd.h>
 #endif
 
+#include "emulated_textures/astc_texture.h"
 #include "gfxstream/BumpPool.h"
 #include "gfxstream/common/testing/graphics_test_environment.h"
 #include "gfxstream/host/mem_stream.h"
 #include "gfxstream/host/GfxApiLogger.h"
 #include "gfxstream/host/address_space_operations.h"
+#include "gfxstream/host/astc_cpu_decompressor.h"
 #include "gfxstream/host/external_object_manager.h"
 #include "gfxstream/host/features.h"
 #include "gfxstream/host/gfxstream_format.h"
@@ -101,6 +103,11 @@ struct AndroidNativeBufferInfoTestPeer {
         emu->m_globalState = globalState;
         emu->mDeviceInfo.externalMemoryMode = ExternalMemory::Mode::NotSupported;
         return emu;
+    }
+
+    static void setImage(AndroidNativeBufferInfo& info, VkFormat format, VkExtent3D extent) {
+        info.mVkFormat = format;
+        info.mExtent = extent;
     }
 
     static VkResult getFenceFromPool(AndroidNativeBufferInfo& info, VkFence* outFence) {
@@ -12041,7 +12048,9 @@ class FakeAnbGlobalState : public gfxstream::host::GlobalState {
 
     void invalidateColorBuffer(uint32_t) override {}
     void flushColorBuffer(uint32_t) override {}
-    void flushColorBufferFromBytes(uint32_t, const void*, size_t) override {}
+    void flushColorBufferFromBytes(uint32_t, const void*, size_t size) override {
+        flushedSizes.push_back(size);
+    }
 
     CancelableFuture scheduleAsyncWork(std::function<void()> work, std::string_view) override {
         auto promise = std::make_shared<AutoCancelingPromise>();
@@ -12069,6 +12078,7 @@ class FakeAnbGlobalState : public gfxstream::host::GlobalState {
     int lockCount = 0;
     int unlockCount = 0;
     std::vector<PendingAsyncTask> pendingTasks;
+    std::vector<size_t> flushedSizes;
 
    private:
     gfxstream::base::Lock mGlobalLock;
@@ -12373,6 +12383,70 @@ TEST(VkAndroidNativeBufferDeviceLostTest, AnbQsriRuntimeDeviceLostPathsRecoverAn
         }
         EXPECT_EQ(sc.expectedDestroyedQsriFences, sDestroyedQsriFences.load());
     }
+}
+
+TEST(VkAndroidNativeBufferTest, StagingSizeOfALargeImageHasFullWidth) {
+    VulkanDispatch vk = {};
+    vk.vkCreateCommandPool = [](VkDevice, const VkCommandPoolCreateInfo*,
+                                const VkAllocationCallbacks*, VkCommandPool* outPool) -> VkResult {
+        *outPool = reinterpret_cast<VkCommandPool>(0xc002'8001ULL);
+        return VK_SUCCESS;
+    };
+    vk.vkAllocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo*,
+                                     VkCommandBuffer* outCb) -> VkResult {
+        *outCb = reinterpret_cast<VkCommandBuffer>(0xc002'8002ULL);
+        return VK_SUCCESS;
+    };
+    vk.vkCreateFence = [](VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*,
+                          VkFence* outFence) -> VkResult {
+        *outFence = reinterpret_cast<VkFence>(0xc002'8003ULL);
+        return VK_SUCCESS;
+    };
+    vk.vkResetFences = [](VkDevice, uint32_t, const VkFence*) -> VkResult { return VK_SUCCESS; };
+    vk.vkBeginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo*) -> VkResult {
+        return VK_SUCCESS;
+    };
+    vk.vkCmdPipelineBarrier = [](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags,
+                                 VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
+                                 const VkBufferMemoryBarrier*, uint32_t,
+                                 const VkImageMemoryBarrier*) {};
+    vk.vkCmdCopyImageToBuffer = [](VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t,
+                                   const VkBufferImageCopy*) {};
+    vk.vkEndCommandBuffer = [](VkCommandBuffer) -> VkResult { return VK_SUCCESS; };
+    vk.vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
+        return VK_SUCCESS;
+    };
+    vk.vkWaitForFences = [](VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) -> VkResult {
+        return VK_SUCCESS;
+    };
+    vk.vkInvalidateMappedMemoryRanges = [](VkDevice, uint32_t,
+                                           const VkMappedMemoryRange*) -> VkResult {
+        return VK_SUCCESS;
+    };
+    vk.vkQueueWaitIdle = [](VkQueue) -> VkResult { return VK_SUCCESS; };
+    vk.vkFreeCommandBuffers = [](VkDevice, VkCommandPool, uint32_t, const VkCommandBuffer*) {};
+    vk.vkDestroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {};
+    vk.vkDestroyFence = [](VkDevice, VkFence, const VkAllocationCallbacks*) {};
+    vk.vkDestroyImage = [](VkDevice, VkImage, const VkAllocationCallbacks*) {};
+
+    FakeAnbGlobalState globalState;
+    auto emu = AndroidNativeBufferInfoTestPeer::createEmulationForTest(&globalState);
+    VkImage image = reinterpret_cast<VkImage>(0xc002'8004ULL);
+    std::mutex queueMutex;
+    {
+        auto anbInfo = AndroidNativeBufferInfoTestPeer::createForTest(
+            &vk, reinterpret_cast<VkDevice>(0xc002'8005ULL), image);
+        // 32768 x 32768 x 4 is 2^32.
+        AndroidNativeBufferInfoTestPeer::setImage(*anbInfo, VK_FORMAT_R8G8B8A8_UNORM,
+                                                  {32768, 32768, 1});
+        int fenceFd = 0;
+        EXPECT_EQ(VK_SUCCESS,
+                  anbInfo->on_vkQueueSignalReleaseImageANDROID(
+                      emu.get(), &vk, /*queueFamilyIndex=*/0,
+                      reinterpret_cast<VkQueue>(0xc002'8006ULL), &queueMutex, 0, nullptr, &fenceFd,
+                      [] {}));
+    }
+    EXPECT_EQ((std::vector<size_t>{size_t{1} << 32}), globalState.flushedSizes);
 }
 
 class VkDecoderGlobalStateVirtualQueueTimelineTest : public ::testing::Test {
@@ -24984,6 +25058,50 @@ TEST(VkDecoderGlobalStateExternalBlobTest,
     state->on_vkDestroyDevice(&pool, kInvalidSnapshotApiCallHandle, boxedDevice, nullptr);
     state->on_vkDestroyInstance(&pool, kInvalidSnapshotApiCallHandle, boxedInstance, nullptr);
     EXPECT_EQ(baselineHandles, sBoxedHandleManager.getHandlesCount());
+}
+
+// The size of the buffer that a copy of a whole image of ASTC data asks for. Nothing if it asks for
+// none. The data isn't read: the buffer isn't created.
+std::optional<VkDeviceSize> AstcDecompressedSize(uint32_t side, uint32_t block, uint32_t layerCount,
+                                                 size_t astcDataSize) {
+    static std::optional<VkDeviceSize> sBufferSize;
+    sBufferSize.reset();
+    VulkanDispatch vk = {};
+    vk.vkCreateBuffer = [](VkDevice, const VkBufferCreateInfo* info, const VkAllocationCallbacks*,
+                           VkBuffer*) -> VkResult {
+        sBufferSize = info->size;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    };
+
+    AstcTexture texture(&vk, VK_NULL_HANDLE, VK_NULL_HANDLE, {side, side, 1}, block, block,
+                        &AstcCpuDecompressor::get());
+    VkBufferImageCopy region = {};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layerCount};
+    region.imageExtent = {side, side, 1};
+    uint8_t unread = 0;
+    texture.on_vkCmdCopyBufferToImage(VK_NULL_HANDLE, &unread, astcDataSize, VK_NULL_HANDLE,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region,
+                                      VkDecoderContext{});
+    EXPECT_FALSE(texture.successfullyDecompressed());
+    return sBufferSize;
+}
+
+TEST(AstcTextureTest, DecompressedSizeOfALargeImageHasFullWidth) {
+    // 32768 x 32768 x 4 is 2^32.
+    constexpr size_t kBlocks = (32768 + 11) / 12;
+    EXPECT_EQ(std::optional<VkDeviceSize>(VkDeviceSize{1} << 32),
+              AstcDecompressedSize(32768, 12, 1, kBlocks * kBlocks * 16));
+}
+
+TEST(AstcTextureTest, CompressedSizeOfALargeImageHasFullWidth) {
+    // 16384 x 16384 blocks of 16 bytes are 2^32 bytes.
+    EXPECT_EQ(std::nullopt, AstcDecompressedSize(65536, 4, 1, 4096));
+}
+
+TEST(AstcTextureTest, OneLayerAtATime) {
+    constexpr size_t kLayer = 4 * 4 * 16;
+    EXPECT_EQ(std::optional<VkDeviceSize>(16 * 16 * 4), AstcDecompressedSize(16, 4, 1, kLayer));
+    EXPECT_EQ(std::nullopt, AstcDecompressedSize(16, 4, 2, 2 * kLayer));
 }
 
 }  // namespace
