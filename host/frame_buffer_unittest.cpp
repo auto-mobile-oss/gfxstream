@@ -33,6 +33,7 @@
 #include "gfxstream/host/address_space_graphics.h"
 #include "gfxstream/host/color_buffer_interface.h"
 #include "gfxstream/host/display_operations.h"
+#include "gfxstream/host/dma_device.h"
 #include "gfxstream/host/features.h"
 #include "gfxstream/host/file_stream.h"
 #include "gfxstream/host/gfxstream_format.h"
@@ -65,6 +66,7 @@
 #include "host/gl/emulated_egl_fence_sync.h"
 #include "host/gl/emulation_gl.h"
 #include "host/gl/gles_version_detector.h"
+#include "host/gl/readback_worker_gl.h"
 #include "host/gl/yuv_converter.h"
 #include "host/vulkan/trivial_stream.h"
 #include "goldfish_vk_marshaling.h"
@@ -1655,6 +1657,9 @@ TEST_F(RenderThreadDeadlockTest, ReproDeadlockOnTeardown) {
 
     const uint32_t contextId = 12345;
     fb->createGraphicsProcessResources(contextId);
+    // A stream that can't tell keeps the command below waiting for its turn until teardown.
+    SequenceStream cantTell;
+    cantTell.join(contextId);
 
     auto channel = std::make_unique<RenderChannelImpl>(nullptr, contextId);
     ASSERT_NE(nullptr, channel->renderThread());
@@ -1731,6 +1736,9 @@ TEST_F(RenderThreadDeadlockTest, ReproAsgFullMessageChannelDeadlockOnTeardown) {
 
     const uint32_t contextId = 12346;
     fb->createGraphicsProcessResources(contextId);
+    // A stream that can't tell keeps the command below waiting for its turn until teardown.
+    SequenceStream cantTell;
+    cantTell.join(contextId);
 
     auto asgMemory =
         std::make_shared<std::vector<uint8_t>>(kAsgConsumerRingStorageSize + kAsgWriteBufferSize, 0);
@@ -3867,6 +3875,85 @@ TEST_F(ThreadContextsTest, SnapshotKeepsThreadInTheProcess) {
     EXPECT_TRUE(mThread->runs(3));
     EXPECT_TRUE(seqno_drain_test::WaitForCount(*mProcessResources, 3));
     EXPECT_EQ(0u, threadCount());
+}
+
+// A thread that is paused for a snapshot stops waiting for a command's turn, and the guest sends
+// nothing more until it has the reply. The thread tries the command again when it goes on.
+TEST_F(ThreadContextsTest, WaitingCommandRunsAfterASnapshotIsSaved) {
+    // Otherwise the command may run before its turn.
+    SequenceStream cantTell;
+    cantTell.join(kProcess);
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    mThread->send(seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(2));
+    ASSERT_TRUE(mThread->drained());
+    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+    // Twice: the second time the command waits again.
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(0, gfxstream_address_space_pre_save());
+        ASSERT_EQ(0, gfxstream_address_space_post_save());
+        EXPECT_FALSE(mThread->replied(std::chrono::milliseconds(100)));
+    }
+    EXPECT_EQ(0u, processCount());
+    EXPECT_TRUE(mProcess->runs(1));
+    EXPECT_TRUE(mThread->replied());
+    EXPECT_TRUE(mProcess->runs(3));
+}
+
+// The same for the thread that a snapshot is loaded into, with what it held in its first read.
+TEST_F(ThreadContextsTest, WaitingCommandRunsAfterASnapshotIsLoaded) {
+    constexpr uint32_t kLoaded = 12406;
+    const auto replied = [](RenderChannelImpl& channel) {
+        const auto deadlineUs = gfxstream::base::getUnixTimeUs() + kSyncReadTimeoutUs;
+        size_t size = 0;
+        while (size < seqno_drain_test::kVersionReplySize) {
+            RenderChannel::Buffer reply;
+            if (channel.readBefore(&reply, deadlineUs) != RenderChannel::IoResult::Ok) return false;
+            size += reply.size();
+        }
+        return size == seqno_drain_test::kVersionReplySize;
+    };
+    const auto send = [](RenderChannelImpl& channel, uint32_t seqno) {
+        const auto packet = seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(seqno);
+        RenderChannel::Buffer buffer;
+        buffer.resize(packet.size());
+        std::memcpy(buffer.data(), packet.data(), packet.size());
+        return channel.tryWrite(std::move(buffer)) == RenderChannel::IoResult::Ok;
+    };
+
+    mFb->createGraphicsProcessResources(kLoaded);
+    MemStream snapshot;
+    {
+        RenderChannelGuard saved(std::make_unique<RenderChannelImpl>(nullptr, kLoaded));
+        ASSERT_NO_FATAL_FAILURE(sendInitPacketsAndSync(saved.channel.get(), std::nullopt));
+        ASSERT_TRUE(send(*saved.channel, 2));
+        std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+        saved.channel->renderThread()->pausePreSnapshot();
+        saved.channel->onSave(&snapshot);
+    }
+    // The threads and the processes of before are gone when a snapshot is loaded.
+    mFb->removeGraphicsProcessResources(kLoaded);
+    ASSERT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(5)));
+    mFb->createGraphicsProcessResources(kLoaded);
+    snapshot.rewind();
+
+    RenderChannelGuard loaded(std::make_unique<RenderChannelImpl>(&snapshot, kLoaded));
+    ASSERT_NE(nullptr, loaded.channel->renderThread());
+    loaded.channel->renderThread()->resume();
+    const auto process = mFb->getProcessResources(kLoaded);
+    ASSERT_NE(nullptr, process);
+    EXPECT_EQ(0u, process->getSequenceNumberPtr()->load());
+
+    // Command 1 comes from another thread of the process.
+    RenderChannelGuard other(std::make_unique<RenderChannelImpl>(nullptr, kLoaded));
+    ASSERT_NO_FATAL_FAILURE(sendInitPacketsAndSync(other.channel.get(), std::nullopt));
+    ASSERT_TRUE(send(*other.channel, 1));
+    EXPECT_TRUE(replied(*other.channel));
+    EXPECT_TRUE(replied(*loaded.channel));
+    EXPECT_TRUE(seqno_drain_test::WaitForCount(*process, 2));
+
+    loaded.stopAndReset();
+    other.stopAndReset();
+    mFb->removeGraphicsProcessResources(kLoaded);
 }
 
 // What a thread makes belongs to the process, and its context's cleanup waits for the thread.
@@ -10089,6 +10176,354 @@ TEST_F(FrameBufferTest, Gles2AemuBufferMappingBoundsAndZeroInit) {
     mFb->destroyEmulatedEglWindowSurface(surface);
 }
 
+TEST_F(FrameBufferTest, ReadColorBufferChecksItsSizeInFullWidth) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    constexpr int kSide = 16;
+    constexpr int kHugeSide = 65536;
+    const HandleType cb = mFb->createColorBuffer(kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+    std::vector<uint8_t> image(kSide * kSide * 4, 0x11);
+    ASSERT_TRUE(mFb->updateColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
+                                       image.data(), image.size()));
+
+    // Each call says that there is less room than there is, so none of them can write outside it.
+    std::vector<uint8_t> out(static_cast<size_t>(kHugeSide) * 4 * kSide, 0xAB);
+    auto read = [&](int x, int y, int width, int height, uint64_t size) {
+        return mFb->readColorBuffer(cb, x, y, width, height, GfxstreamFormat::R8G8B8A8_UNORM,
+                                    out.data(), size);
+    };
+
+    // 65536 x 65536 x 4 is 2^34.
+    EXPECT_FALSE(read(0, 0, kHugeSide, kHugeSide, image.size()));
+    EXPECT_FALSE(read(0, 0, -1, -1, image.size()));
+    EXPECT_FALSE(read(0, 0, kSide, kSide, image.size() - 1));
+    EXPECT_TRUE(std::all_of(out.begin(), out.end(), [](uint8_t b) { return b == 0xAB; }));
+
+    EXPECT_TRUE(read(0, 0, kSide, kSide, image.size()));
+    EXPECT_TRUE(std::equal(image.begin(), image.end(), out.begin()));
+    EXPECT_TRUE(read(4, 4, 8, 8, 8 * 8 * 4));
+
+    mFb->closeColorBuffer(cb);
+}
+
+TEST_F(FrameBufferTest, ReadColorBufferClipsWhatIsOutside) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    constexpr int kSide = 16;
+    constexpr size_t kBytes = kSide * kSide * 4;
+    const HandleType cb = mFb->createColorBuffer(kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+    std::vector<uint8_t> image(kBytes, 0x11);
+    ASSERT_TRUE(mFb->updateColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
+                                       image.data(), image.size()));
+
+    std::vector<uint8_t> out(kBytes, 0xAB);
+    EXPECT_TRUE(mFb->readColorBuffer(cb, 1, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
+                                     out.data(), out.size()));
+    for (int row = 0; row < kSide; ++row) {
+        const auto begin = out.begin() + row * kSide * 4;
+        EXPECT_TRUE(std::all_of(begin, begin + (kSide - 1) * 4,
+                                [](uint8_t b) { return b == 0x11; }))
+            << row;
+    }
+
+    // The room is for the whole rectangle, not only for what is inside.
+    std::fill(out.begin(), out.end(), 0xAB);
+    EXPECT_FALSE(mFb->readColorBuffer(cb, 1, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
+                                      out.data(), out.size() - 1));
+    EXPECT_EQ(std::vector<uint8_t>(kBytes, 0xAB), out);
+
+    mFb->closeColorBuffer(cb);
+}
+
+TEST_F(FrameBufferTest, UpdateColorBufferChecksPartialSizes) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    constexpr int kSide = 16;
+    const HandleType cb = mFb->createColorBuffer(kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+    std::vector<uint8_t> image(kSide * kSide * 4, 0x11);
+    auto update = [&](int x, int y, int width, int height, uint64_t size) {
+        return mFb->updateColorBuffer(cb, x, y, width, height, GfxstreamFormat::R8G8B8A8_UNORM,
+                                      image.data(), size);
+    };
+    ASSERT_TRUE(update(0, 0, kSide, kSide, image.size()));
+
+    std::fill(image.begin(), image.end(), 0x22);
+    EXPECT_FALSE(update(4, 4, 8, 8, 8 * 8 * 4 - 1));
+    EXPECT_FALSE(update(0, 0, 65536, 65536, image.size()));
+    EXPECT_FALSE(update(8, 8, kSide, kSide, image.size()));
+    EXPECT_FALSE(update(0, 0, -1, -1, image.size()));
+
+    std::vector<uint8_t> out(kSide * kSide * 4, 0);
+    ASSERT_TRUE(mFb->readColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
+                                     out.data(), out.size()));
+    EXPECT_EQ(std::vector<uint8_t>(out.size(), 0x11), out);
+
+    EXPECT_TRUE(update(4, 4, 8, 8, 8 * 8 * 4));
+    ASSERT_TRUE(mFb->readColorBuffer(cb, 4, 4, 8, 8, GfxstreamFormat::R8G8B8A8_UNORM, out.data(),
+                                     8 * 8 * 4));
+    EXPECT_TRUE(std::all_of(out.begin(), out.begin() + 8 * 8 * 4,
+                            [](uint8_t b) { return b == 0x22; }));
+
+    mFb->closeColorBuffer(cb);
+}
+
+TEST_F(FrameBufferTest, YuvSizesHaveFullWidth) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    constexpr uint64_t kPixels = uint64_t{65536} * 65536;
+    for (GfxstreamFormat format :
+         {GfxstreamFormat::NV12, GfxstreamFormat::YV12, GfxstreamFormat::YV21}) {
+        gl::YUVConverter converter(65536, 65536, format);
+        EXPECT_EQ(kPixels / 2 * 3, static_cast<uint64_t>(converter.getDataSize()))
+            << ToString(format);
+    }
+    gl::YUVConverter p010(65536, 65536, GfxstreamFormat::P010);
+    EXPECT_EQ(kPixels * 3, static_cast<uint64_t>(p010.getDataSize()));
+
+    constexpr int kSide = 16;
+    const HandleType cb = mFb->createColorBuffer(kSide, kSide, GfxstreamFormat::NV12);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+    std::vector<uint8_t> image(32 * 32 * 3 / 2, 0x11);
+    ASSERT_TRUE(mFb->updateColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::NV12, image.data(),
+                                       kSide * kSide * 3 / 2));
+    EXPECT_FALSE(mFb->updateColorBuffer(cb, 0, 0, 8, 8, GfxstreamFormat::NV12, image.data(),
+                                        8 * 8 * 3 / 2 - 1));
+
+    std::vector<uint8_t> out(kSide * kSide * 3 / 2, 0);
+    EXPECT_FALSE(mFb->readColorBufferYUV(cb, 0, 0, kSide, kSide, out.data(),
+                                         static_cast<uint32_t>(out.size()) - 1));
+    EXPECT_TRUE(mFb->readColorBufferYUV(cb, 0, 0, kSide, kSide, out.data(),
+                                        static_cast<uint32_t>(out.size())));
+    EXPECT_EQ(std::vector<uint8_t>(out.size(), 0x11), out);
+
+    mFb->closeColorBuffer(cb);
+}
+
+// NV12 of one brightness, without color.
+std::vector<uint8_t> GrayNv12(int width, int height, uint8_t luma) {
+    std::vector<uint8_t> frame(width * height * 3 / 2, 0x80);
+    std::fill(frame.begin(), frame.begin() + width * height, luma);
+    return frame;
+}
+
+// A decoder's frame may have more rows than the color buffer: 1088 for 1080.
+TEST_F(FrameBufferTest, YuvFrameLargerThanTheColorBufferIsClipped) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    constexpr int kSide = 16;
+    constexpr int kFrameHeight = 24;
+    const HandleType cb = mFb->createColorBuffer(kSide, kSide, GfxstreamFormat::NV12);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+    auto red = [&] {
+        std::vector<uint8_t> out(kSide * kSide * 4, 0x55);
+        EXPECT_TRUE(mFb->readColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
+                                         out.data(), out.size()));
+        return out[(kSide / 2 * kSide + kSide / 2) * 4];
+    };
+
+    std::vector<uint8_t> dark = GrayNv12(kSide, kSide, 0x10);
+    ASSERT_TRUE(mFb->updateColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::NV12, dark.data(),
+                                       dark.size()));
+    ASSERT_LT(red(), 0x20);
+    std::vector<uint8_t> bright = GrayNv12(kSide, kFrameHeight, 0xEB);
+    EXPECT_TRUE(mFb->updateColorBuffer(cb, 0, 0, kSide, kFrameHeight, GfxstreamFormat::NV12,
+                                       bright.data(), bright.size()));
+    EXPECT_GT(red(), 0xE0);
+
+    // A frame of the color buffer's own size still needs no more than its own bytes.
+    EXPECT_TRUE(mFb->updateColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::NV12, dark.data(),
+                                       dark.size()));
+    EXPECT_LT(red(), 0x20);
+
+    mFb->closeColorBuffer(cb);
+}
+
+TEST_F(FrameBufferTest, YuvFrameLargerThanTheColorBufferNeedsAllItsBytes) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    constexpr int kSide = 16;
+    constexpr int kFrameHeight = 24;
+    const HandleType cb = mFb->createColorBuffer(kSide, kSide, GfxstreamFormat::NV12);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+    // All bytes are there to read either way.
+    std::vector<uint8_t> frame = GrayNv12(kSide, kFrameHeight, 0xEB);
+    EXPECT_FALSE(mFb->updateColorBuffer(cb, 0, 0, kSide, kFrameHeight, GfxstreamFormat::NV12,
+                                        frame.data(), frame.size() - 1));
+    mFb->closeColorBuffer(cb);
+}
+
+TEST_F(FrameBufferTest, ReadbackBufferSizeHasFullWidth) {
+    // 32768 x 32768 x 4 is 2^32.
+    const gl::ReadbackWorkerGl::TrackedDisplay display(/*displayId=*/1, 32768, 32768);
+    EXPECT_EQ(uint64_t{1} << 32, static_cast<uint64_t>(display.mBufferSize));
+}
+
+TEST_F(FrameBufferTest, RcUpdateColorBufferChecksThePixelsInThePacket) {
+    constexpr uint32_t kSide = 16;
+    const HandleType cb = mFb->createColorBuffer(kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+
+    GuardedReplyStream ioStream;
+    ChecksumCalculator checksumCalc;
+    auto& rcDec = mRenderThreadInfo->m_rcDec;
+    initRenderControlContext(&rcDec);
+
+    // The packet says it has |size| bytes of pixels. All of them are there to read either way.
+    auto update = [&](uint8_t value, uint32_t size) {
+        // The guest's lock, which the update ends.
+        WirePacket lock(OP_rcColorBufferCacheFlush);
+        lock.Put32(cb).Put32(0).Put32(0);
+        EXPECT_EQ(lock.size(), rcDec.decode(lock.data(), lock.size(), &ioStream, &checksumCalc));
+
+        const std::vector<uint8_t> pixels(kSide * kSide * 4, value);
+        WirePacket pkt(OP_rcUpdateColorBuffer);
+        pkt.Put32(cb).Put32(0).Put32(0).Put32(kSide).Put32(kSide).Put32(GL_RGBA).Put32(
+            GL_UNSIGNED_BYTE);
+        const size_t header = pkt.size() + sizeof(uint32_t);
+        pkt.PutBuffer(pixels.data(), pixels.size());
+        const uint32_t packetLen = static_cast<uint32_t>(header) + size;
+        std::memcpy(pkt.data() + 4, &packetLen, sizeof(packetLen));
+        std::memcpy(pkt.data() + header - sizeof(uint32_t), &size, sizeof(size));
+        ioStream.reset();
+        EXPECT_EQ(packetLen, rcDec.decode(pkt.data(), packetLen, &ioStream, &checksumCalc));
+    };
+    auto contents = [&] {
+        std::vector<uint8_t> out(kSide * kSide * 4, 0);
+        EXPECT_TRUE(mFb->readColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
+                                         out.data(), out.size()));
+        return out;
+    };
+
+    constexpr uint32_t kFull = kSide * kSide * 4;
+    update(0x11, kFull);
+    EXPECT_EQ(std::vector<uint8_t>(kFull, 0x11), contents());
+    update(0x22, 8);
+    EXPECT_EQ(std::vector<uint8_t>(kFull, 0x11), contents());
+    update(0x33, kFull);
+    EXPECT_EQ(std::vector<uint8_t>(kFull, 0x33), contents());
+
+    mFb->closeColorBuffer(cb);
+}
+
+// Guest memory for DMA that is only the renderer's between the lookup and the unlock.
+struct FakeDma {
+    static constexpr uint64_t kPaddr = 0x10000;
+
+    FakeDma() : savedGet(g_gfxstream_dma_get_host_addr), savedUnlock(g_gfxstream_dma_unlock) {
+        lookups = 0;
+        unlocks = 0;
+        atUnlock.clear();
+        memory.assign(64, 0);
+        set_gfxstream_dma_get_host_addr([](uint64_t paddr) -> void* {
+            ++lookups;
+            return paddr == kPaddr ? memory.data() : nullptr;
+        });
+        set_gfxstream_dma_unlock([](uint64_t) {
+            ++unlocks;
+            atUnlock = memory;
+            std::fill(memory.begin(), memory.end(), 0xEE);
+        });
+    }
+    ~FakeDma() {
+        set_gfxstream_dma_get_host_addr(savedGet);
+        set_gfxstream_dma_unlock(savedUnlock);
+    }
+
+    inline static int lookups = 0;
+    inline static int unlocks = 0;
+    inline static std::vector<uint8_t> memory;
+    inline static std::vector<uint8_t> atUnlock;
+
+    const gfxstream_dma_get_host_addr_t savedGet;
+    const gfxstream_dma_unlock_t savedUnlock;
+};
+
+TEST_F(FrameBufferTest, Gles2DmaMappingUnlocksAfterTheCopy) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    HandleType ctx = mFb->createEmulatedEglContext(0, 0, gl::GLESApi_3_0);
+    ASSERT_NE((HandleType)0, ctx);
+    HandleType surface = mFb->createEmulatedEglWindowSurface(0, mWidth, mHeight);
+    ASSERT_NE((HandleType)0, surface);
+    EXPECT_TRUE(mFb->bindContext(ctx, surface, surface));
+
+    auto& gl2 = mRenderThreadInfo->m_glInfo->m_gl2Dec;
+    GuardedReplyStream ioStream;
+    ChecksumCalculator checksumCalc;
+    GLuint vbo = 0;
+    gl2.glGenBuffers_dec(&gl2, 1, &vbo);
+    gl2.glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    const std::vector<uint8_t> initData(64, 0x11);
+    gl2.glBufferData(GL_ARRAY_BUFFER, initData.size(), initData.data(), GL_DYNAMIC_DRAW);
+    (void)gl2.getGLerror();
+
+    auto map = [&](uint32_t length, uint64_t paddr) {
+        WirePacket pkt(OP_glMapBufferRangeDMA);
+        pkt.Put32(GL_ARRAY_BUFFER).Put32(0).Put32(length).Put32(GL_MAP_READ_BIT);
+        pkt.PutBytes(&paddr, sizeof(paddr));
+        EXPECT_EQ(pkt.size(), gl2.decode(pkt.data(), pkt.size(), &ioStream, &checksumCalc));
+        (void)gl2.getGLerror();
+    };
+    auto unmap = [&](uint32_t length, uint64_t paddr) {
+        WirePacket pkt(OP_glUnmapBufferDMA);
+        pkt.Put32(GL_ARRAY_BUFFER).Put32(0).Put32(length).Put32(GL_MAP_WRITE_BIT);
+        pkt.PutBytes(&paddr, sizeof(paddr)).Put32(sizeof(GLboolean));
+        ioStream.reset();
+        EXPECT_EQ(pkt.size(), gl2.decode(pkt.data(), pkt.size(), &ioStream, &checksumCalc));
+        (void)gl2.getGLerror();
+    };
+
+    {
+        FakeDma dma;
+        map(64, FakeDma::kPaddr);
+        EXPECT_EQ(1, FakeDma::unlocks);
+        EXPECT_EQ(initData, FakeDma::atUnlock);
+    }
+    {
+        FakeDma dma;
+        std::fill(FakeDma::memory.begin(), FakeDma::memory.end(), 0x22);
+        unmap(64, FakeDma::kPaddr);
+        EXPECT_EQ(1, FakeDma::unlocks);
+        map(64, FakeDma::kPaddr);
+        EXPECT_EQ(2, FakeDma::unlocks);
+        EXPECT_EQ(std::vector<uint8_t>(64, 0x22), FakeDma::atUnlock);
+    }
+    {
+        // A range the buffer doesn't have, and an address with no memory: nothing is copied, and
+        // every lookup still has its unlock.
+        FakeDma dma;
+        map(65, FakeDma::kPaddr);
+        unmap(65, FakeDma::kPaddr);
+        map(64, 0);
+        unmap(64, FakeDma::kPaddr + 1);
+        EXPECT_EQ(4, FakeDma::lookups);
+        EXPECT_EQ(FakeDma::lookups, FakeDma::unlocks);
+    }
+
+    gl2.glBindBuffer(GL_ARRAY_BUFFER, 0);
+    gl2.glDeleteBuffers_dec(&gl2, 1, &vbo);
+    EXPECT_TRUE(mFb->bindContext(0, 0, 0));
+    mFb->destroyEmulatedEglContext(ctx);
+    mFb->destroyEmulatedEglWindowSurface(surface);
+}
+
 TEST_F(FrameBufferTest, RcCreateSyncKhrDoesNotLeakHostPointers) {
     HandleType ctx = 0;
     HandleType surface = 0;
@@ -12027,6 +12462,16 @@ TEST_F(FrameBufferEmulationGlImportTest, ImportsBufferAndColorBufferWithEmulatio
     peerVk->teardownVkColorBuffer(kPeerRgbCb);
     mFb->closeColorBuffer(kImportedCb);
     peerVk->teardownVkColorBuffer(kPeerCb);
+}
+
+TEST_F(FrameBufferTest, ReadColorBufferNeedsAPlaceForThePixels) {
+    constexpr int kSide = 16;
+    const HandleType cb = mFb->createColorBuffer(kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+    EXPECT_FALSE(mFb->readColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
+                                      nullptr, kSide * kSide * 4));
+    mFb->closeColorBuffer(cb);
 }
 
 }  // namespace

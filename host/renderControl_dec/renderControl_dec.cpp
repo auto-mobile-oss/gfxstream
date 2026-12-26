@@ -1524,7 +1524,7 @@ size_t renderControl_decoder_context_t::decode(void *buf, size_t len, IOStream *
 			DECODER_DEBUG_LOG("renderControl(%p): rcUpdateColorBuffer(colorbuffer:0x%08x x:0x%08x y:0x%08x width:0x%08x height:0x%08x format:0x%08x type:0x%08x pixels:%p(%u) )", stream, var_colorbuffer, var_x, var_y, var_width, var_height, var_format, var_type, (void*)(inptr_pixels.get()), size_pixels);
 			if (!(decoderBuffersAllocated)) {
 			} else {
-			int function_call_retval = 			this->rcUpdateColorBuffer(var_colorbuffer, var_x, var_y, var_width, var_height, var_format, var_type, (void*)(inptr_pixels.get()));
+			int function_call_retval = 			this->rcUpdateColorBuffer(var_colorbuffer, var_x, var_y, var_width, var_height, var_format, var_type, (void*)(inptr_pixels.get()), size_pixels);
 			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(int));
 			}
 			if (useChecksum) {

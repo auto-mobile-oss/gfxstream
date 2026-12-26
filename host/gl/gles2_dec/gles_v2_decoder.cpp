@@ -541,6 +541,24 @@ void GLESv2Decoder::s_glUnmapBufferAEMU(void* self, GLenum target, GLintptr offs
     }
 }
 
+// The host's memory at a guest DMA address, given back when this goes out of scope: everything that
+// uses it comes before that.
+class ScopedDmaBuffer {
+   public:
+    explicit ScopedDmaBuffer(uint64_t paddr)
+        : mPaddr(paddr), mBuffer(gfxstream::host::g_gfxstream_dma_get_host_addr(paddr)) {}
+    ~ScopedDmaBuffer() { gfxstream::host::g_gfxstream_dma_unlock(mPaddr); }
+
+    ScopedDmaBuffer(const ScopedDmaBuffer&) = delete;
+    ScopedDmaBuffer& operator=(const ScopedDmaBuffer&) = delete;
+
+    void* get() const { return mBuffer; }
+
+   private:
+    const uint64_t mPaddr;
+    void* const mBuffer;
+};
+
 void GLESv2Decoder::s_glMapBufferRangeDMA(void* self, GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access, uint64_t paddr)
 {
     GLESv2Decoder *ctx = (GLESv2Decoder *)self;
@@ -555,7 +573,8 @@ void GLESv2Decoder::s_glMapBufferRangeDMA(void* self, GLenum target, GLintptr of
         if (length == 0) {
             return;
         }
-        void* guest_buffer = gfxstream::host::g_gfxstream_dma_get_host_addr(paddr);
+        const ScopedDmaBuffer dma(paddr);
+        void* guest_buffer = dma.get();
         if (!guest_buffer) {
             GFXSTREAM_ERROR("%s: invalid DMA paddr 0x%" PRIx64, __func__, paddr);
             ctx->setGLerror(GL_INVALID_VALUE);
@@ -596,7 +615,8 @@ void GLESv2Decoder::s_glUnmapBufferDMA(void* self, GLenum target, GLintptr offse
             // guest can flush 0 in some cases
             return;
         }
-        void* guest_buffer = gfxstream::host::g_gfxstream_dma_get_host_addr(paddr);
+        const ScopedDmaBuffer dma(paddr);
+        void* guest_buffer = dma.get();
         if (!guest_buffer) {
             GFXSTREAM_ERROR("%s: invalid DMA paddr 0x%" PRIx64, __func__, paddr);
             *out_res = GL_FALSE;
