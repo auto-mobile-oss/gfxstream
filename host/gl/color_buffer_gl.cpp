@@ -964,9 +964,13 @@ void ColorBufferGl::disableFormatCheck() { m_needFormatCheck = false; }
 bool ColorBufferGl::readContents(std::vector<uint8_t>* outContents) {
     if (m_yuv_converter) {
         // common code path for vk & gles
-        size_t needed = m_yuv_converter->getDataSize();
-        outContents->resize(needed);
-        return readPixelsYUVCached(0, 0, 0, 0, outContents->data(), outContents->size());
+        std::vector<uint8_t> frame(m_yuv_converter->getDataSize());
+        if (!readPixelsYUVCached(0, 0, 0, 0, frame.data(), frame.size())) {
+            return false;
+        }
+        // The converter holds the last frame, which may be larger than the ColorBuffer.
+        *outContents = m_yuv_converter->clipFrame(std::move(frame), m_width, m_height);
+        return true;
     } else {
         outContents->resize(m_numBytes);
         return readPixels(0, 0, m_width, m_height, m_format, outContents->data(),
