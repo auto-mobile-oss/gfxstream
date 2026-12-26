@@ -1,0 +1,93 @@
+name: teardown fix
+on:
+  push:
+    branches: ['try/tdfix-*']
+permissions:
+  contents: read
+jobs:
+  exp:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [lavapipe, swiftshader]
+        case: [{"name":"new-test","target":"//host:gfxstream_framebuffer_tests","filter":"RenderThreadDeadlockTest.CommandOfAProcessThatIsGoneIsDropped","runs":150,"env":"","gdb":true,"timeout":240},{"name":"suite-framebuffer","target":"//host:gfxstream_framebuffer_tests","filter":"*","runs":1,"env":"","gdb":false,"timeout":3600},{"name":"suite-decoder","target":"//host/vulkan:gfxstream_vk_decoder_global_state_tests","filter":"*","runs":1,"env":"","gdb":false,"timeout":3600},{"name":"suite-sequence-order","target":"//host:gfxstream_sequence_order_tests","filter":"*","runs":1,"env":"","gdb":false,"timeout":3600},{"name":"suite-ring-stream","target":"//host:gfxstream_ring_stream_tests","filter":"*","runs":1,"env":"","gdb":false,"timeout":3600}]
+    name: ${{ matrix.driver }} ${{ matrix.case.name }}
+    steps:
+    - name: Free disk space
+      uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be  # v1.3.1
+      with:
+        android: true
+        tool-cache: true
+    - name: Checkout repository
+      uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+      with:
+        persist-credentials: false
+    - name: Install bazel
+      run: sudo bash toolchain/bazel/install_bazel.sh
+    - name: Install toolchain dependencies
+      run: sudo bash toolchain/bazel/install_toolchain_dependencies.sh
+    - name: Install runtime dependencies and gdb
+      run: sudo apt-get install -y libvulkan1 gdb
+    - name: Load cache config
+      run: cat .config/cache-config.env >> $GITHUB_ENV
+    - name: Mount Bazel cache
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
+      with:
+        path: "~/bazel-disk-cache"
+        key: ${{ format('{0}-{1}-bazel-disk-cache-{2}-{3}-{4}-{5}-', runner.os, runner.arch, env.CACHE_VERSION, matrix.driver, github.ref_name, github.sha) }}
+        restore-keys: |
+          ${{ format('{0}-{1}-bazel-disk-cache-{2}-{3}-main-', runner.os, runner.arch, env.CACHE_VERSION, matrix.driver) }}
+          ${{ format('{0}-{1}-bazel-disk-cache-{2}-{3}-', runner.os, runner.arch, env.CACHE_VERSION, matrix.driver) }}
+    - name: Build
+      env:
+        DRIVER: ${{ matrix.driver }}
+        TARGET: ${{ matrix.case.target }}
+      run: |
+        bazel build "$TARGET" --disk_cache=$HOME/bazel-disk-cache \
+          --verbose_failures --graphics_drivers=gles_angle_vulkan_${DRIVER}
+    - name: Run
+      env:
+        DRIVER: ${{ matrix.driver }}
+        TARGET: ${{ matrix.case.target }}
+        FILTER: ${{ matrix.case.filter }}
+        RUNS: ${{ matrix.case.runs }}
+        TESTENV: ${{ matrix.case.env }}
+        NAME: ${{ matrix.case.name }}
+        GDB: ${{ matrix.case.gdb }}
+        TIMEOUT: ${{ matrix.case.timeout }}
+      run: |
+        envs=()
+        under=()
+        [ "$GDB" = true ] && under=(--run_under="$GITHUB_WORKSPACE/.github/try/gdb-run.sh")
+        for kv in $TESTENV; do envs+=(--test_env="$kv"); done
+        set +e
+        bazel test "$TARGET" --disk_cache=$HOME/bazel-disk-cache \
+          --graphics_drivers=gles_angle_vulkan_${DRIVER} "${envs[@]}" \
+          --test_filter="$FILTER" --runs_per_test=$RUNS --local_test_jobs=4 \
+          --test_timeout=$TIMEOUT --strategy=TestRunner=local "${under[@]}" \
+          --test_output=summary --keep_going 2>&1 | tee bazel-test.out
+        dir=bazel-testlogs/${TARGET#//}; dir=${dir/://}
+        logs=$(ls $dir/run_*/test.log $dir/test.log 2>/dev/null)
+        n=$(echo "$logs" | wc -l)
+        passed=$(grep -l '\[  PASSED  \]' $logs | xargs -r grep -L '\[  FAILED  \]' | wc -l)
+        stacks=$(grep -l '=== STACKS' $logs | wc -l)
+        signals=$(grep -l 'received signal SIG\(SEGV\|ABRT\|BUS\|ILL\|FPE\)' $logs | wc -l)
+        early=$(grep -l 'while an earlier command is held back' $logs | wc -l)
+        line="driver=$DRIVER case=$NAME runs=$n passed=$passed timed_out=$stacks crashed=$signals ran_early=$early"
+        echo "=== SUMMARY $line"
+        echo "$line" >> $GITHUB_STEP_SUMMARY
+        mkdir -p out && i=0
+        for f in $logs; do i=$((i+1)); cp "$f" "out/run-$i.log"; done
+        for f in $(grep -l '=== STACKS\|received signal SIG\(SEGV\|ABRT\|BUS\|ILL\|FPE\)' $logs | head -2); do
+          echo "=== FILE $f"
+          grep -n 'EXP \|=== STACKS\|received signal\|Deadlock\|FAILED\|while an earlier\|Process=' "$f" | head -40
+        done
+        [ "$n" -gt 0 ] && [ "$passed" = "$n" ] && [ "$signals" = 0 ]
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      if: always()
+      with:
+        name: logs-${{ matrix.driver }}-${{ matrix.case.name }}
+        path: out/
+        retention-days: 7
