@@ -12,7 +12,7 @@ jobs:
       cache-config: lavapipe
       run-build: false
       additional-bazel-args: --graphics_drivers=gles_angle_vulkan_lavapipe
-      additional-bazel-test-args: --keep_going --test_filter=-RenderThreadDeadlockTest.ReproDeadlockOnTeardown --test_output=all
+      additional-bazel-test-args: --keep_going --test_filter=*Yuv* --test_output=all
       test-targets: host:gfxstream_framebuffer_tests
   swiftshader:
     uses: ./.github/workflows/presubmit_bazel.yml
@@ -21,5 +21,5 @@ jobs:
       cache-config: swiftshader
       run-build: false
       additional-bazel-args: --graphics_drivers=gles_angle_vulkan_swiftshader
-      additional-bazel-test-args: --keep_going --test_filter=-RenderThreadDeadlockTest.ReproDeadlockOnTeardown --test_output=all
+      additional-bazel-test-args: --keep_going --test_filter=*Yuv* --test_output=all
       test-targets: host:gfxstream_framebuffer_tests

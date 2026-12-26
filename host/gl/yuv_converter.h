@@ -70,9 +70,6 @@ class YUVConverter {
     // read YUV data into pixels, exactly pixels_size bytes;
     // if size mismatches, will read nothing and return false.
     bool readPixels(uint8_t* pixels, uint64_t pixels_size);
-    // The top left |width| x |height| of |frame|, which readPixels() read, laid out as an image of
-    // that size. |frame| itself if it isn't larger.
-    std::vector<uint8_t> clipFrame(std::vector<uint8_t> frame, int width, int height) const;
 
     // Returns true if the active GLES dispatch provides glGetTexImage for YUV texture readback.
     static bool canReadPixels();

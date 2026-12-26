@@ -19,11 +19,8 @@
 #include <assert.h>
 #include <inttypes.h>
 #include <stdio.h>
-#include <string.h>
 
-#include <algorithm>
 #include <string>
-#include <vector>
 
 #include "OpenGLESDispatch/DispatchTables.h"
 #include "gfxstream/host/guest_operations.h"
@@ -849,54 +846,6 @@ bool YUVConverter::readPixels(uint8_t* pixels, uint64_t pixels_size) {
     // Read the Y plane last because so that we can use it as a scratch space.
     readYUVTex(mTextureY, mFormat, YuvPlane::Y, pixels + yOffsetBytes, yStridePixels);
     return true;
-}
-
-std::vector<uint8_t> YUVConverter::clipFrame(std::vector<uint8_t> frame, int width,
-                                             int height) const {
-    if (width > mWidth || height > mHeight || (width == mWidth && height == mHeight)) {
-        return frame;
-    }
-    // As readPixels() leaves it.
-    const GfxstreamFormat format =
-        mFormat == GfxstreamFormat::NV12 && mColorBufferFormat == GfxstreamFormat::YV21
-            ? mColorBufferFormat
-            : mFormat;
-
-    struct Plane {
-        uint64_t offset;
-        uint64_t stride;
-        uint32_t rows;
-    };
-    auto getPlanes = [format](int w, int h) -> std::vector<Plane> {
-        uint64_t yOffsetBytes = 0, uOffsetBytes = 0, vOffsetBytes = 0;
-        uint32_t yWidth = 0, yHeight = 0, yStridePixels = 0, yStrideBytes = 0;
-        uint32_t uWidth = 0, uHeight = 0, uStridePixels = 0, uStrideBytes = 0;
-        uint32_t vWidth = 0, vHeight = 0, vStridePixels = 0, vStrideBytes = 0;
-        getYUVOffsets(w, h, format,
-                      &yWidth, &yHeight, &yOffsetBytes, &yStridePixels, &yStrideBytes,
-                      &uWidth, &uHeight, &uOffsetBytes, &uStridePixels, &uStrideBytes,
-                      &vWidth, &vHeight, &vOffsetBytes, &vStridePixels, &vStrideBytes);
-        if (IsInterleavedChromaYuvFormat(format)) {
-            return {{yOffsetBytes, yStrideBytes, yHeight},
-                    {std::min(uOffsetBytes, vOffsetBytes), uint64_t{uStrideBytes} + vStrideBytes,
-                     uHeight}};
-        }
-        return {{yOffsetBytes, yStrideBytes, yHeight},
-                {uOffsetBytes, uStrideBytes, uHeight},
-                {vOffsetBytes, vStrideBytes, vHeight}};
-    };
-
-    const std::vector<Plane> from = getPlanes(mWidth, mHeight);
-    const std::vector<Plane> to = getPlanes(width, height);
-    std::vector<uint8_t> clipped(getYUVDataSize(width, height, format));
-    for (size_t i = 0; i < to.size(); ++i) {
-        for (uint32_t row = 0; row < to[i].rows; ++row) {
-            // A narrower image has no longer rows.
-            memcpy(clipped.data() + to[i].offset + row * to[i].stride,
-                   frame.data() + from[i].offset + row * from[i].stride, to[i].stride);
-        }
-    }
-    return clipped;
 }
 
 void YUVConverter::swapTextures(GfxstreamFormat format, GLuint* textures, void* metadata) {
