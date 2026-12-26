@@ -19,6 +19,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
 #include <atomic>
 #include <chrono>
 #include <future>
@@ -3466,6 +3469,68 @@ TEST_F(RenderThreadDeadlockTest, FirstCommandOfAProcessThatIsGoneIsDropped) {
     EXPECT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)))
         << "the detached ring's render thread didn't finish";
 }
+
+// ---- Throwaway experiment, not for merging: a guest that sends its first command and dies at once,
+// through the product's detach-then-destroy order, many times.
+TEST_F(RenderThreadDeadlockTest, ExpRaceFirstCommandAndDeath) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) GTEST_SKIP();
+    auto renderer = std::make_shared<RendererImpl>();
+    seqno_drain_test::InstallRendererConsumer(renderer);
+    auto ops = GetAsgOperations();
+    std::mt19937 rng(std::random_device{}());
+    const char* itersEnv = std::getenv("EXP_ITERS");
+    const int iters = itersEnv ? std::atoi(itersEnv) : 200;
+    for (int i = 0; i < iters; ++i) {
+        const uint32_t ctxId = 20000 + i;
+        const uint32_t resourceId = 1000 + i;
+        const uint32_t delayUs = rng() % 300;
+        FeatureSet blobFeatures = {};
+        struct stream_renderer_create_blob blobArgs = {
+            .blob_mem = STREAM_BLOB_MEM_HOST3D,
+            .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+            .blob_id = 0,
+            .size = kAsgConsumerRingStorageSize + kAsgWriteBufferSize,
+        };
+        auto resourceOpt = VirtioGpuResource::Create(blobFeatures, 4096, ctxId, resourceId,
+                                                     nullptr, &blobArgs, nullptr);
+        ASSERT_TRUE(resourceOpt.has_value());
+        auto contextOpt = VirtioGpuContext::Create(renderer, ctxId, "race", 0);
+        ASSERT_TRUE(contextOpt.has_value());
+        ASSERT_EQ(0, contextOpt->CreateAddressSpaceGraphicsInstance(ops, *resourceOpt));
+        const uint32_t asgHandle = contextOpt->AsgInstances().find(resourceId)->second;
+        void* mappedAddr = nullptr;
+        uint64_t mappedSize = 0;
+        ASSERT_EQ(0, resourceOpt->Map(&mappedAddr, &mappedSize));
+        asg_context guestCtx = seqno_drain_test::AttachAsgView(static_cast<char*>(mappedAddr));
+        uint32_t writeOffset = 0;
+        auto notify = [ops, asgHandle]() {
+            AddressSpaceDevicePingInfo ping = {.metadata = ASG_NOTIFY_AVAILABLE};
+            ops.ping_at_hva(asgHandle, &ping);
+        };
+        ASSERT_TRUE(seqno_drain_test::PerformAsgHandshake(notify, guestCtx, writeOffset));
+        const auto command = seqno_drain_test::BuildVkTraceAsyncPacket(1, 5000 + i);
+        seqno_drain_test::SendAsgBytes(notify, guestCtx, writeOffset, command.data(),
+                                       static_cast<uint32_t>(command.size()));
+        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(delayUs);
+        while (std::chrono::steady_clock::now() < until) {
+        }
+        std::fprintf(stderr, "EXPRACE iter=%d delay=%u us\n", i, delayUs);
+        // The frontend: detachResource takes the ring and destroys it later on the cleanup thread;
+        // the context is destroyed right after.
+        const auto ring = contextOpt->TakeAddressSpaceGraphicsHandle(resourceId);
+        ASSERT_TRUE(ring.has_value());
+        fb->enqueueAsyncCleanup([ops, handle = *ring]() { ops.destroy_handle(handle); });
+        ASSERT_EQ(0, contextOpt->Destroy(ops));
+        ASSERT_TRUE(fb->waitForAllPendingCleanups(std::chrono::seconds(5)));
+    }
+    std::fprintf(stderr, "EXPRACE done %d\n", iters);
+    GetAsgOperations().clear();
+    AddressSpaceGraphicsContext::clear();
+    AddressSpaceGraphicsContext::setConsumer({});
+}
+// ---- End of the race experiment.
 
 TEST_F(FrameBufferTest, CleanupProcGLObjects) {
     if (!mFb->hasEmulationGl()) {
