@@ -256,6 +256,28 @@ cc_test_host {
     ],
 }
 
+// Run with `atest GfxstreamSequenceOrderTests`
+cc_test_host {
+    name: "GfxstreamSequenceOrderTests",
+    defaults: ["gfxstream_host_cc_defaults"],
+    srcs: [
+        "sequence_order_unittest.cpp",
+    ],
+    shared_libs: [
+        "libbase",
+        "libgfxstream_backend",
+    ],
+    static_libs: [
+        "libgmock",
+    ],
+    test_options: {
+        unit_test: true,
+    },
+    test_suites: [
+        "general-tests",
+    ],
+}
+
 // Run with `atest GfxstreamRingStreamTests`
 cc_test_host {
     name: "GfxstreamRingStreamTests",

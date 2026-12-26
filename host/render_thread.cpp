@@ -103,6 +103,7 @@ RenderThread::RenderThread(RenderChannelImpl* channel, gfxstream::Stream* load,
       mRunInLimitedMode(gfxstream::base::getCpuCoreCount() < kMinThreadsToRunUnlimited),
       mContextId(virtioGpuContextId) {
     incrementAndCheckRenderThreadCount();
+    joinProcess();
     initFromLoadStream(load);
 }
 
@@ -117,6 +118,7 @@ RenderThread::RenderThread(const AsgConsumerCreateInfo& info, Stream* load)
       mCapsetId(info.virtioGpuCapsetId ? *info.virtioGpuCapsetId : 0),
       mContextName(info.virtioGpuContextName) {
     incrementAndCheckRenderThreadCount();
+    joinProcess();
     initFromLoadStream(load);
 }
 
@@ -143,7 +145,20 @@ void RenderThread::initFromLoadStream(gfxstream::Stream* load) {
 // than from RenderThread::main() so thread specific cleanup likely belongs at
 // the end of RenderThread::main().
 RenderThread::~RenderThread() {
+    sequenceStream().leave();
     decrementRenderThreadCount();
+}
+
+SequenceStream& RenderThread::sequenceStream() {
+    return mRingStream ? static_cast<SequenceStream&>(*mRingStream) : mChannelSequenceStream;
+}
+
+void RenderThread::joinProcess() {
+    // As in lookupProcessResources(). A thread that has no context id yet can't tell its process
+    // from here on, so its commands never run early.
+    if ((mChannel || mRingStream) && mContextId && mContextId != INVALID_CONTEXT_ID) {
+        sequenceStream().join(mContextId);
+    }
 }
 
 void RenderThread::pausePreSnapshot() {
@@ -522,6 +537,7 @@ intptr_t RenderThread::main() {
         // Not loading from a snapshot: continue regular startup, read
         // the |flags|.
         uint32_t flags = 0;
+        sequenceStream().setReaderEmpty();
         while (ioStream->read(&flags, sizeof(flags)) != sizeof(flags)) {
             // Stream read may fail because of a pending or canceled snapshot.
             const bool abortedForSnapshot =
@@ -571,6 +587,7 @@ intptr_t RenderThread::main() {
         }
         int stat = 0;
         if (packetSize > readBuf.validData()) {
+            if (readBuf.validData() == 0) sequenceStream().setReaderEmpty();
             stat = readBuf.getData(ioStream, packetSize);
             const bool abortedForSnapshot =
                 mRingStream && mRingStream->consumeAbortedReadForSnapshot();
@@ -650,6 +667,7 @@ intptr_t RenderThread::main() {
                     .processName = contextName,
                     .gfxApiLogger = &gfxLogger,
                     .shouldExit = &mDecodersShouldStop,
+                    .sequenceStream = &sequenceStream(),
                 };
                 last = tInfo->m_vkInfo->m_vkDec.decode(readBuf.buf(), readBuf.validData(), ioStream,
                                                       processResources.get(), context);

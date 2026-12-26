@@ -196,7 +196,15 @@ RingStream::RingStream(const AsgConsumerCreateInfo& info, size_t bufsize) :
     mInitialBufSize(bufsize),
     mBufSize(info.buffer_size) {}
 
-RingStream::~RingStream() = default;
+RingStream::~RingStream() { leave(); }
+
+bool RingStream::hasUnread() const {
+    // transfer_size is what is left of a large transfer: more of it may be on its way.
+    return ring_buffer_available_read(mContext.to_host, 0) != 0 ||
+           ring_buffer_available_read(mContext.to_host_large_xfer.ring,
+                                      &mContext.to_host_large_xfer.view) != 0 ||
+           __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_SEQ_CST) != 0;
+}
 
 void RingStream::reloadRingConfig() {
     *mContext.ring_config = mSavedRingConfig;
@@ -313,6 +321,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
     while (count < wanted) {
 
         if (mReadBufferLeft) {
+            onTake();
             size_t avail = std::min<size_t>(wanted - count, mReadBufferLeft);
             memcpy(dst + count,
                     mReadBuffer.data() + (mReadBuffer.size() - mReadBufferLeft),
@@ -347,6 +356,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
         auto ptrEnd = dst + wanted;
 
         if (ringAvailable) {
+            onTake();
             spinning = false;
             mUnavailableReadCount = 0;
             inLargeXfer = false;
@@ -370,6 +380,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                     break;
             }
         } else if (ringLargeXferAvailable) {
+            onTake();
             spinning = false;
             mUnavailableReadCount = 0;
             type3Read(ringLargeXferAvailable,
@@ -379,6 +390,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
                 inLargeXfer = false;
             }
         } else {
+            onNothingToRead();
             if (inLargeXfer && 0 != __atomic_load_n(&mContext.ring_config->transfer_size, __ATOMIC_ACQUIRE)) {
                 continue;
             }
