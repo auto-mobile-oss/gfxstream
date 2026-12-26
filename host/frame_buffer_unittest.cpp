@@ -10020,9 +10020,6 @@ TEST_F(FrameBufferTest, ReadColorBufferChecksItsSizeInFullWidth) {
     EXPECT_FALSE(read(0, -1, kSide, kSide, out.size()));
     EXPECT_TRUE(std::all_of(out.begin(), out.end(), [](uint8_t b) { return b == 0xAB; }));
 
-    EXPECT_FALSE(mFb->readColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
-                                      nullptr, image.size()));
-
     EXPECT_TRUE(read(0, 0, kSide, kSide, image.size()));
     EXPECT_TRUE(std::equal(image.begin(), image.end(), out.begin()));
     EXPECT_TRUE(read(4, 4, 8, 8, 8 * 8 * 4));
@@ -12087,6 +12084,16 @@ TEST_F(FrameBufferEmulationGlImportTest, ImportsBufferAndColorBufferWithEmulatio
     peerVk->teardownVkColorBuffer(kPeerRgbCb);
     mFb->closeColorBuffer(kImportedCb);
     peerVk->teardownVkColorBuffer(kPeerCb);
+}
+
+TEST_F(FrameBufferTest, ReadColorBufferNeedsAPlaceForThePixels) {
+    constexpr int kSide = 16;
+    const HandleType cb = mFb->createColorBuffer(kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+    EXPECT_FALSE(mFb->readColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
+                                      nullptr, kSide * kSide * 4));
+    mFb->closeColorBuffer(cb);
 }
 
 }  // namespace

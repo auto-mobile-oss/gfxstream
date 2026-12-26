@@ -24592,7 +24592,8 @@ TEST(AstcTextureTest, DecompressedSizeOfALargeImageHasFullWidth) {
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     };
 
-    constexpr uint32_t kSide = 16384;
+    // 32768 x 32768 x 4 is 2^32.
+    constexpr uint32_t kSide = 32768;
     constexpr uint32_t kBlock = 12;
     constexpr size_t kBlocks = (kSide + kBlock - 1) / kBlock;
     AstcTexture texture(&vk, VK_NULL_HANDLE, VK_NULL_HANDLE, {kSide, kSide, 1}, kBlock, kBlock,
