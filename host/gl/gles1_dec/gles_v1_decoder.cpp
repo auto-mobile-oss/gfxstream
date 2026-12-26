@@ -15,6 +15,7 @@
 */
 #include "gles_v1_decoder.h"
 
+#include "gfxstream/host/PixelDataSize.h"
 #include "gfxstream/synchronization/Lock.h"
 
 #include "OpenGLESDispatch/GLESv1Dispatch.h"
@@ -32,6 +33,21 @@ using gfxstream::base::AutoLock;
 using gfxstream::base::StaticLock;
 
 namespace gfxstream {
+
+bool gles1UnpackFits(gles1_decoder_context_t* ctx, uint32_t size, GLsizei width, GLsizei height,
+                     GLenum format, GLenum type) {
+    PixelStore store;
+    ctx->glGetIntegerv(GL_UNPACK_ALIGNMENT, &store.alignment);
+    return GetPixelDataSize(width, height, 1, format, type, store) <= size;
+}
+
+bool gles1PackFits(gles1_decoder_context_t* ctx, uint32_t size, GLsizei width, GLsizei height,
+                   GLsizei depth, GLenum format, GLenum type) {
+    PixelStore store;
+    ctx->glGetIntegerv(GL_PACK_ALIGNMENT, &store.alignment);
+    return GetPixelDataSize(width, height, depth, format, type, store) <= size;
+}
+
 namespace host {
 namespace gl {
 

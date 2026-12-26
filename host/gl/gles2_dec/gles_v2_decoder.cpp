@@ -29,12 +29,48 @@
 #include <GLES3/gl31.h>
 
 #include "gfxstream/common/logging.h"
+#include "gfxstream/host/PixelDataSize.h"
 #include "gfxstream/host/address_space_operations.h"
 #include "gfxstream/host/dma_device.h"
 #include "gfxstream/host/vm_operations.h"
 #include "gfxstream/synchronization/Lock.h"
 
 namespace gfxstream {
+
+bool gles2UnpackFits(gles2_decoder_context_t* ctx, uint32_t size, GLsizei width, GLsizei height,
+                     GLenum format, GLenum type) {
+    // The host's context has all of these names, also for a guest's GLES 2 context, where they keep
+    // their initial values.
+    PixelStore store;
+    ctx->glGetIntegerv(GL_UNPACK_ALIGNMENT, &store.alignment);
+    ctx->glGetIntegerv(GL_UNPACK_ROW_LENGTH, &store.rowLength);
+    ctx->glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &store.skipPixels);
+    ctx->glGetIntegerv(GL_UNPACK_SKIP_ROWS, &store.skipRows);
+    return GetPixelDataSize(width, height, 1, format, type, store) <= size;
+}
+
+bool gles2UnpackFits3D(gles2_decoder_context_t* ctx, uint32_t size, GLsizei width, GLsizei height,
+                       GLsizei depth, GLenum format, GLenum type) {
+    PixelStore store;
+    ctx->glGetIntegerv(GL_UNPACK_ALIGNMENT, &store.alignment);
+    ctx->glGetIntegerv(GL_UNPACK_ROW_LENGTH, &store.rowLength);
+    ctx->glGetIntegerv(GL_UNPACK_IMAGE_HEIGHT, &store.imageHeight);
+    ctx->glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &store.skipPixels);
+    ctx->glGetIntegerv(GL_UNPACK_SKIP_ROWS, &store.skipRows);
+    ctx->glGetIntegerv(GL_UNPACK_SKIP_IMAGES, &store.skipImages);
+    return GetPixelDataSize(width, height, depth, format, type, store) <= size;
+}
+
+bool gles2PackFits(gles2_decoder_context_t* ctx, uint32_t size, GLsizei width, GLsizei height,
+                   GLenum format, GLenum type) {
+    PixelStore store;
+    ctx->glGetIntegerv(GL_PACK_ALIGNMENT, &store.alignment);
+    ctx->glGetIntegerv(GL_PACK_ROW_LENGTH, &store.rowLength);
+    ctx->glGetIntegerv(GL_PACK_SKIP_PIXELS, &store.skipPixels);
+    ctx->glGetIntegerv(GL_PACK_SKIP_ROWS, &store.skipRows);
+    return GetPixelDataSize(width, height, 1, format, type, store) <= size;
+}
+
 namespace host {
 namespace gl {
 
