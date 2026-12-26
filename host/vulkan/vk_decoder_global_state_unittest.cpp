@@ -4084,6 +4084,28 @@ class VkDecoderGlobalStateSyncFdFenceTest : public VkDecoderGlobalStateTest {
                                                        mBoxedQueue, 0, nullptr, fence));
     }
 
+    // Submits the fence and leaves it unsignaled.
+    void submitPendingFence(Boxed<VkFence> boxedFence) {
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkQueueSubmit(&mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue, 0,
+                                           nullptr, unbox_VkFence(boxedFence)));
+    }
+
+    // As submitPendingFence(), with a command that vkResetFences() does not wait for.
+    void bindSparsePendingFence(Boxed<VkFence> boxedFence) {
+        dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice))->vkQueueBindSparse =
+            [](VkQueue, uint32_t, const VkBindSparseInfo*, VkFence) { return VK_SUCCESS; };
+        ASSERT_EQ(VK_SUCCESS,
+                  mState->on_vkQueueBindSparse(&mPool, kInvalidSnapshotApiCallHandle, mBoxedQueue,
+                                               0, nullptr, unbox_VkFence(boxedFence)));
+    }
+
+    // What the guest does before each export.
+    VkResult queryFence(Boxed<VkFence> boxedFence) {
+        return mState->on_vkGetFenceStatus(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
+                                           unbox_VkFence(boxedFence));
+    }
+
     VkDecoderGlobalState::SyncFdFence acquireSyncFdFence(Boxed<VkFence> boxedFence) {
         return mState->acquireSyncFdFence(boxedFence);
     }
@@ -4480,6 +4502,180 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DestroyedFenceCannotBeAcquiredBefore
     EXPECT_EQ(VK_SUCCESS, waitWithDeadline(syncFdFence2, kWaitTimeoutNs));
 
     destroyFence(boxedFence2);
+}
+
+// The guest sends an export through virtio-gpu and the vkDestroyFence() after it through its ring,
+// so the export can be processed second.
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ExportProcessedAfterDestroyWaitsForTheFence) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence exportedFence = unbox_VkFence(boxedFence);
+    submitPendingFence(boxedFence);
+    EXPECT_EQ(VK_NOT_READY, queryFence(boxedFence));
+    destroyFence(boxedFence);
+
+    const auto syncFdFence = acquireSyncFdFence(boxedFence);
+    ASSERT_EQ(exportedFence, syncFdFence.fence);
+    signalFence(exportedFence);
+
+    // Not used for another fence before the wait is done.
+    Boxed<VkFence> boxedFence2 = createFence(/*exportable=*/true, /*signaled=*/false);
+    EXPECT_NE(exportedFence, unbox_VkFence(boxedFence2));
+    EXPECT_EQ(VK_SUCCESS, waitWithDeadline(syncFdFence, kWaitTimeoutNs));
+    EXPECT_THAT(waitedFences(), ::testing::ElementsAre(exportedFence));
+
+    // Once it is, the old handle stands for nothing.
+    Boxed<VkFence> boxedFence3 = createFence(/*exportable=*/true, /*signaled=*/false);
+    EXPECT_EQ(exportedFence, unbox_VkFence(boxedFence3));
+    EXPECT_EQ(VK_NULL_HANDLE, acquireSyncFdFence(boxedFence).fence);
+
+    destroyFence(boxedFence2);
+    destroyFence(boxedFence3);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ExportRacingDestroyFindsTheFence) {
+    for (int i = 0; i < 200; ++i) {
+        Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+        const VkFence exportedFence = unbox_VkFence(boxedFence);
+        submitPendingFence(boxedFence);
+        EXPECT_EQ(VK_NOT_READY, queryFence(boxedFence));
+
+        std::atomic<bool> started{false};
+        VkDecoderGlobalState::SyncFdFence syncFdFence;
+        std::thread exporter([&] {
+            started = true;
+            syncFdFence = acquireSyncFdFence(boxedFence);
+        });
+        while (!started.load()) {
+            std::this_thread::yield();
+        }
+        destroyFence(boxedFence);
+        exporter.join();
+
+        ASSERT_EQ(exportedFence, syncFdFence.fence);
+        signalFence(exportedFence);
+        EXPECT_EQ(VK_SUCCESS, waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
+    }
+}
+
+// vkResetFences() returns once the submission is done, so there is nothing left to wait for. The
+// handle's new fence would be waited on until it is used again.
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, ExportProcessedAfterResetDoesNotWaitForTheNextUse) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    submitPendingFence(boxedFence);
+    EXPECT_EQ(VK_NOT_READY, queryFence(boxedFence));
+    signalFence(unbox_VkFence(boxedFence));
+    ASSERT_EQ(VK_SUCCESS, resetFence(boxedFence));
+
+    auto syncFdFence = acquireSyncFdFence(boxedFence);
+    EXPECT_EQ(VK_NULL_HANDLE, syncFdFence.fence);
+    EXPECT_EQ(VK_SUCCESS, waitForSyncFdFence(syncFdFence, kWaitTimeoutNs));
+
+    // Nor when the next use is submitted before the export is processed.
+    submitPendingFence(boxedFence);
+    EXPECT_EQ(VK_NULL_HANDLE, acquireSyncFdFence(boxedFence).fence);
+
+    // An export of the next use, which the guest asks about first, is for that one.
+    const VkFence nextFence = unbox_VkFence(boxedFence);
+    EXPECT_EQ(VK_NOT_READY, queryFence(boxedFence));
+    syncFdFence = acquireSyncFdFence(boxedFence);
+    EXPECT_EQ(nextFence, syncFdFence.fence);
+    signalFence(nextFence);
+    EXPECT_EQ(VK_SUCCESS, waitWithDeadline(syncFdFence, kWaitTimeoutNs));
+    EXPECT_THAT(waitedFences(), ::testing::ElementsAre(nextFence));
+
+    destroyFence(boxedFence);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, LateExportsFindPendingUsesInOrder) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    std::vector<VkFence> uses;
+    for (int i = 0; i < 2; ++i) {
+        uses.push_back(unbox_VkFence(boxedFence));
+        bindSparsePendingFence(boxedFence);
+        EXPECT_EQ(VK_NOT_READY, queryFence(boxedFence));
+        ASSERT_EQ(VK_SUCCESS, resetFence(boxedFence));
+    }
+    uses.push_back(unbox_VkFence(boxedFence));
+    submitPendingFence(boxedFence);
+    EXPECT_EQ(VK_NOT_READY, queryFence(boxedFence));
+
+    std::vector<VkDecoderGlobalState::SyncFdFence> syncFdFences;
+    std::vector<VkFence> exported;
+    for (int i = 0; i < 3; ++i) {
+        syncFdFences.push_back(acquireSyncFdFence(boxedFence));
+        exported.push_back(syncFdFences.back().fence);
+    }
+    EXPECT_EQ(uses, exported);
+
+    destroyFence(boxedFence);
+    // Every use has its export: another one is for the last.
+    syncFdFences.push_back(acquireSyncFdFence(boxedFence));
+    EXPECT_EQ(uses.back(), syncFdFences.back().fence);
+
+    for (VkFence fence : uses) {
+        signalFence(fence);
+    }
+    for (const auto& syncFdFence : syncFdFences) {
+        EXPECT_EQ(VK_SUCCESS, waitWithDeadline(syncFdFence, kWaitTimeoutNs));
+    }
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, FenceNeverExportedIsReusedOnceSignaled) {
+    // Never submitted: nothing to remember.
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    destroyFence(boxedFence);
+    EXPECT_EQ(VK_NULL_HANDLE, acquireSyncFdFence(boxedFence).fence);
+
+    // Submitted: the same few host fences go round.
+    std::unordered_set<VkFence> hostFences;
+    for (int i = 0; i < 50; ++i) {
+        boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+        const VkFence hostFence = unbox_VkFence(boxedFence);
+        hostFences.insert(hostFence);
+        submitPendingFence(boxedFence);
+        destroyFence(boxedFence);
+        signalFence(hostFence);
+    }
+    EXPECT_LE(hostFences.size(), 2u);
+}
+
+// A boxed handle's value comes back after 2^16 - 1 fences in the same slot.
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, NewFenceWithAnOldHandleValueHasNoEarlierUses) {
+    Boxed<VkFence> oldFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    const VkFence oldHostFence = unbox_VkFence(oldFence);
+    submitPendingFence(oldFence);
+    destroyFence(oldFence);
+
+    Boxed<VkFence> newFence;
+    for (int i = 0; i < 0x10000; ++i) {
+        newFence = createFence(/*exportable=*/true, /*signaled=*/false);
+        if (newFence == oldFence) break;
+        destroyFence(newFence);
+    }
+    ASSERT_EQ(oldFence, newFence);
+    ASSERT_NE(oldHostFence, unbox_VkFence(newFence));
+
+    const auto syncFdFence = acquireSyncFdFence(newFence);
+    EXPECT_EQ(unbox_VkFence(newFence), syncFdFence.fence);
+    markFenceSubmitted(newFence);
+    EXPECT_EQ(VK_SUCCESS, waitWithDeadline(syncFdFence, kWaitTimeoutNs));
+    destroyFence(newFence);
+}
+
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, LateExportAfterDeviceLossOrDestroyDoesNotWait) {
+    Boxed<VkFence> lostFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    Boxed<VkFence> pendingFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    submitPendingFence(lostFence);
+    submitPendingFence(pendingFence);
+    destroyFence(pendingFence);
+
+    setFakeGetFenceStatusHook([](VkFence) { return VK_ERROR_DEVICE_LOST; });
+    destroyFence(lostFence);
+    EXPECT_EQ(VK_NULL_HANDLE, acquireSyncFdFence(lostFence).fence);
+
+    destroyDevice();
+    EXPECT_EQ(VK_NULL_HANDLE, acquireSyncFdFence(pendingFence).fence);
+    EXPECT_THAT(waitedFences(), ::testing::IsEmpty());
 }
 
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, DeviceDestroyCancelsInFlightUnsubmittedFenceWait) {
