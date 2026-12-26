@@ -447,6 +447,19 @@ bool GLEScontext::needRestore() {
     return ret;
 }
 
+void GLEScontext::waitForFlushedFence(GLsync sync) {
+    GLDispatch& gl = dispatcher();
+    if (!gl.glFenceSync) {
+        // |sync| is a stand-in: what it stands for ended with a glFinish.
+        return;
+    }
+    gl.glWaitSync(sync, 0, GL_TIMEOUT_IGNORED);
+    if (++m_waitsSinceFlush >= kMaxWaitsPerFlush) {
+        m_waitsSinceFlush = 0;
+        gl.glFlush();
+    }
+}
+
 GLenum GLEScontext::getGLerror() {
     return m_glError;
 }

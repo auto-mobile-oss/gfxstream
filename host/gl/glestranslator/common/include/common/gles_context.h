@@ -424,6 +424,16 @@ public:
     }
 
     static GLDispatch& dispatcher(){return s_glDispatch;};
+
+    // Makes the GPU finish what |sync| stands for before the commands that this context issues
+    // next. The commands before |sync| must have been flushed already.
+    //
+    // A driver may keep each fence alive until the context submits its wait (ANGLE does on Metal),
+    // and a guest context can bind color buffers for ever without drawing or flushing. So every
+    // kMaxWaitsPerFlush-th wait is followed by a flush.
+    static constexpr unsigned int kMaxWaitsPerFlush = 32;
+    void waitForFlushedFence(GLsync sync);
+
     static EGLiface* eglIface();
     static void initEglIface(EGLiface* iface);
 
@@ -713,6 +723,9 @@ private:
     std::unordered_map<GLenum, GLenum> m_hints;
 
     bool m_primitiveRestartEnabled = false;
+
+    // Not reset by the context's other flushes: one flush too many costs little.
+    unsigned int m_waitsSinceFlush = 0;
 
     struct ImageBlitState {
         GLuint program = 0;

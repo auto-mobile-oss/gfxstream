@@ -2266,7 +2266,7 @@ GL_API void GL_APIENTRY glEGLImageTargetTexture2DOES(GLenum target, GLeglImageOE
                     SaveableTexturePtr(img->saveableTexture));
             if (img->sync) {
                 // insert gpu side fence to make sure we are done with any blit ops.
-                ctx->dispatcher().glWaitSync(img->sync, 0, GL_TIMEOUT_IGNORED);
+                ctx->waitForFlushedFence(img->sync);
             }
         }
     }
