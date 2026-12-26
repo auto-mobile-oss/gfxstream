@@ -25074,9 +25074,8 @@ std::optional<VkDeviceSize> AstcDecompressedSize(uint32_t side, uint32_t block, 
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     };
 
-    AstcTexture texture(&vk, VK_NULL_HANDLE, VK_NULL_HANDLE, {side, side, depth},
-                        imageLayers, block, block,
-                        &AstcCpuDecompressor::get());
+    AstcTexture texture(&vk, VK_NULL_HANDLE, VK_NULL_HANDLE, {side, side, depth}, imageLayers,
+                        block, block, &AstcCpuDecompressor::get());
     VkBufferImageCopy region = {};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layerCount};
     region.imageExtent = {side, side, depth};

@@ -469,8 +469,9 @@ VkResult CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
 
 void CompressedImageInfo::initAstcCpuDecompression(VulkanDispatch* vk,
                                                    VkPhysicalDevice physicalDevice) {
-    mAstcTexture = std::make_unique<AstcTexture>(vk, mDevice, physicalDevice, mExtent, mLayerCount, mBlock.width,
-                                                 mBlock.height, &AstcCpuDecompressor::get());
+    mAstcTexture = std::make_unique<AstcTexture>(vk, mDevice, physicalDevice, mExtent, mLayerCount,
+                                                 mBlock.width, mBlock.height,
+                                                 &AstcCpuDecompressor::get());
 }
 
 bool CompressedImageInfo::willDecompress(const VkImageMemoryBarrier& targetBarrier) const {

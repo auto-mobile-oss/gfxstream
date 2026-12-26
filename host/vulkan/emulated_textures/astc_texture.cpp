@@ -78,8 +78,8 @@ bool isRegionValid(const VkBufferImageCopy& region, uint32_t width, uint32_t hei
 }  // namespace
 
 AstcTexture::AstcTexture(VulkanDispatch* vk, VkDevice device, VkPhysicalDevice physicalDevice,
-                         VkExtent3D imgSize, uint32_t layerCount, uint32_t blockWidth, uint32_t blockHeight,
-                         AstcCpuDecompressor* decompressor)
+                         VkExtent3D imgSize, uint32_t layerCount, uint32_t blockWidth,
+                         uint32_t blockHeight, AstcCpuDecompressor* decompressor)
     : mVk(vk),
       mDevice(device),
       mPhysicalDevice(physicalDevice),
