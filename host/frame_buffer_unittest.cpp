@@ -18,6 +18,10 @@
 #include "frame_buffer.h"
 
 #include <array>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
 #include <atomic>
 #include <chrono>
 #include <future>
@@ -3183,6 +3187,267 @@ TEST_F(RenderThreadDeadlockTest, VirtioGpuContextDestroyUnblocksStuckAsgHandlePr
         << "VirtioGpuContext::Destroy did not unblock stuck ASG handle promptly";
     guard.signalDeadOnExit = false;
 }
+
+// ---- Throwaway experiments: teardown while a command waits for a missing number. Not for upstream.
+namespace teardown_exp {
+
+uint32_t EnvU32(const char* name, uint32_t fallback) {
+    const char* value = std::getenv(name);
+    return value ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : fallback;
+}
+
+// Run under gdb, which stops at SIGUSR2 and prints every thread's stack. Then the run ends.
+[[noreturn]] void StacksAndExit(const char* why) {
+    std::fprintf(stderr, "=== STACKS: %s\n", why);
+    std::fflush(stderr);
+    raise(SIGUSR2);
+    std::_Exit(97);
+}
+
+uint32_t Jitter() {
+    static std::mt19937 rng{std::random_device{}()};
+    return std::uniform_int_distribution<uint32_t>(0, 2)(rng);
+}
+
+}  // namespace teardown_exp
+
+// ReproDeadlockOnTeardown, with its number and its sleep from the environment.
+TEST_F(RenderThreadDeadlockTest, ExpMalformedChannel) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
+    }
+    const uint32_t contextId = 12345;
+    fb->createGraphicsProcessResources(contextId);
+    auto channel = std::make_unique<RenderChannelImpl>(nullptr, contextId);
+    ASSERT_NE(nullptr, channel->renderThread());
+
+    RenderChannel::Buffer buffer;
+    uint32_t flags = 0;
+    uint32_t opcode = 200000000;  // OP_vkCreateInstance
+    uint32_t packetLen = 12;
+    uint32_t seqno = teardown_exp::EnvU32("EXP_SEQNO", 2);
+    const uint32_t sleepMs = teardown_exp::EnvU32("EXP_SLEEP_MS", 80);
+    std::fprintf(stderr, "EXP channel malformed seqno=%u sleep=%u ms\n", seqno, sleepMs);
+    buffer.resize(16);
+    std::memcpy(buffer.data(), &flags, sizeof(flags));
+    std::memcpy(buffer.data() + 4, &opcode, sizeof(opcode));
+    std::memcpy(buffer.data() + 8, &packetLen, sizeof(packetLen));
+    std::memcpy(buffer.data() + 12, &seqno, sizeof(seqno));
+    channel->tryWrite(std::move(buffer));
+    std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+
+    auto teardownPromise = std::make_shared<std::promise<void>>();
+    std::future<void> teardownFuture = teardownPromise->get_future();
+    std::thread teardownThread([fb, channel = std::move(channel), teardownPromise]() mutable {
+        fb->signalGuestProcessDead(contextId);
+        fb->waitForAllPendingCleanups();
+        channel->stop();
+        channel.reset();
+        teardownPromise->set_value();
+    });
+    if (teardownFuture.wait_for(std::chrono::seconds(3)) == std::future_status::timeout) {
+        teardown_exp::StacksAndExit("channel teardown timed out after 3 s");
+    }
+    teardownThread.join();
+}
+
+// ReproAsgFullMessageChannelDeadlockOnTeardown, with its number and its sleep from the environment.
+TEST_F(RenderThreadDeadlockTest, ExpMalformedAsg) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
+    }
+    AddressSpaceGraphicsContext::setConsumer(ConsumerInterface{
+        .create = [](const AsgConsumerCreateInfo& info, Stream* loadStream) -> ConsumerHandle {
+            auto* thread = new RenderThread(info, loadStream);
+            thread->start();
+            return static_cast<void*>(thread);
+        },
+        .destroy = [](void* consumer) {
+            auto* thread = static_cast<RenderThread*>(consumer);
+            thread->waitForFinished();
+            {
+                gfxstream::base::AutoLock driverLock(*graphicsDriverLock());
+                thread->sendExitSignal();
+                thread->wait();
+            }
+            delete thread;
+        },
+        .preSave = [](void*) {},
+        .globalPreSave = []() {},
+        .save = [](void*, Stream*) {},
+        .globalPostSave = []() {},
+        .postSave = [](void*) {},
+        .postLoad = [](void*) {},
+        .globalPreLoad = []() {},
+        .reloadRingConfig = [](void*) {},
+    });
+    const uint32_t contextId = 12346;
+    fb->createGraphicsProcessResources(contextId);
+    auto asgMemory =
+        std::make_shared<std::vector<uint8_t>>(kAsgConsumerRingStorageSize + kAsgWriteBufferSize, 0);
+    AddressSpaceCreateInfo createInfo = {
+        .handle = 1,
+        .type = ADDRESS_SPACE_CONTEXT_TYPE_VIRTIO_GPU_GRAPHICS,
+        .createRenderThread = true,
+        .externalAddr = asgMemory->data(),
+        .externalAddrSize = static_cast<uint64_t>(asgMemory->size()),
+        .virtioGpuContextId = contextId,
+        .virtioGpuCapsetId = 0,
+        .contextName = "test-asg",
+        .contextNameSize = 8,
+    };
+    auto asg = std::make_unique<AddressSpaceGraphicsContext>(createInfo);
+    char* ringStorage = reinterpret_cast<char*>(asgMemory->data());
+    char* writeBuffer = ringStorage + kAsgConsumerRingStorageSize;
+    auto* toHostRing = reinterpret_cast<struct ring_buffer*>(
+        ringStorage + offsetof(struct asg_ring_storage, to_host));
+    uint32_t flags = 0;
+    uint32_t opcode = 200000000;  // OP_vkCreateInstance
+    uint32_t packetLen = 12;
+    uint32_t seqno = teardown_exp::EnvU32("EXP_SEQNO", 2);
+    const uint32_t sleepMs = teardown_exp::EnvU32("EXP_SLEEP_MS", 80);
+    std::fprintf(stderr, "EXP asg malformed seqno=%u sleep=%u ms\n", seqno, sleepMs);
+    std::memcpy(writeBuffer, &flags, sizeof(flags));
+    std::memcpy(writeBuffer + 4, &opcode, sizeof(opcode));
+    std::memcpy(writeBuffer + 8, &packetLen, sizeof(packetLen));
+    std::memcpy(writeBuffer + 12, &seqno, sizeof(seqno));
+    asg_type1_xfer xfer = {.offset = 0, .size = 16};
+    ASSERT_EQ(1, ring_buffer_write(toHostRing, &xfer, sizeof(xfer), 1));
+    AddressSpaceDevicePingInfo pingInfo = {.metadata = ASG_NOTIFY_AVAILABLE};
+    asg->perform(&pingInfo);
+    std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+    for (int i = 0; i < 6; ++i) {
+        asg->perform(&pingInfo);
+    }
+    auto teardownPromise = std::make_shared<std::promise<void>>();
+    std::future<void> teardownFuture = teardownPromise->get_future();
+    std::thread teardownThread([fb, asg = std::move(asg), asgMemory, teardownPromise]() mutable {
+        fb->signalGuestProcessDead(contextId);
+        asg.reset();
+        fb->waitForAllPendingCleanups();
+        AddressSpaceGraphicsContext::clear();
+        teardownPromise->set_value();
+    });
+    if (teardownFuture.wait_for(std::chrono::seconds(3)) == std::future_status::timeout) {
+        teardown_exp::StacksAndExit("ASG teardown timed out after 3 s");
+    }
+    teardownThread.join();
+}
+
+// A guest's own teardown: a complete, valid command waits for number 1, which never comes, and the
+// virtio-gpu context is destroyed after `delay` ms: while it waits (under 50 ms), as it starts to run
+// early (about 50 ms), or after.
+TEST_F(RenderThreadDeadlockTest, ExpValidCommandWhenVirtioGpuContextDies) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
+    }
+    auto renderer = std::make_shared<RendererImpl>();
+    seqno_drain_test::InstallRendererConsumer(renderer);
+    auto ops = GetAsgOperations();
+    const uint32_t delays[] = {0, 10, 30, 45, 48, 49, 50, 51, 52, 55, 60, 80, 150};
+    for (uint32_t i = 0; i < sizeof(delays) / sizeof(delays[0]); ++i) {
+        const uint32_t ctxId = 12500 + i;
+        const uint32_t resourceId = 100 + i;
+        const uint32_t delay = delays[i] + (delays[i] ? teardown_exp::Jitter() : 0);
+        SCOPED_TRACE(::testing::Message() << "delay " << delay << " ms");
+        FeatureSet blobFeatures = {};
+        struct stream_renderer_create_blob blobArgs = {
+            .blob_mem = STREAM_BLOB_MEM_HOST3D,
+            .blob_flags = STREAM_BLOB_FLAG_USE_MAPPABLE,
+            .blob_id = 0,
+            .size = kAsgConsumerRingStorageSize + kAsgWriteBufferSize,
+        };
+        auto resourceOpt = VirtioGpuResource::Create(blobFeatures, /*pageSize=*/4096, ctxId,
+                                                     resourceId, /*createArgs=*/nullptr, &blobArgs,
+                                                     /*handle=*/nullptr);
+        ASSERT_TRUE(resourceOpt.has_value());
+        auto contextOpt = VirtioGpuContext::Create(renderer, ctxId, "exp-ctx", /*capsetId=*/0);
+        ASSERT_TRUE(contextOpt.has_value());
+        ASSERT_EQ(0, contextOpt->CreateAddressSpaceGraphicsInstance(ops, *resourceOpt));
+        const auto asgIt = contextOpt->AsgInstances().find(resourceId);
+        ASSERT_NE(asgIt, contextOpt->AsgInstances().end());
+        const uint32_t asgHandle = asgIt->second;
+        void* mappedAddr = nullptr;
+        uint64_t mappedSize = 0;
+        ASSERT_EQ(0, resourceOpt->Map(&mappedAddr, &mappedSize));
+        asg_context guestCtx = seqno_drain_test::AttachAsgView(static_cast<char*>(mappedAddr));
+        uint32_t writeOffset = 0;
+        auto notify = [ops, asgHandle]() {
+            AddressSpaceDevicePingInfo ping = {.metadata = ASG_NOTIFY_AVAILABLE};
+            ops.ping_at_hva(asgHandle, &ping);
+        };
+        ASSERT_TRUE(seqno_drain_test::PerformAsgHandshake(notify, guestCtx, writeOffset));
+        const auto packet = (i % 2) ? seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(2)
+                                    : seqno_drain_test::BuildVkTraceAsyncPacket(2, 900 + i);
+        seqno_drain_test::SendAsgBytes(notify, guestCtx, writeOffset, packet.data(),
+                                       static_cast<uint32_t>(packet.size()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        std::fprintf(stderr, "EXP virtio-gpu destroy after %u ms, %s\n", delay,
+                     (i % 2) ? "vkEnumerateInstanceVersion" : "vkTraceAsyncGOOGLE");
+        auto done = std::make_shared<std::promise<void>>();
+        std::future<void> doneFuture = done->get_future();
+        std::thread destroyer([&contextOpt, ops, done]() {
+            EXPECT_EQ(0, contextOpt->Destroy(ops));
+            done->set_value();
+        });
+        if (doneFuture.wait_for(std::chrono::seconds(3)) == std::future_status::timeout) {
+            teardown_exp::StacksAndExit("VirtioGpuContext::Destroy timed out after 3 s");
+        }
+        destroyer.join();
+    }
+    GetAsgOperations().clear();
+    AddressSpaceGraphicsContext::clear();
+    AddressSpaceGraphicsContext::setConsumer({});
+    fb->waitForAllPendingCleanups(std::chrono::seconds(2));
+}
+
+// The same through a render channel: the process is marked dead, then the channel stops.
+TEST_F(RenderThreadDeadlockTest, ExpValidCommandWhenChannelProcessDies) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
+    }
+    const uint32_t delays[] = {0, 10, 30, 45, 48, 49, 50, 51, 52, 55, 60, 80, 150};
+    for (uint32_t i = 0; i < sizeof(delays) / sizeof(delays[0]); ++i) {
+        const uint32_t contextId = 12600 + i;
+        const uint32_t delay = delays[i] + (delays[i] ? teardown_exp::Jitter() : 0);
+        SCOPED_TRACE(::testing::Message() << "delay " << delay << " ms");
+        fb->createGraphicsProcessResources(contextId);
+        auto channel = std::make_unique<RenderChannelImpl>(nullptr, contextId);
+        ASSERT_NE(nullptr, channel->renderThread());
+        const auto packet = (i % 2) ? seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(2)
+                                    : seqno_drain_test::BuildVkTraceAsyncPacket(2, 950 + i);
+        RenderChannel::Buffer buffer;
+        buffer.resize(4 + packet.size());
+        std::memset(buffer.data(), 0, 4);
+        std::memcpy(buffer.data() + 4, packet.data(), packet.size());
+        channel->tryWrite(std::move(buffer));
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        std::fprintf(stderr, "EXP channel process dies after %u ms, %s\n", delay,
+                     (i % 2) ? "vkEnumerateInstanceVersion" : "vkTraceAsyncGOOGLE");
+        auto done = std::make_shared<std::promise<void>>();
+        std::future<void> doneFuture = done->get_future();
+        std::thread teardown([fb, contextId, channel = std::move(channel), done]() mutable {
+            fb->signalGuestProcessDead(contextId);
+            fb->waitForAllPendingCleanups();
+            channel->stop();
+            channel.reset();
+            done->set_value();
+        });
+        if (doneFuture.wait_for(std::chrono::seconds(3)) == std::future_status::timeout) {
+            teardown_exp::StacksAndExit("channel teardown timed out after 3 s");
+        }
+        teardown.join();
+    }
+}
+// ---- End of the throwaway experiments.
 
 TEST_F(FrameBufferTest, CleanupProcGLObjects) {
     if (!mFb->hasEmulationGl()) {
