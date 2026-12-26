@@ -51,6 +51,7 @@
 #include "gfxstream/host/mem_stream.h"
 #include "gfxstream/host/GfxApiLogger.h"
 #include "gfxstream/host/address_space_operations.h"
+#include "gfxstream/host/astc_cpu_decompressor.h"
 #include "gfxstream/host/external_object_manager.h"
 #include "gfxstream/host/features.h"
 #include "gfxstream/host/gfxstream_format.h"
