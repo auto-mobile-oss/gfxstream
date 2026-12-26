@@ -3823,26 +3823,40 @@ TEST_F(FrameBufferTest, SnapshotKeepsCommandsThatRanEarly) {
     mFb->createGraphicsProcessResources(kPuid);
     mFb->getProcessResources(kPuid)->getSequenceNumberPtr()->store(7);
 
-    auto find = [this](const MemStream& part) {
-        const auto& all = mSnapshotStream->buffer();
+    // Each load gets textures that no other load used. A load replaces the callbacks of the
+    // previous load on the same texture loader while it holds the EGL display's lock, and
+    // destroying them waits for that load's background texture loader, which may still be
+    // waiting for the same lock to bind its context.
+    struct Saved {
+        std::unique_ptr<MemStream> stream = std::make_unique<MemStream>();
+        std::shared_ptr<InMemoryTextureSaverLoader> textures =
+            std::make_shared<InMemoryTextureSaverLoader>();
+    };
+    auto save = [this] {
+        Saved saved;
+        mFb->onSave(saved.stream.get(), saved.textures);
+        return saved;
+    };
+    auto find = [](const Saved& saved, const MemStream& part) {
+        const auto& all = saved.stream->buffer();
         const auto& bytes = part.buffer();
         const auto it = std::search(all.begin(), all.end(), bytes.begin(), bytes.end());
         return it == all.end() ? std::string::npos : static_cast<size_t>(it - all.begin());
     };
-    auto load = [this](const MemStream& snapshot) {
+    auto load = [this](const MemStream::Buffer& bytes, const Saved& saved) {
         mFb->bindContext(0, 0, 0);
-        MemStream stream{MemStream::Buffer(snapshot.buffer())};
-        return mFb->onLoad(&stream, mSnapshotTextureSaverLoader);
+        MemStream stream{MemStream::Buffer(bytes)};
+        return mFb->onLoad(&stream, saved.textures);
     };
 
     // The old format: how many processes, and the id and the count of each.
-    saveSnapshot();
+    const Saved old = save();
     MemStream oldPart;
     oldPart.putBe64(1);
     oldPart.putBe64(kPuid);
     oldPart.putBe32(7);
-    ASSERT_NE(std::string::npos, find(oldPart));
-    ASSERT_TRUE(load(*mSnapshotStream));
+    ASSERT_NE(std::string::npos, find(old, oldPart));
+    ASSERT_TRUE(load(old.stream->buffer(), old));
     auto resources = mFb->getProcessResources(kPuid);
     ASSERT_NE(nullptr, resources);
     EXPECT_EQ(7u, resources->getSequenceNumberPtr()->load());
@@ -3858,19 +3872,22 @@ TEST_F(FrameBufferTest, SnapshotKeepsCommandsThatRanEarly) {
         ASSERT_TRUE(wait.mayRunEarly(SequenceOrder::kFirstStallUs, &run));
         run.turns()->fetch_add(1);
     }
-    saveSnapshot();
+    // The same state three times, for three loads.
+    const Saved withEarly = save();
+    const Saved refused = save();
+    const Saved afterRefused = save();
     MemStream newPart;
     newPart.putBe64(1 | kHaveEarlyCommands);
     newPart.putBe64(kPuid);
     newPart.putBe32(7);
     newPart.putBe32(1);
     newPart.putBe32(9);
-    const size_t firstAt = find(newPart);
+    const size_t firstAt = find(withEarly, newPart);
     newPart.putBe32(9);
     ASSERT_NE(std::string::npos, firstAt);
-    ASSERT_EQ(firstAt, find(newPart));
+    ASSERT_EQ(firstAt, find(withEarly, newPart));
     resources.reset();
-    ASSERT_TRUE(load(*mSnapshotStream));
+    ASSERT_TRUE(load(withEarly.stream->buffer(), withEarly));
     resources = mFb->getProcessResources(kPuid);
     ASSERT_NE(nullptr, resources);
     EXPECT_EQ(7u, resources->getSequenceNumberPtr()->load());
@@ -3881,10 +3898,11 @@ TEST_F(FrameBufferTest, SnapshotKeepsCommandsThatRanEarly) {
 
     // A file that says command 0 ran early at that count is refused, and a good one loads after it.
     resources.reset();
-    MemStream::Buffer bytes = mSnapshotStream->buffer();
+    ASSERT_EQ(firstAt, find(refused, newPart));
+    MemStream::Buffer bytes = refused.stream->buffer();
     bytes[firstAt + newPart.buffer().size() - 5] = 0;
-    EXPECT_FALSE(load(MemStream(std::move(bytes))));
-    EXPECT_TRUE(load(*mSnapshotStream));
+    EXPECT_FALSE(load(bytes, refused));
+    EXPECT_TRUE(load(afterRefused.stream->buffer(), afterRefused));
 }
 
 TEST_F(FrameBufferTest, SnapshotPreserves64BitGuestPuidAndProcCleanup) {
