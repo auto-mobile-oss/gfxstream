@@ -1654,6 +1654,9 @@ TEST_F(RenderThreadDeadlockTest, ReproDeadlockOnTeardown) {
 
     const uint32_t contextId = 12345;
     fb->createGraphicsProcessResources(contextId);
+    // A stream that can't tell keeps the command below waiting for its turn until teardown.
+    SequenceStream cantTell;
+    cantTell.join(contextId);
 
     auto channel = std::make_unique<RenderChannelImpl>(nullptr, contextId);
     ASSERT_NE(nullptr, channel->renderThread());
@@ -1730,6 +1733,9 @@ TEST_F(RenderThreadDeadlockTest, ReproAsgFullMessageChannelDeadlockOnTeardown) {
 
     const uint32_t contextId = 12346;
     fb->createGraphicsProcessResources(contextId);
+    // A stream that can't tell keeps the command below waiting for its turn until teardown.
+    SequenceStream cantTell;
+    cantTell.join(contextId);
 
     auto asgMemory =
         std::make_shared<std::vector<uint8_t>>(kAsgConsumerRingStorageSize + kAsgWriteBufferSize, 0);
