@@ -1126,8 +1126,10 @@ class VkDecoderGlobalState {
     // A sync fd captures the payload of the fence at the time of the export, and the guest may
     // reset, destroy or recycle the VkFence right after exporting it. acquireSyncFdFence()
     // resolves the boxed fence when the export is processed, and keeps the host fence from being
-    // recycled until the matching waitForSyncFdFence() returns. It does not block and does not
-    // take the global state lock, so it can be called from the VMM thread.
+    // recycled until the matching waitForSyncFdFence() returns. The export may be processed after
+    // the reset or destroy that followed it: it then resolves to the host fence the guest
+    // exported, not to the one the handle names now. It does not block and does not take the
+    // global state lock, so it can be called from the VMM thread.
     struct SyncFdFence {
         VkFence fence = VK_NULL_HANDLE;
         uint64_t id = 0;

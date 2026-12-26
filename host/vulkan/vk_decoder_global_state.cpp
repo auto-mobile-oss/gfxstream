@@ -433,6 +433,7 @@ class VkDecoderGlobalState::Impl {
         {
             std::lock_guard<std::mutex> lock(mSyncFdFencesMutex);
             mSyncFdFencePins.clear();
+            mRetiredSyncFdFences.clear();
         }
         mExportedSemaphoreSyncs.clear();
         mNextFenceGeneration = 0;
@@ -1781,7 +1782,11 @@ class VkDecoderGlobalState::Impl {
                 const auto& device = it->second.device;
                 const auto& deviceInfo = gfxstream::base::find(mDeviceInfo, device);
                 VulkanDispatch* dvk = dispatch_VkDevice(deviceInfo->boxed);
-                dvk->vkResetFences(device, 1, &unboxedFence);
+                // Submissions are not replayed, so nothing is pending on the fence, even if it was
+                // in flight when the snapshot was saved.
+                if (dvk->vkResetFences(device, 1, &unboxedFence) == VK_SUCCESS) {
+                    it->second.setState(FenceInfo::State::kNotWaitable);
+                }
             }
 #ifdef CONFIG_AEMU
             if (!mInstanceInfo.empty()) {
@@ -6659,6 +6664,7 @@ class VkDecoderGlobalState::Impl {
                 fenceInfo.vk = vk;
                 registerSyncFdFence(reused);
                 fenceInfo.boxed = new_boxed_non_dispatchable_VkFence(reused);
+                forgetRetiredSyncFdFences(fenceInfo.boxed);
                 *pFence = fenceInfo.boxed.value();
                 fenceInfo.external = true;
                 fenceInfo.generation = ++mNextFenceGeneration;
@@ -6694,6 +6700,7 @@ class VkDecoderGlobalState::Impl {
                 registerSyncFdFence(*pFence);
             }
             fenceInfo.boxed = new_boxed_non_dispatchable_VkFence(*pFence);
+            forgetRetiredSyncFdFences(fenceInfo.boxed);
             *pFence = fenceInfo.boxed.value();
             fenceInfo.external = exportSyncFd;
             fenceInfo.generation = ++mNextFenceGeneration;
@@ -6725,6 +6732,9 @@ class VkDecoderGlobalState::Impl {
             if (!fenceInfo) {
                 GFXSTREAM_ERROR("%s: Invalid fence %p", fence);
                 return VK_SUCCESS;
+            }
+            if (fenceInfo->external) {
+                noteSyncFdFenceQueried(fence);
             }
             if (auto* devInfo = gfxstream::base::find(mDeviceInfo, device)) {
                 waitState = devInfo->asyncWaitState;
@@ -6974,9 +6984,11 @@ class VkDecoderGlobalState::Impl {
             }
 
             fenceInfoIt->second.boxed = {};
+            const bool earlierUseQueried =
+                retireSyncFdFence(device, vk, boxed_fence, fence, fenceInfoIt->second);
             // Registered before the boxed handle points at it, so that a concurrent
             // acquireSyncFdFence() resolves to either the old or the new fence.
-            registerSyncFdFence(replacement);
+            registerSyncFdFence(replacement, earlierUseQueried);
             set_boxed_non_dispatchable_VkFence(boxed_fence, replacement);
 
             auto& replacementInfo = mFenceInfo[replacement];
@@ -7666,6 +7678,7 @@ class VkDecoderGlobalState::Impl {
                 // OP_vkDestroyFence deletes the boxed handle after releasing mMutex; detach it
                 // before pooling so no live boxed handle still resolves to a recyclable fence.
                 if (boxed) {
+                    retireSyncFdFence(device, deviceDispatch, boxed, fence, fenceInfo);
                     set_boxed_non_dispatchable_VkFence(boxed, VK_NULL_HANDLE);
                 }
                 if (fenceInfo.pendingExportWaits > 0) {
@@ -16673,9 +16686,81 @@ class VkDecoderGlobalState::Impl {
     }
 
     // Called with mMutex held whenever an exportable host fence is bound to a boxed handle.
-    void registerSyncFdFence(VkFence fence) {
+    // `earlierUseQueried` is what retireSyncFdFence() returned for the handle's previous fence.
+    void registerSyncFdFence(VkFence fence, bool earlierUseQueried = false) {
         std::lock_guard<std::mutex> lock(mSyncFdFencesMutex);
-        mSyncFdFencePins[fence] = SyncFdFencePin{.id = mNextSyncFdFencePinId++};
+        // A host fence is only bound again after it has signaled: nobody has to wait for its
+        // earlier use anymore.
+        forgetRetiredSyncFdFenceLocked(fence);
+        mSyncFdFencePins[fence] = SyncFdFencePin{
+            .id = mNextSyncFdFencePinId++,
+            .earlierUseQueried = earlierUseQueried,
+        };
+    }
+
+    // The guest asked for the status of an exportable fence, as it does before each export.
+    void noteSyncFdFenceQueried(VkFence fence) {
+        std::lock_guard<std::mutex> lock(mSyncFdFencesMutex);
+        auto it = mSyncFdFencePins.find(fence);
+        if (it != mSyncFdFencePins.end()) {
+            it->second.queried = true;
+        }
+    }
+
+    // Called with mMutex held before `boxed` stops naming `fence`, because the guest reset or
+    // destroyed it. If the fence is still pending, remembers it for an export that was sent
+    // before that but is processed after it.
+    //
+    // Returns whether the guest can have exported this or an earlier use of the handle.
+    bool retireSyncFdFence(VkDevice device, VulkanDispatch* vk, Boxed<VkFence> boxed, VkFence fence,
+                           const FenceInfo& fenceInfo) {
+        // Not under mSyncFdFencesMutex, which the VMM thread takes.
+        const bool pending =
+            !fenceInfo.isNotWaitable() && vk->vkGetFenceStatus(device, fence) == VK_NOT_READY;
+
+        std::lock_guard<std::mutex> lock(mSyncFdFencesMutex);
+        auto it = mSyncFdFencePins.find(fence);
+        if (it == mSyncFdFencePins.end()) {
+            return false;
+        }
+        SyncFdFencePin& pin = it->second;
+        if (pending && !pin.closing && !pin.retiredFrom) {
+            pin.retiredFrom = boxed;
+            mRetiredSyncFdFences[boxed].push_back(fence);
+        }
+        return pin.queried || pin.earlierUseQueried;
+    }
+
+    void forgetRetiredSyncFdFenceLocked(VkFence fence) REQUIRES(mSyncFdFencesMutex) {
+        auto* pin = gfxstream::base::find(mSyncFdFencePins, fence);
+        if (!pin || !pin->retiredFrom) {
+            return;
+        }
+        auto it = mRetiredSyncFdFences.find(pin->retiredFrom);
+        if (it != mRetiredSyncFdFences.end()) {
+            auto& fences = it->second;
+            fences.erase(std::remove(fences.begin(), fences.end(), fence), fences.end());
+            if (fences.empty()) {
+                mRetiredSyncFdFences.erase(it);
+            }
+        }
+        pin->retiredFrom = {};
+    }
+
+    // Boxed handle values are used again after a while: a new fence has no earlier uses.
+    void forgetRetiredSyncFdFences(Boxed<VkFence> boxed) {
+        std::lock_guard<std::mutex> lock(mSyncFdFencesMutex);
+        auto it = mRetiredSyncFdFences.find(boxed);
+        if (it == mRetiredSyncFdFences.end()) {
+            return;
+        }
+        for (VkFence fence : it->second) {
+            auto pinIt = mSyncFdFencePins.find(fence);
+            if (pinIt != mSyncFdFencePins.end()) {
+                pinIt->second.retiredFrom = {};
+            }
+        }
+        mRetiredSyncFdFences.erase(it);
     }
 
     void cancelSyncFdFences(VkDevice device, std::unordered_map<VkFence, FenceInfo>& fenceInfos) {
@@ -16686,6 +16771,7 @@ class VkDecoderGlobalState::Impl {
                 auto it = mSyncFdFencePins.find(fence);
                 if (it != mSyncFdFencePins.end()) {
                     it->second.closing = true;
+                    forgetRetiredSyncFdFenceLocked(fence);
                 }
             }
         }
@@ -16744,19 +16830,49 @@ class VkDecoderGlobalState::Impl {
         }
 
         std::lock_guard<std::mutex> lock(mSyncFdFencesMutex);
-        // Fails if the guest has already destroyed the fence: exports are sent through a
-        // different channel than the Vulkan commands, and can be processed after them.
-        VkFence fence = try_unbox_VkFence(boxed_fence);
+        const VkFence fence = findExportedSyncFdFenceLocked(boxed_fence);
         if (fence == VK_NULL_HANDLE) {
             return {};
         }
-        // Exportable semaphores are sent through the same path, and are not waited on.
         auto it = mSyncFdFencePins.find(fence);
         if (it == mSyncFdFencePins.end() || it->second.closing) {
             return {};
         }
+        it->second.exported = true;
         ++it->second.pendingWaits;
         return {.fence = fence, .id = it->second.id};
+    }
+
+    // Which host fence an export of `boxed` means. Exports are sent through a different channel
+    // than the Vulkan commands: they are processed in their own order, but the guest may already
+    // have reset or destroyed the fence, or reset and submitted it again.
+    //
+    // When it is unclear, a later use is chosen over an earlier one: the sync fd may then signal
+    // later than needed, but not before the work it stands for is done.
+    VkFence findExportedSyncFdFenceLocked(Boxed<VkFence> boxed) REQUIRES(mSyncFdFencesMutex) {
+        // Only an exported fence may be reset or destroyed while it is pending, so the oldest
+        // of those without an export is the one meant.
+        const std::vector<VkFence>* retired = gfxstream::base::find(mRetiredSyncFdFences, boxed);
+        if (retired) {
+            for (VkFence fence : *retired) {
+                const auto* pin = gfxstream::base::find(mSyncFdFencePins, fence);
+                if (pin && !pin->exported) {
+                    return fence;
+                }
+            }
+        }
+
+        // Exportable semaphores are sent through the same path, and are not waited on.
+        const VkFence fence = try_unbox_VkFence(boxed);
+        const auto* pin = gfxstream::base::find(mSyncFdFencePins, fence);
+        // The guest asks for a fence's status before it exports it. If it only asked before the
+        // last reset, the export is for an earlier use.
+        if (pin && (pin->queried || !pin->earlierUseQueried)) {
+            return fence;
+        }
+
+        // An earlier use. It has signaled unless it is still in the list.
+        return retired ? retired->back() : VK_NULL_HANDLE;
     }
 
     VkResult waitForSyncFdFenceWithWaitState(
@@ -18735,11 +18851,25 @@ class VkDecoderGlobalState::Impl {
         // teardown drains these before destroying the fences and VkDevice.
         uint32_t activeWaits = 0;
         bool closing = false;
+        // The guest asked for the fence's status since it was bound.
+        bool queried = false;
+        // The guest did that for a fence the same boxed handle named before.
+        bool earlierUseQueried = false;
+        // An export was resolved to this fence.
+        bool exported = false;
+        // The boxed handle in mRetiredSyncFdFences that has this fence, if any.
+        Boxed<VkFence> retiredFrom;
     };
     std::mutex mSyncFdFencesMutex;
     std::condition_variable mSyncFdFencesCv;
     std::unordered_map<VkFence, SyncFdFencePin> mSyncFdFencePins GUARDED_BY(mSyncFdFencesMutex);
     uint64_t mNextSyncFdFencePinId GUARDED_BY(mSyncFdFencesMutex) = 1;
+    // Host fences the guest reset or destroyed while they were pending, oldest first, keyed by
+    // the boxed handle that named them. Each is in the device's ExternalFencePool (or about to
+    // be), and leaves this list when the pool hands it out again or the device is destroyed. So
+    // the list holds no fence longer than the pool does.
+    std::unordered_map<Boxed<VkFence>, std::vector<VkFence>> mRetiredSyncFdFences
+        GUARDED_BY(mSyncFdFencesMutex);
 
 #ifdef _WIN32
     int mSemaphoreId = 1;
