@@ -3419,10 +3419,12 @@ TEST_F(FrameBufferTest, CleanupProcGLObjects) {
     EXPECT_FALSE(mFb->getEmulationGl()->hasContextsOrWindowSurfaces());
 }
 
-// A snapshot has the commands that ran early only if there are any. Without them its format is the
-// one it had before they were kept.
 TEST_F(RenderThreadDeadlockTest, ThreadContextDestroyEndsUnfinishedLargeTransferPromptly) {
     destroyContextInsideLargeTransfer(12381, /*ringDetached=*/false, /*processCtxId=*/12382);
+}
+
+TEST_F(RenderThreadDeadlockTest, DetachedRingOfAThreadEndsUnfinishedLargeTransferPromptly) {
+    destroyContextInsideLargeTransfer(12383, /*ringDetached=*/true, /*processCtxId=*/12384);
 }
 
 namespace seqno_drain_test {
@@ -3460,10 +3462,17 @@ class ThreadContext {
 
     bool ok() const { return mOk; }
 
-    void destroy() {
+    // With `ringDetached`, the guest's kernel detaches the ring's blob before.
+    void destroy(bool ringDetached = false) {
         if (!mContext) return;
+        std::optional<uint32_t> detachedRing;
+        if (ringDetached) {
+            detachedRing = mContext->TakeAddressSpaceGraphicsHandle(kResourceId);
+            EXPECT_TRUE(detachedRing.has_value());
+        }
         EXPECT_EQ(0, mContext->Destroy(mOps));
         mContext.reset();
+        if (detachedRing) mOps.destroy_handle(*detachedRing);
     }
 
     void send(const std::vector<uint8_t>& bytes) {
@@ -3551,6 +3560,26 @@ class ThreadContextsTest : public RenderThreadDeadlockTest {
         mThread->send(seqno_drain_test::BuildRcSetPuidPacket(puid));
     }
 
+    // A thread that ends has sent commands that the process's later ones wait for.
+    void endThreadThatHasSentACommand(bool ringDetached) {
+        SequenceStream cantTell;
+        cantTell.join(kProcess);
+        ASSERT_NO_FATAL_FAILURE(openThread());
+        mThread->send(seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/702));
+        ASSERT_TRUE(mThread->drained());
+        std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+
+        auto destroyed = std::async(std::launch::async,
+                                    [this, ringDetached] { mThread->destroy(ringDetached); });
+        EXPECT_EQ(std::future_status::timeout, destroyed.wait_for(seqno_drain_test::kSettleDelay));
+        EXPECT_TRUE(mProcess->runs(1));
+        EXPECT_EQ(std::future_status::ready, destroyed.wait_for(std::chrono::seconds(2)));
+        EXPECT_TRUE(mProcess->runs(3));
+        destroyed.wait();
+        EXPECT_FALSE(mProcessResources->isGuestProcessDead());
+        EXPECT_FALSE(mProcessResources->getSequenceOrder()->hasEarly());
+    }
+
     uint32_t processCount() { return mProcessResources->getSequenceNumberPtr()->load(); }
     uint32_t threadCount() {
         return mFb->getProcessResources(kThread)->getSequenceNumberPtr()->load();
@@ -3619,22 +3648,12 @@ TEST_F(ThreadContextsTest, ProcessLivesOnWithoutAThread) {
     EXPECT_TRUE(mProcess->runs(4));
 }
 
-// A thread that ends has sent commands that the process's later ones wait for.
 TEST_F(ThreadContextsTest, ThreadThatEndsRunsWhatItSent) {
-    SequenceStream cantTell;
-    cantTell.join(kProcess);
-    ASSERT_NO_FATAL_FAILURE(openThread());
-    mThread->send(seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/702));
-    ASSERT_TRUE(mThread->drained());
-    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+    endThreadThatHasSentACommand(/*ringDetached=*/false);
+}
 
-    auto destroyed = std::async(std::launch::async, [this] { mThread->destroy(); });
-    EXPECT_EQ(std::future_status::timeout, destroyed.wait_for(seqno_drain_test::kSettleDelay));
-    EXPECT_TRUE(mProcess->runs(1));
-    EXPECT_EQ(std::future_status::ready, destroyed.wait_for(std::chrono::seconds(2)));
-    EXPECT_TRUE(mProcess->runs(3));
-    destroyed.wait();
-    EXPECT_FALSE(mProcessResources->getSequenceOrder()->hasEarly());
+TEST_F(ThreadContextsTest, ThreadWhoseRingIsDetachedRunsWhatItSent) {
+    endThreadThatHasSentACommand(/*ringDetached=*/true);
 }
 
 // If the command's turn never comes the thread is stopped in the end, and the process goes on.
@@ -3649,6 +3668,57 @@ TEST_F(ThreadContextsTest, ProcessGoesOnWithoutACommandOfAStoppedThread) {
     EXPECT_FALSE(mProcessResources->isGuestProcessDead());
     EXPECT_TRUE(mProcess->runs(1));
     EXPECT_TRUE(mProcess->runs(3));
+}
+
+// Packets of other kinds between the commands don't hide the later ones.
+TEST_F(ThreadContextsTest, StoppedThreadGivesUpCommandsAmongOtherPackets) {
+    SequenceStream cantTell;
+    cantTell.join(kProcess);
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    std::vector<uint8_t> packets =
+        seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/812);
+    const auto append = [&packets](const std::vector<uint8_t>& packet) {
+        packets.insert(packets.end(), packet.begin(), packet.end());
+    };
+    append(seqno_drain_test::BuildRcSetPuidPacket(kProcess));
+    append(seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/4, /*traceId=*/814));
+    mThread->send(packets);
+    ASSERT_TRUE(mThread->drained());
+    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+    mThread->destroy();
+    // As `cantTell` is still there, none of these can run early.
+    EXPECT_TRUE(mProcess->runs(1));
+    EXPECT_TRUE(mProcess->runs(3));
+    EXPECT_TRUE(mProcess->runs(5));
+}
+
+// The number of a dead process goes to a new one while a thread's context of the old one is open.
+TEST_F(ThreadContextsTest, NewProcessWithTheNumberOfADeadOne) {
+    SequenceStream cantTell;
+    cantTell.join(kProcess);
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    mThread->send(seqno_drain_test::BuildVkTraceAsyncPacket(/*seqno=*/2, /*traceId=*/912));
+    ASSERT_TRUE(mThread->drained());
+    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+    // The thread ends with a command that it didn't run.
+    mProcess->destroy();
+    EXPECT_TRUE(mFb->waitForAllPendingCleanups(std::chrono::seconds(2)));
+    cantTell.leave();
+
+    const auto old = mProcessResources;
+    mProcess.emplace(mRenderer, kProcess);
+    ASSERT_TRUE(mProcess->ok());
+    mProcessResources = mFb->getProcessResources(kProcess);
+    ASSERT_NE(nullptr, mProcessResources);
+    ASSERT_NE(old, mProcessResources);
+    // The old thread doesn't count: command 2 runs though 1 hasn't come.
+    EXPECT_TRUE(mProcess->runs(2));
+    EXPECT_TRUE(mProcess->runs(1));
+    EXPECT_TRUE(mProcess->runs(3));
+
+    mThread->destroy();
+    EXPECT_FALSE(mProcessResources->isGuestProcessDead());
+    EXPECT_TRUE(mProcess->runs(4));
 }
 
 TEST_F(ThreadContextsTest, DeadProcessEndsItsThreads) {
@@ -3744,6 +3814,8 @@ TEST_F(ThreadContextsTest, ObjectsLiveAsLongAsTheProcess) {
     EXPECT_TRUE(freed.load());
 }
 
+// A snapshot has the commands that ran early only if there are any. Without them its format is the
+// one it had before they were kept.
 TEST_F(FrameBufferTest, SnapshotKeepsCommandsThatRanEarly) {
     constexpr uint64_t kPuid = 0x1122334455667788ull;
     constexpr uint64_t kHaveEarlyCommands = 1ull << 63;
