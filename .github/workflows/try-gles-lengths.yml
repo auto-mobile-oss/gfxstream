@@ -1,0 +1,33 @@
+name: GLES decoder lengths, host tests
+on:
+  push:
+    branches: ['try/gles-lengths-*']
+permissions:
+  contents: read
+jobs:
+  lavapipe:
+    uses: ./.github/workflows/presubmit_bazel.yml
+    with:
+      runner: ubuntu-22.04
+      cache-config: lavapipe
+      run-build: false
+      additional-bazel-args: --graphics_drivers=gles_angle_vulkan_lavapipe
+      additional-bazel-test-args: --keep_going --test_filter=-RenderThreadDeadlockTest.ReproDeadlockOnTeardown --test_output=all
+      test-targets: host:gfxstream_framebuffer_tests
+  swiftshader:
+    uses: ./.github/workflows/presubmit_bazel.yml
+    with:
+      runner: ubuntu-22.04
+      cache-config: swiftshader
+      run-build: false
+      additional-bazel-args: --graphics_drivers=gles_angle_vulkan_swiftshader
+      additional-bazel-test-args: --keep_going --test_filter=-RenderThreadDeadlockTest.ReproDeadlockOnTeardown --test_output=all
+      test-targets: host:gfxstream_framebuffer_tests
+  generated:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: bash scripts/generate-apigen-sources.sh
+      - run: git diff --exit-code --stat -- host/gl/gles1_dec host/gl/gles2_dec
