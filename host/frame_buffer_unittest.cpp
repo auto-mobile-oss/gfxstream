@@ -66,6 +66,7 @@
 #include "host/gl/emulated_egl_fence_sync.h"
 #include "host/gl/emulation_gl.h"
 #include "host/gl/gles_version_detector.h"
+#include "host/gl/readback_worker_gl.h"
 #include "host/gl/yuv_converter.h"
 #include "host/vulkan/trivial_stream.h"
 #include "goldfish_vk_marshaling.h"
@@ -10033,15 +10034,43 @@ TEST_F(FrameBufferTest, ReadColorBufferChecksItsSizeInFullWidth) {
     EXPECT_FALSE(read(0, 0, kHugeSide, kHugeSide, image.size()));
     EXPECT_FALSE(read(0, 0, -1, -1, image.size()));
     EXPECT_FALSE(read(0, 0, kSide, kSide, image.size() - 1));
-    // Not inside the color buffer.
-    EXPECT_FALSE(read(0, 0, kSide + 1, kSide, out.size()));
-    EXPECT_FALSE(read(1, 0, kSide, kSide, out.size()));
-    EXPECT_FALSE(read(0, -1, kSide, kSide, out.size()));
     EXPECT_TRUE(std::all_of(out.begin(), out.end(), [](uint8_t b) { return b == 0xAB; }));
 
     EXPECT_TRUE(read(0, 0, kSide, kSide, image.size()));
     EXPECT_TRUE(std::equal(image.begin(), image.end(), out.begin()));
     EXPECT_TRUE(read(4, 4, 8, 8, 8 * 8 * 4));
+
+    mFb->closeColorBuffer(cb);
+}
+
+TEST_F(FrameBufferTest, ReadColorBufferClipsWhatIsOutside) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    constexpr int kSide = 16;
+    constexpr size_t kBytes = kSide * kSide * 4;
+    const HandleType cb = mFb->createColorBuffer(kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+    std::vector<uint8_t> image(kBytes, 0x11);
+    ASSERT_TRUE(mFb->updateColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
+                                       image.data(), image.size()));
+
+    std::vector<uint8_t> out(kBytes, 0xAB);
+    EXPECT_TRUE(mFb->readColorBuffer(cb, 1, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
+                                     out.data(), out.size()));
+    for (int row = 0; row < kSide; ++row) {
+        const auto begin = out.begin() + row * kSide * 4;
+        EXPECT_TRUE(std::all_of(begin, begin + (kSide - 1) * 4,
+                                [](uint8_t b) { return b == 0x11; }))
+            << row;
+    }
+
+    // The room is for the whole rectangle, not only for what is inside.
+    std::fill(out.begin(), out.end(), 0xAB);
+    EXPECT_FALSE(mFb->readColorBuffer(cb, 1, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
+                                      out.data(), out.size() - 1));
+    EXPECT_EQ(std::vector<uint8_t>(kBytes, 0xAB), out);
 
     mFb->closeColorBuffer(cb);
 }
@@ -10104,8 +10133,6 @@ TEST_F(FrameBufferTest, YuvSizesHaveFullWidth) {
                                        kSide * kSide * 3 / 2));
     EXPECT_FALSE(mFb->updateColorBuffer(cb, 0, 0, 8, 8, GfxstreamFormat::NV12, image.data(),
                                         8 * 8 * 3 / 2 - 1));
-    EXPECT_FALSE(mFb->updateColorBuffer(cb, 0, 0, 32, 32, GfxstreamFormat::NV12, image.data(),
-                                        image.size() - 1));
 
     std::vector<uint8_t> out(kSide * kSide * 3 / 2, 0);
     EXPECT_FALSE(mFb->readColorBufferYUV(cb, 0, 0, kSide, kSide, out.data(),
@@ -10115,6 +10142,69 @@ TEST_F(FrameBufferTest, YuvSizesHaveFullWidth) {
     EXPECT_EQ(std::vector<uint8_t>(out.size(), 0x11), out);
 
     mFb->closeColorBuffer(cb);
+}
+
+// NV12 of one brightness, without color.
+std::vector<uint8_t> GrayNv12(int width, int height, uint8_t luma) {
+    std::vector<uint8_t> frame(width * height * 3 / 2, 0x80);
+    std::fill(frame.begin(), frame.begin() + width * height, luma);
+    return frame;
+}
+
+// A decoder's frame may have more rows than the color buffer: 1088 for 1080.
+TEST_F(FrameBufferTest, YuvFrameLargerThanTheColorBufferIsClipped) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    constexpr int kSide = 16;
+    constexpr int kFrameHeight = 24;
+    const HandleType cb = mFb->createColorBuffer(kSide, kSide, GfxstreamFormat::NV12);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+    auto red = [&] {
+        std::vector<uint8_t> out(kSide * kSide * 4, 0x55);
+        EXPECT_TRUE(mFb->readColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::R8G8B8A8_UNORM,
+                                         out.data(), out.size()));
+        return out[(kSide / 2 * kSide + kSide / 2) * 4];
+    };
+
+    std::vector<uint8_t> dark = GrayNv12(kSide, kSide, 0x10);
+    ASSERT_TRUE(mFb->updateColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::NV12, dark.data(),
+                                       dark.size()));
+    ASSERT_LT(red(), 0x20);
+    std::vector<uint8_t> bright = GrayNv12(kSide, kFrameHeight, 0xEB);
+    EXPECT_TRUE(mFb->updateColorBuffer(cb, 0, 0, kSide, kFrameHeight, GfxstreamFormat::NV12,
+                                       bright.data(), bright.size()));
+    EXPECT_GT(red(), 0xE0);
+
+    // A frame of the color buffer's own size still needs no more than its own bytes.
+    EXPECT_TRUE(mFb->updateColorBuffer(cb, 0, 0, kSide, kSide, GfxstreamFormat::NV12, dark.data(),
+                                       dark.size()));
+    EXPECT_LT(red(), 0x20);
+
+    mFb->closeColorBuffer(cb);
+}
+
+TEST_F(FrameBufferTest, YuvFrameLargerThanTheColorBufferNeedsAllItsBytes) {
+    if (!mFb->hasEmulationGl()) {
+        GTEST_SKIP() << "GL emulation not enabled.";
+    }
+    constexpr int kSide = 16;
+    constexpr int kFrameHeight = 24;
+    const HandleType cb = mFb->createColorBuffer(kSide, kSide, GfxstreamFormat::NV12);
+    ASSERT_NE((HandleType)0, cb);
+    ASSERT_EQ(0, mFb->openColorBuffer(cb));
+    // All bytes are there to read either way.
+    std::vector<uint8_t> frame = GrayNv12(kSide, kFrameHeight, 0xEB);
+    EXPECT_FALSE(mFb->updateColorBuffer(cb, 0, 0, kSide, kFrameHeight, GfxstreamFormat::NV12,
+                                        frame.data(), frame.size() - 1));
+    mFb->closeColorBuffer(cb);
+}
+
+TEST_F(FrameBufferTest, ReadbackBufferSizeHasFullWidth) {
+    // 32768 x 32768 x 4 is 2^32.
+    const gl::ReadbackWorkerGl::TrackedDisplay display(/*displayId=*/1, 32768, 32768);
+    EXPECT_EQ(uint64_t{1} << 32, static_cast<uint64_t>(display.mBufferSize));
 }
 
 TEST_F(FrameBufferTest, RcUpdateColorBufferChecksThePixelsInThePacket) {
