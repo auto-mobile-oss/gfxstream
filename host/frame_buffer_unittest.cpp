@@ -3839,6 +3839,9 @@ TEST_F(ThreadContextsTest, WaitingCommandRunsAfterASnapshotIsLoaded) {
         return channel.tryWrite(std::move(buffer)) == RenderChannel::IoResult::Ok;
     };
 
+    // Otherwise the command may run before its turn, and before the snapshot is saved.
+    SequenceStream cantTell;
+    cantTell.join(kLoaded);
     mFb->createGraphicsProcessResources(kLoaded);
     MemStream snapshot;
     {
