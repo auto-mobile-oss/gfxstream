@@ -3395,6 +3395,49 @@ TEST_F(RenderThreadDeadlockTest, DetachedRingOfADeadGuestEndsUnfinishedLargeTran
     destroyContextInsideLargeTransfer(/*ctxId=*/12376, /*ringDetached=*/true);
 }
 
+// A render thread looks its process up when it starts, and again before it decodes while it has
+// none. If the guest process is removed before the thread's first lookup, it never finds one. Here
+// the process never existed, which is the same to the thread. A numbered command is dropped then,
+// instead of taking a turn of a counter that is gone, and the thread reads on.
+TEST_F(RenderThreadDeadlockTest, CommandOfAProcessThatIsGoneIsDropped) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
+    }
+
+    constexpr uint32_t kCtxId = 12378;
+    auto renderer = std::make_shared<RendererImpl>();
+    seqno_drain_test::InstallRendererConsumer(renderer);
+    auto ops = GetAsgOperations();
+
+    seqno_drain_test::AsgTestEndpoint thread(ops, kCtxId, "gone-process");
+    seqno_drain_test::AsgProcessGuard guard{fb, kCtxId, /*signalDeadOnExit=*/false};
+    ASSERT_EQ(nullptr, fb->getProcessResources(kCtxId));
+    ASSERT_TRUE(thread.performHandshake());
+
+    // Two numbered commands, then one with a reply, which shows that the thread read past them.
+    for (uint32_t seqno : {1, 2}) {
+        const auto command = seqno_drain_test::BuildVkTraceAsyncPacket(seqno, /*traceId=*/377);
+        thread.sendBytes(command.data(), static_cast<uint32_t>(command.size()));
+    }
+    const uint32_t getRendererVersion[] = {OP_rcGetRendererVersion, 8};
+    thread.sendBytes(getRendererVersion, sizeof(getRendererVersion));
+    EXPECT_TRUE(thread.waitReplyBytes(sizeof(GLint), seqno_drain_test::kWaitTimeout));
+
+    auto destroyPromise = std::make_shared<std::promise<void>>();
+    std::future<void> destroyFuture = destroyPromise->get_future();
+    seqno_drain_test::ScopedJoinThread destroyWorker{
+        std::thread([ops, handle = thread.handle, destroyPromise]() {
+            ops.destroy_handle(handle);
+            destroyPromise->set_value();
+        }),
+        {},
+    };
+    EXPECT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)))
+        << "the render thread didn't finish";
+}
+
 TEST_F(FrameBufferTest, CleanupProcGLObjects) {
     if (!mFb->hasEmulationGl()) {
         GTEST_SKIP() << "GL emulation not enabled.";
@@ -3840,6 +3883,9 @@ TEST_F(ThreadContextsTest, WaitingCommandRunsAfterASnapshotIsLoaded) {
         return channel.tryWrite(std::move(buffer)) == RenderChannel::IoResult::Ok;
     };
 
+    // Otherwise the command may run before its turn, and before the snapshot is saved.
+    SequenceStream cantTell;
+    cantTell.join(kLoaded);
     mFb->createGraphicsProcessResources(kLoaded);
     MemStream snapshot;
     {
@@ -11527,6 +11573,77 @@ class FrameBufferEmulationGlImportTest : public ::testing::Test {
 
     FrameBuffer* mFb = nullptr;
 };
+
+// The Vulkan image gets the part of a frame that GL draws: 1080 rows of 1088, for instance.
+TEST_F(FrameBufferEmulationGlImportTest, YuvFrameLargerThanTheColorBufferIsClippedInVulkan) {
+    FeatureSet features = {};
+    features.Vulkan.setEnabled(true);
+    features.GuestVulkanOnly.setEnabled(false);
+    features.HostComposition.setEnabled(true);
+    features.Surfaceless.setEnabled(true);
+    features.EglOnEgl.setEnabled(!shouldUseHostGpu());
+    ASSERT_TRUE(FrameBuffer::initialize(64, 64, features, /*useSubWindow=*/false));
+    mFb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, mFb);
+    ASSERT_TRUE(mFb->hasEmulationGl());
+    ASSERT_TRUE(mFb->hasEmulationVk());
+    if (!gl::s_gles2.glGetTexImage) {
+        GTEST_SKIP() << "GL can't read YUV textures back.";
+    }
+
+    // Every plane's bytes depend on their place in it alone. With these widths no row is padded.
+    auto image = [](GfxstreamFormat format, int width, int height) {
+        std::vector<uint8_t> out;
+        auto plane = [&](int w, int h, int seed) {
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) out.push_back(seed + x * 3 + y * 7);
+            }
+        };
+        plane(width, height, 16);
+        if (format == GfxstreamFormat::NV12) {
+            plane(width, height / 2, 80);
+        } else {
+            plane(width / 2, height / 2, 80);
+            plane(width / 2, height / 2, 144);
+        }
+        return out;
+    };
+    constexpr int kWidth = 32;
+    constexpr int kHeight = 16;
+    int tested = 0;
+    for (GfxstreamFormat format : {GfxstreamFormat::NV12, GfxstreamFormat::YV12}) {
+        SCOPED_TRACE(ToString(format));
+        const HandleType cb = mFb->createColorBuffer(kWidth, kHeight, format);
+        ASSERT_NE((HandleType)0, cb);
+        ASSERT_EQ(0, mFb->openColorBuffer(cb));
+        auto cbRef = mFb->findColorBuffer(cb);
+        ASSERT_NE(nullptr, cbRef);
+        if (cbRef->getColorBufferVk()) {
+            ++tested;
+            // Of the color buffer's own size, higher, and both higher and wider.
+            const std::pair<int, int> sizes[] = {{32, 16}, {32, 24}, {64, 24}};
+            for (const auto& [width, height] : sizes) {
+                SCOPED_TRACE(::testing::Message() << width << "x" << height);
+                std::vector<uint8_t> blank(kWidth * kHeight * 3 / 2, 0x33);
+                ASSERT_TRUE(mFb->updateColorBuffer(cb, 0, 0, kWidth, kHeight, format, blank.data(),
+                                                   blank.size()));
+                ASSERT_TRUE(mFb->invalidateColorBufferForVk(cb));
+                std::vector<uint8_t> frame = image(format, width, height);
+                EXPECT_TRUE(mFb->updateColorBuffer(cb, 0, 0, width, height, format, frame.data(),
+                                                   frame.size()));
+                EXPECT_TRUE(mFb->invalidateColorBufferForVk(cb));
+                std::vector<uint8_t> contents;
+                ASSERT_TRUE(cbRef->getColorBufferVk()->readToBytes(&contents));
+                EXPECT_EQ(image(format, kWidth, kHeight), contents);
+            }
+        }
+        cbRef.reset();
+        mFb->closeColorBuffer(cb);
+    }
+    if (!tested) {
+        GTEST_SKIP() << "Vulkan has neither format.";
+    }
+}
 
 TEST_F(FrameBufferEmulationGlImportTest, ImportsBufferAndColorBufferWithEmulationGlActive) {
     constexpr int kWidth = 16;

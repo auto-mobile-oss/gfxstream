@@ -94,6 +94,8 @@ class VkDecoder::Impl {
     gfxstream::base::BumpPool m_pool;
     std::optional<uint32_t> m_prevSeqno;
     bool m_queueSubmitWithCommandsEnabled = false;
+    // Whether a numbered command was dropped because its process was gone.
+    bool m_droppedForGoneProcess = false;
     const bool m_snapshotsEnabled = false;
 };
 
@@ -156,6 +158,22 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
             uint32_t seqno;
             memcpy(&seqno, *readStreamPtrPtr, sizeof(uint32_t));
             *readStreamPtrPtr += sizeof(uint32_t);
+            if (!seqnoPtr) {
+                // Numbered, so it belongs to a process, and that process is gone: its resources
+                // were removed before this thread looked them up. The command can't take its turn,
+                // and nothing waits for it, so it is dropped, as one waiting when its process dies
+                // is. Its bytes are consumed, so the thread reads on instead of decoding it again.
+                if (!m_droppedForGoneProcess) {
+                    m_droppedForGoneProcess = true;
+                    GFXSTREAM_WARNING(
+                        "Process=%s is gone. Dropping its seqno=%u and the commands after it on "
+                        "thread=0x%x.",
+                        processName ? processName : "null", seqno,
+                        gfxstream::base::getCurrentThreadId());
+                }
+                ptr += packetLen;
+                continue;
+            }
             if (m_prevSeqno && seqno == m_prevSeqno.value()) {
                 GFXSTREAM_WARNING(
                     "Seqno %d is the same as previously processed on thread %d. It might be a "
