@@ -17,6 +17,7 @@ files_lib_host_common = files(
   'mem_stream.cpp',
   'post_worker.cpp',
   'renderer_operations.cpp',
+  'sequence_order.cpp',
   'stream_utils.cpp',
   'sync_device.cpp',
   'vm_operations.cpp',

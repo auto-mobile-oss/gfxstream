@@ -23,6 +23,7 @@
 
 #include "ring_stream.h"
 #include "gfxstream/host/mem_stream.h"
+#include "gfxstream/host/sequence_order.h"
 #include "gfxstream/synchronization/ConditionVariable.h"
 #include "gfxstream/synchronization/Lock.h"
 #include "gfxstream/threads/Thread.h"
@@ -121,8 +122,16 @@ class RenderThread : public gfxstream::base::Thread {
 
     bool isPausedForSnapshotLocked() const;
 
+    // Makes the stream one of its guest process's, before the guest can use it: the guest waits for
+    // the host to create a ring, which creates this object.
+    void joinProcess();
+    // What the threads of the process's other streams see of this one.
+    SequenceStream& sequenceStream();
+
     RenderChannelImpl* mChannel = nullptr;
     std::unique_ptr<RingStream> mRingStream;
+    // Stands for mChannel, which can't tell whether it has unread bytes.
+    SequenceStream mChannelSequenceStream;
 
     SnapshotState mState = SnapshotState::Empty;
     bool mInSnapshotWait = false;

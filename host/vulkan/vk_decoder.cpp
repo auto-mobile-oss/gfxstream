@@ -41,6 +41,7 @@
 #include "gfxstream/BumpPool.h"
 #include "gfxstream/common/logging.h"
 #include "gfxstream/host/iostream.h"
+#include "gfxstream/host/sequence_order.h"
 #include "gfxstream/host/tracing.h"
 #include "gfxstream/system/System.h"
 #include "gfxstream/threads/Thread.h"
@@ -147,6 +148,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
 
         std::atomic<uint32_t>* seqnoPtr =
             processResources ? processResources->getSequenceNumberPtr() : nullptr;
+        SequenceOrder::EarlyRun earlyRun;
 
         if (m_queueSubmitWithCommandsEnabled &&
             ((opcode >= OP_vkFirst && opcode < OP_vkLast) ||
@@ -161,7 +163,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                     seqno, gfxstream::base::getCurrentThreadId());
             }
             if (seqnoPtr && !m_forSnapshotLoad) {
-                {
+                if (seqno - seqnoPtr->load(std::memory_order_seq_cst) != 1) {
+                    SequenceOrder& order = *processResources->getSequenceOrder();
+                    SequenceOrder::Wait wait(order, context.sequenceStream, seqno);
                     uint32_t spinCount = 0;
                     while ((seqno - seqnoPtr->load(std::memory_order_seq_cst) != 1)) {
                         if (shouldExit.load(std::memory_order_relaxed) ||
@@ -172,6 +176,7 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                                 gfxstream::base::getCurrentThreadId());
                             return 0;
                         }
+                        if (order.skipEarly()) continue;
 #if (defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64)))
                         _mm_pause();
 #elif (defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__)))
@@ -180,10 +185,32 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
                         __asm__ __volatile__("yield" ::: "memory");
 #endif
                         if (++spinCount > 1000) {
-                            gfxstream::base::sleepToUs(gfxstream::base::getHighResTimeUs() + 100);
+                            const uint64_t nowUs = gfxstream::base::getHighResTimeUs();
+                            if (wait.mayRunEarly(nowUs, &earlyRun)) {
+                                // The cases below end the turn with seqnoPtr->fetch_add().
+                                seqnoPtr = earlyRun.turns();
+                                if (earlyRun.isFirst()) {
+                                    GFXSTREAM_WARNING(
+                                        "Process=%s sent seqno=%u while an earlier command is held "
+                                        "back in the guest. Running it first, and others like it.",
+                                        processName ? processName : "null", seqno);
+                                }
+                                break;
+                            }
+                            if (wait.takeLimitReached()) {
+                                GFXSTREAM_WARNING(
+                                    "Process=%s reached the limit of %u ranges of commands that "
+                                    "ran early, at seqno=%u. Its rendering may stop.",
+                                    processName ? processName : "null",
+                                    SequenceOrder::kMaxEarlyRanges, seqno);
+                            }
+                            gfxstream::base::sleepToUs(nowUs + 100);
                         }
                     }
-                    m_prevSeqno = seqno;
+                }
+                m_prevSeqno = seqno;
+                if (context.sequenceStream && ptr + packetLen == end) {
+                    context.sequenceStream->onLastPacket(seqno);
                 }
             }
         }

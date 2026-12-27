@@ -41,6 +41,7 @@ if (NOT TARGET gfxstream_host_common)
         mem_stream.cpp
         post_worker.cpp
         renderer_operations.cpp
+        sequence_order.cpp
         stream_utils.cpp
         sync_device.cpp
         vm_operations.cpp

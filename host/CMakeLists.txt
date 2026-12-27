@@ -263,7 +263,8 @@ endfunction()
     add_executable(
         gfxstream_backend_unittests
         gfxstream_unittest.cpp
-        features/features_unittest.cpp)
+        features/features_unittest.cpp
+        sequence_order_unittest.cpp)
     target_link_libraries(
         gfxstream_backend_unittests
         PRIVATE

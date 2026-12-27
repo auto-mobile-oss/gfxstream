@@ -19,6 +19,7 @@
 #include <memory>
 
 #include "gfxstream/host/GfxApiLogger.h"
+#include "gfxstream/host/sequence_order.h"
 
 namespace gfxstream {
 namespace host {
@@ -28,6 +29,8 @@ struct VkDecoderContext {
     const char* processName = nullptr;
     host::GfxApiLogger* gfxApiLogger = nullptr;
     std::atomic_bool* shouldExit = nullptr;
+    // The stream that the commands come from. Without it none of them runs before its turn.
+    host::SequenceStream* sequenceStream = nullptr;
 };
 
 }  // namespace vk
