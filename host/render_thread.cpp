@@ -463,6 +463,12 @@ bool RenderThread::saveSnapshot(const SnapshotObjects& objects) {
         [this, &objects] { refreshProcessResourcesOnOwnThread(objects); });
 }
 
+bool RenderThread::shouldRetryHeldPacket(const SnapshotObjects& objects) {
+    if (saveSnapshot(objects)) return true;
+    AutoLock lock(mLock);
+    return std::exchange(mRetriedGeneration, mSnapshotGeneration) != mSnapshotGeneration;
+}
+
 void RenderThread::waitForFinished() {
     mDecodersShouldStop.store(true, std::memory_order_relaxed);
     if (mRingStream) {
@@ -851,6 +857,10 @@ intptr_t RenderThread::main() {
 
         if (processResources && processResources->isGuestProcessDead()) {
             break;
+        }
+        // Only for a whole packet. For a part of one the thread has to read on in any case.
+        if (!anyProgress && readBuf.validData() >= packetSize) {
+            tryHeldPacket = shouldRetryHeldPacket(snapshotObjects);
         }
     }
 

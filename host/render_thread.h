@@ -133,6 +133,12 @@ class RenderThread : public gfxstream::base::Thread {
 
     bool isPausedForSnapshotLocked() const;
 
+    // For a packet in `objects.readBuffer` that no decoder took. A Vulkan command that waits for
+    // its turn is left there when the thread is paused, and by now the pause may be over again.
+    // Returns whether to try the packet again before reading more. Saves first if the thread is
+    // still to do so: a pause canceled between here and the next read wouldn't end that read.
+    bool shouldRetryHeldPacket(const SnapshotObjects& objects);
+
     // Makes the stream one of its guest process's, before the guest can use it: the guest waits for
     // the host to create a ring, which creates this object.
     void joinProcess();
@@ -147,6 +153,8 @@ class RenderThread : public gfxstream::base::Thread {
     SnapshotState mState = SnapshotState::Empty;
     bool mInSnapshotWait = false;
     uint64_t mSnapshotGeneration = 0;
+    // mSnapshotGeneration when shouldRetryHeldPacket() last looked. Only the thread itself uses it.
+    uint64_t mRetriedGeneration = 0;
     std::atomic<bool> mFinished { false };
     std::atomic_bool mDecodersShouldStop{false};
     gfxstream::base::Lock mLock;

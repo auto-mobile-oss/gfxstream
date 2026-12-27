@@ -2820,10 +2820,15 @@ struct ScopedJoinThread {
     }
 };
 
+// The consumer that InstallRendererConsumer() made last.
+std::atomic<void*> sLastConsumer{nullptr};
+
 void InstallRendererConsumer(const std::shared_ptr<RendererImpl>& renderer) {
     AddressSpaceGraphicsContext::setConsumer(ConsumerInterface{
         .create = [renderer](const AsgConsumerCreateInfo& info, Stream* loadStream) {
-            return renderer->addressSpaceGraphicsConsumerCreate(info, loadStream);
+            void* consumer = renderer->addressSpaceGraphicsConsumerCreate(info, loadStream);
+            sLastConsumer = consumer;
+            return consumer;
         },
         .destroy = [renderer](void* consumer) {
             renderer->addressSpaceGraphicsConsumerDestroy(consumer);
@@ -3855,6 +3860,32 @@ TEST_F(ThreadContextsTest, WaitingCommandRunsAfterASnapshotIsSaved) {
         ASSERT_EQ(0, gfxstream_address_space_pre_save());
         ASSERT_EQ(0, gfxstream_address_space_post_save());
         EXPECT_FALSE(mThread->replied(std::chrono::milliseconds(100)));
+    }
+    EXPECT_EQ(0u, processCount());
+    EXPECT_TRUE(mProcess->runs(1));
+    EXPECT_TRUE(mThread->replied());
+    EXPECT_TRUE(mProcess->runs(3));
+}
+
+// The same when the snapshot is given up, at any moment after the thread was told to pause: before
+// it has stopped waiting, before it has saved, or after.
+TEST_F(ThreadContextsTest, WaitingCommandRunsAfterACanceledSnapshot) {
+    SequenceStream cantTell;
+    cantTell.join(kProcess);
+    ASSERT_NO_FATAL_FAILURE(openThread());
+    void* const consumer = seqno_drain_test::sLastConsumer;
+    ASSERT_NE(nullptr, consumer);
+    mThread->send(seqno_drain_test::BuildVkEnumerateInstanceVersionPacket(2));
+    ASSERT_TRUE(mThread->drained());
+    std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
+    for (int i = 0; i < 400; ++i) {
+        mRenderer->addressSpaceGraphicsConsumerPreSave(consumer);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(i % 100);
+        while (std::chrono::steady_clock::now() < until) {
+        }
+        mRenderer->addressSpaceGraphicsConsumerCancelPreSave(consumer);
+        // Time to wait for its turn again.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_EQ(0u, processCount());
     EXPECT_TRUE(mProcess->runs(1));
