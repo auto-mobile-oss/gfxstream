@@ -3868,7 +3868,8 @@ TEST_F(ThreadContextsTest, WaitingCommandRunsAfterASnapshotIsSaved) {
 }
 
 // The same when the snapshot is given up, at any moment after the thread was told to pause: before
-// it has stopped waiting, before it has saved, or after.
+// it has stopped waiting, before it has saved, or after. The pause goes to the thread alone, not
+// through the ring's context, whose own flag would also end a read.
 TEST_F(ThreadContextsTest, WaitingCommandRunsAfterACanceledSnapshot) {
     SequenceStream cantTell;
     cantTell.join(kProcess);
@@ -3880,7 +3881,9 @@ TEST_F(ThreadContextsTest, WaitingCommandRunsAfterACanceledSnapshot) {
     std::this_thread::sleep_for(seqno_drain_test::kSettleDelay);
     for (int i = 0; i < 400; ++i) {
         mRenderer->addressSpaceGraphicsConsumerPreSave(consumer);
-        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(i % 100);
+        // Now and then longer than the thread sleeps between two looks, so that it sees some.
+        const auto pause = std::chrono::microseconds(i % 20 == 0 ? 1000 : i % 100);
+        const auto until = std::chrono::steady_clock::now() + pause;
         while (std::chrono::steady_clock::now() < until) {
         }
         mRenderer->addressSpaceGraphicsConsumerCancelPreSave(consumer);

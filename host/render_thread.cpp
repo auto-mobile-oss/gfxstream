@@ -859,7 +859,12 @@ intptr_t RenderThread::main() {
             break;
         }
         // Only for a whole packet. For a part of one the thread has to read on in any case.
-        if (!anyProgress && readBuf.validData() >= packetSize) {
+        // packetSize doesn't say it: it is 8 when the length wasn't known before the read.
+        uint32_t heldSize = 0;
+        if (readBuf.validData() >= 8) {
+            std::memcpy(&heldSize, readBuf.buf() + 4, sizeof(uint32_t));
+        }
+        if (!anyProgress && heldSize != 0 && heldSize <= readBuf.validData()) {
             tryHeldPacket = shouldRetryHeldPacket(snapshotObjects);
         }
     }
