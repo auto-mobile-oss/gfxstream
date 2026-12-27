@@ -27,8 +27,8 @@ namespace vk {
 class AstcTexture {
    public:
     AstcTexture(VulkanDispatch* vk, VkDevice device, VkPhysicalDevice physicalDevice,
-                VkExtent3D imgSize, uint32_t blockWidth, uint32_t blockHeight,
-                AstcCpuDecompressor* decompressor);
+                VkExtent3D imgSize, uint32_t layerCount, uint32_t blockWidth,
+                uint32_t blockHeight, AstcCpuDecompressor* decompressor);
 
     ~AstcTexture();
 
@@ -64,6 +64,7 @@ class AstcTexture {
     VkDevice mDevice;
     VkPhysicalDevice mPhysicalDevice;
     VkExtent3D mImgSize;
+    uint32_t mLayerCount;
     uint32_t mBlockWidth;
     uint32_t mBlockHeight;
     VkBuffer mDecompBuffer = VK_NULL_HANDLE;              // VkBuffer of the decompressed image

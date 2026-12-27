@@ -7157,6 +7157,13 @@ size_t gles1_decoder_context_t::decode(void *buf, size_t len, IOStream *stream, 
 				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, curOffset, ptr + curOffset, checksumSize,
 					"gles1_decoder_context_t::decode, OP_glReadPixels: GL checksumCalculator failure\n");
 			}
+			const bool decoderParamsValid = (gles1PackFits(this, size_pixels, var_width, var_height, 1, var_format, var_type));
+			if (!decoderParamsValid) {
+				GFXSTREAM_ERROR("gles1_decoder_context_t::decode: OP_glReadPixels invalid buffer/size parameters\n");
+				if (this->onInvalidParam) {
+					this->onInvalidParam(this, "OP_glReadPixels");
+				}
+			}
 			size_t totalTmpSize = size_pixels;
 			totalTmpSize += checksumSize;
 			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
@@ -7180,7 +7187,7 @@ size_t gles1_decoder_context_t::decode(void *buf, size_t len, IOStream *stream, 
 			}
 #endif  // ifdef CHECK_GL_ERRORS
 			DECODER_DEBUG_LOG("gles1(%p): glReadPixels(x:%d y:%d width:%d height:%d format:0x%08x type:0x%08x pixels:%p(%u) )", stream, var_x, var_y, var_width, var_height, var_format, var_type, (GLvoid*)(outptr_pixels.get()), size_pixels);
-			if (!(decoderBuffersAllocated)) {
+			if (!(decoderParamsValid && decoderBuffersAllocated)) {
 			} else {
 			this->glReadPixels(var_x, var_y, var_width, var_height, var_format, var_type, (GLvoid*)(outptr_pixels.get()));
 			outptr_pixels.flush();
@@ -8070,6 +8077,13 @@ size_t gles1_decoder_context_t::decode(void *buf, size_t len, IOStream *stream, 
 				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, curOffset, ptr + curOffset, checksumSize,
 					"gles1_decoder_context_t::decode, OP_glTexImage2D: GL checksumCalculator failure\n");
 			}
+			const bool decoderParamsValid = (size_pixels == 0 || gles1UnpackFits(this, size_pixels, var_width, var_height, var_format, var_type));
+			if (!decoderParamsValid) {
+				GFXSTREAM_ERROR("gles1_decoder_context_t::decode: OP_glTexImage2D invalid buffer/size parameters\n");
+				if (this->onInvalidParam) {
+					this->onInvalidParam(this, "OP_glTexImage2D");
+				}
+			}
 			const bool decoderBuffersAllocated = true && (size_pixels == 0 || inptr_pixels.get() != nullptr);
 			if (!decoderBuffersAllocated) {
 				GFXSTREAM_ERROR("gles1_decoder_context_t::decode: OP_glTexImage2D failed to allocate aligned buffer copies\n");
@@ -8084,7 +8098,7 @@ size_t gles1_decoder_context_t::decode(void *buf, size_t len, IOStream *stream, 
 			}
 #endif  // ifdef CHECK_GL_ERRORS
 			DECODER_DEBUG_LOG("gles1(%p): glTexImage2D(target:0x%08x level:%d internalformat:%d width:%d height:%d border:%d format:0x%08x type:0x%08x pixels:%p(%u) )", stream, var_target, var_level, var_internalformat, var_width, var_height, var_border, var_format, var_type, (const GLvoid*)(inptr_pixels.get()), size_pixels);
-			if (!(decoderBuffersAllocated)) {
+			if (!(decoderParamsValid && decoderBuffersAllocated)) {
 			} else {
 			this->glTexImage2D(var_target, var_level, var_internalformat, var_width, var_height, var_border, var_format, var_type, size_pixels == 0 ? nullptr : (const GLvoid*)(inptr_pixels.get()));
 			}
@@ -8472,6 +8486,13 @@ size_t gles1_decoder_context_t::decode(void *buf, size_t len, IOStream *stream, 
 				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, curOffset, ptr + curOffset, checksumSize,
 					"gles1_decoder_context_t::decode, OP_glTexSubImage2D: GL checksumCalculator failure\n");
 			}
+			const bool decoderParamsValid = (gles1UnpackFits(this, size_pixels, var_width, var_height, var_format, var_type));
+			if (!decoderParamsValid) {
+				GFXSTREAM_ERROR("gles1_decoder_context_t::decode: OP_glTexSubImage2D invalid buffer/size parameters\n");
+				if (this->onInvalidParam) {
+					this->onInvalidParam(this, "OP_glTexSubImage2D");
+				}
+			}
 			const bool decoderBuffersAllocated = true && (size_pixels == 0 || inptr_pixels.get() != nullptr);
 			if (!decoderBuffersAllocated) {
 				GFXSTREAM_ERROR("gles1_decoder_context_t::decode: OP_glTexSubImage2D failed to allocate aligned buffer copies\n");
@@ -8486,7 +8507,7 @@ size_t gles1_decoder_context_t::decode(void *buf, size_t len, IOStream *stream, 
 			}
 #endif  // ifdef CHECK_GL_ERRORS
 			DECODER_DEBUG_LOG("gles1(%p): glTexSubImage2D(target:0x%08x level:%d xoffset:%d yoffset:%d width:%d height:%d format:0x%08x type:0x%08x pixels:%p(%u) )", stream, var_target, var_level, var_xoffset, var_yoffset, var_width, var_height, var_format, var_type, (const GLvoid*)(inptr_pixels.get()), size_pixels);
-			if (!(decoderBuffersAllocated)) {
+			if (!(decoderParamsValid && decoderBuffersAllocated)) {
 			} else {
 			this->glTexSubImage2D(var_target, var_level, var_xoffset, var_yoffset, var_width, var_height, var_format, var_type, size_pixels == 0 ? nullptr : (const GLvoid*)(inptr_pixels.get()));
 			}
@@ -17710,6 +17731,13 @@ size_t gles1_decoder_context_t::decode(void *buf, size_t len, IOStream *stream, 
 				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, curOffset, ptr + curOffset, checksumSize,
 					"gles1_decoder_context_t::decode, OP_glExtGetTexSubImageQCOM: GL checksumCalculator failure\n");
 			}
+			const bool decoderParamsValid = (gles1PackFits(this, size_texels, var_width, var_height, var_depth, var_format, var_type));
+			if (!decoderParamsValid) {
+				GFXSTREAM_ERROR("gles1_decoder_context_t::decode: OP_glExtGetTexSubImageQCOM invalid buffer/size parameters\n");
+				if (this->onInvalidParam) {
+					this->onInvalidParam(this, "OP_glExtGetTexSubImageQCOM");
+				}
+			}
 			size_t totalTmpSize = size_texels;
 			totalTmpSize += checksumSize;
 			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
@@ -17733,7 +17761,7 @@ size_t gles1_decoder_context_t::decode(void *buf, size_t len, IOStream *stream, 
 			}
 #endif  // ifdef CHECK_GL_ERRORS
 			DECODER_DEBUG_LOG("gles1(%p): glExtGetTexSubImageQCOM(target:0x%08x level:%d xoffset:%d yoffset:%d zoffset:%d width:%d height:%d depth:%d format:0x%08x type:0x%08x texels:%p(%u) )", stream, var_target, var_level, var_xoffset, var_yoffset, var_zoffset, var_width, var_height, var_depth, var_format, var_type, (GLvoid*)(outptr_texels.get()), size_texels);
-			if (!(decoderBuffersAllocated)) {
+			if (!(decoderParamsValid && decoderBuffersAllocated)) {
 			} else {
 			this->glExtGetTexSubImageQCOM(var_target, var_level, var_xoffset, var_yoffset, var_zoffset, var_width, var_height, var_depth, var_format, var_type, (GLvoid*)(outptr_texels.get()));
 			outptr_texels.flush();

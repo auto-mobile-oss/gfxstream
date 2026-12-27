@@ -19,6 +19,7 @@
 #include "gles1_dec.h"
 
 #include "gfxstream/host/GLDecoderContextData.h"
+#include "gfxstream/host/PixelStoreCache.h"
 #include "gfxstream/shared_library.h"
 
 namespace gfxstream {
@@ -48,7 +49,11 @@ public:
     GLESv1Decoder();
     ~GLESv1Decoder();
     int initGL(get_proc_func_t getProcFunc, void *getProcFuncData);
-    void setContextData(GLDecoderContextData *contextData) { m_contextData = contextData; }
+    // To be called whenever another context becomes current.
+    void setContextData(GLDecoderContextData* contextData) {
+        m_contextData = contextData;
+        PixelStoreCache::drop();
+    }
     void setGLerror(GLenum err);
     GLenum getGLerror();
 

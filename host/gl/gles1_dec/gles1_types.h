@@ -18,4 +18,17 @@
 
 #include "gfxstream/host/gl_base_types.h"
 
+namespace gfxstream {
+
+struct gles1_decoder_context_t;
+
+// Whether |size| bytes hold the pixels that GL reads (unpack) or writes (pack) for an image, with
+// the current context's glPixelStorei() values. For the `decoder_check`s in gles1.attrib.
+bool gles1UnpackFits(gles1_decoder_context_t* ctx, uint32_t size, GLsizei width, GLsizei height,
+                     GLenum format, GLenum type);
+bool gles1PackFits(gles1_decoder_context_t* ctx, uint32_t size, GLsizei width, GLsizei height,
+                   GLsizei depth, GLenum format, GLenum type);
+
+}  // namespace gfxstream
+
 #endif  // __GLES1_TYPES__H
