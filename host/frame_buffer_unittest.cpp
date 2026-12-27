@@ -3394,6 +3394,49 @@ TEST_F(RenderThreadDeadlockTest, DetachedRingOfADeadGuestEndsUnfinishedLargeTran
     destroyContextInsideLargeTransfer(/*ctxId=*/12376, /*ringDetached=*/true);
 }
 
+// A render thread looks its process up when it starts, and again before it decodes while it has
+// none. If the guest process is removed before the thread's first lookup, it never finds one. Here
+// the process never existed, which is the same to the thread. A numbered command is dropped then,
+// instead of taking a turn of a counter that is gone, and the thread reads on.
+TEST_F(RenderThreadDeadlockTest, CommandOfAProcessThatIsGoneIsDropped) {
+    auto fb = FrameBuffer::getFB();
+    ASSERT_NE(nullptr, fb);
+    if (!fb->hasEmulationVk()) {
+        GTEST_SKIP() << "Vulkan emulation not supported on this host.";
+    }
+
+    constexpr uint32_t kCtxId = 12378;
+    auto renderer = std::make_shared<RendererImpl>();
+    seqno_drain_test::InstallRendererConsumer(renderer);
+    auto ops = GetAsgOperations();
+
+    seqno_drain_test::AsgTestEndpoint thread(ops, kCtxId, "gone-process");
+    seqno_drain_test::AsgProcessGuard guard{fb, kCtxId, /*signalDeadOnExit=*/false};
+    ASSERT_EQ(nullptr, fb->getProcessResources(kCtxId));
+    ASSERT_TRUE(thread.performHandshake());
+
+    // Two numbered commands, then one with a reply, which shows that the thread read past them.
+    for (uint32_t seqno : {1, 2}) {
+        const auto command = seqno_drain_test::BuildVkTraceAsyncPacket(seqno, /*traceId=*/377);
+        thread.sendBytes(command.data(), static_cast<uint32_t>(command.size()));
+    }
+    const uint32_t getRendererVersion[] = {OP_rcGetRendererVersion, 8};
+    thread.sendBytes(getRendererVersion, sizeof(getRendererVersion));
+    EXPECT_TRUE(thread.waitReplyBytes(sizeof(GLint), seqno_drain_test::kWaitTimeout));
+
+    auto destroyPromise = std::make_shared<std::promise<void>>();
+    std::future<void> destroyFuture = destroyPromise->get_future();
+    seqno_drain_test::ScopedJoinThread destroyWorker{
+        std::thread([ops, handle = thread.handle, destroyPromise]() {
+            ops.destroy_handle(handle);
+            destroyPromise->set_value();
+        }),
+        {},
+    };
+    EXPECT_EQ(std::future_status::ready, destroyFuture.wait_for(std::chrono::seconds(2)))
+        << "the render thread didn't finish";
+}
+
 TEST_F(FrameBufferTest, CleanupProcGLObjects) {
     if (!mFb->hasEmulationGl()) {
         GTEST_SKIP() << "GL emulation not enabled.";
