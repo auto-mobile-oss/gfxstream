@@ -9340,13 +9340,16 @@ TEST_F(VkDecoderGlobalStateBlobRecordTest, FreeMemoryRemovesItsBlobRecords) {
     // Two blobs of `memory` and one of `otherMemory`.
     ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
                                                      mBoxedDevice, memory));
-    uint64_t address = 0;
-    uint64_t size = 0;
+    uint64_t address = 1;
+    uint64_t size = 1;
     uint64_t hostmemId = 0;
     ASSERT_EQ(VK_SUCCESS, mState->on_vkGetMemoryHostAddressInfoGOOGLE(
                               &mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, memory, &address,
                               &size, &hostmemId));
     ASSERT_NE(blobId, hostmemId);
+    // Android 13 guests size the blob by this; the host's address isn't theirs to know.
+    EXPECT_EQ(kMemorySize, size);
+    EXPECT_EQ(0u, address);
     ASSERT_EQ(VK_SUCCESS, mState->on_vkGetBlobGOOGLE(&mPool, kInvalidSnapshotApiCallHandle,
                                                      mBoxedDevice, otherMemory));
 
