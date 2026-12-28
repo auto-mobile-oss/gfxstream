@@ -12407,7 +12407,9 @@ class VkDecoderGlobalState::Impl {
         return VK_SUCCESS;
     }
 
-    VkResult vkGetBlobInternal(Boxed<VkDevice> boxed_device, VkDeviceMemory memory, uint64_t hostBlobId) {
+    // On success `pSize`, when given, is the size of the memory the blob shows.
+    VkResult vkGetBlobInternal(Boxed<VkDevice> boxed_device, VkDeviceMemory memory,
+                               uint64_t hostBlobId, uint64_t* pSize = nullptr) {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
         const std::shared_ptr<const ProcessResources> processResources =
@@ -12553,6 +12555,10 @@ class VkDecoderGlobalState::Impl {
             trackEmulatedCoherentMemoryLocked(device, memory);
         }
 
+        if (pSize) {
+            *pSize = info->size;
+        }
+
         return VK_SUCCESS;
     }
 
@@ -12567,7 +12573,11 @@ class VkDecoderGlobalState::Impl {
                                                  uint64_t* pSize, uint64_t* pHostmemId) {
         uint64_t hostBlobId = mNextHostBlobId++;
         *pHostmemId = hostBlobId;
-        return vkGetBlobInternal(boxed_device, memory, hostBlobId);
+        // Android 13 guests create the blob with this size. The host's address stays here: the
+        // guest reaches the memory through the blob, which starts at a page.
+        *pAddress = 0;
+        *pSize = 0;
+        return vkGetBlobInternal(boxed_device, memory, hostBlobId, pSize);
     }
 
     VkResult on_vkFreeMemorySyncGOOGLE(gfxstream::base::BumpPool* pool,
