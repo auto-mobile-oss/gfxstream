@@ -21,7 +21,7 @@
 
 namespace {
 
-constexpr std::array<const char*, 42> kExpectedPublicSymbols = {
+constexpr std::array<const char*, 49> kExpectedPublicSymbols = {
     "gfxstream_backend_set_screen_background",
     "gfxstream_backend_set_screen_mask",
     "gfxstream_backend_setup_window",
@@ -39,6 +39,13 @@ constexpr std::array<const char*, 42> kExpectedPublicSymbols = {
     "stream_renderer_flush",
     "stream_renderer_get_cap_set",
     "stream_renderer_get_metrics",
+    "stream_renderer_gl_channel_create",
+    "stream_renderer_gl_channel_destroy",
+    "stream_renderer_gl_channel_read",
+    "stream_renderer_gl_channel_stop",
+    "stream_renderer_gl_channel_wait_writable",
+    "stream_renderer_gl_channel_write",
+    "stream_renderer_gl_process",
     "stream_renderer_import_resource",
     "stream_renderer_init",
     "stream_renderer_platform_create_shared_egl_context",

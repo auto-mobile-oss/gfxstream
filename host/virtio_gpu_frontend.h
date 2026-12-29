@@ -47,6 +47,9 @@ class VirtioGpuFrontend {
 
     void teardown();
 
+    // The renderer init() was given, or null before it and after teardown().
+    RendererPtr getRenderer() const { return mRenderer; }
+
     int createContext(VirtioGpuContextId ctx_id, uint32_t nlen, const char* name,
                       uint32_t context_init);
 
