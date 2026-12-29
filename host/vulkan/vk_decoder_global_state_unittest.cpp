@@ -4356,6 +4356,34 @@ TEST_F(VkDecoderGlobalStateSyncFdFenceTest, WaitStartsWhenFenceIsSubmittedAfterE
     destroyFence(boxedFence);
 }
 
+TEST_F(VkDecoderGlobalStateSyncFdFenceTest, SubmittedFenceHasItsOwnTimeout) {
+    Boxed<VkFence> boxedFence = createFence(/*exportable=*/true, /*signaled=*/false);
+    constexpr uint64_t kShortNs = 10'000'000;
+    // The driver needs a few waits, all of them past the time allowed for the submission.
+    std::atomic<int> waits = 0;
+    setFakeWaitHook([&](VkFence) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        return ++waits % 4 == 0 ? VK_SUCCESS : VK_TIMEOUT;
+    });
+
+    // Never submitted: the longer time is not for it.
+    auto syncFdFence = acquireSyncFdFence(boxedFence);
+    EXPECT_EQ(VK_TIMEOUT, mState->waitForSyncFdFence(syncFdFence, kShortNs, 100 * kWaitTimeoutNs));
+    EXPECT_EQ(0, waits);
+
+    submitPendingFence(boxedFence);
+    syncFdFence = acquireSyncFdFence(boxedFence);
+    EXPECT_EQ(VK_TIMEOUT, waitForSyncFdFence(syncFdFence, kShortNs));
+    waits = 0;
+    syncFdFence = acquireSyncFdFence(boxedFence);
+    EXPECT_EQ(VK_SUCCESS, mState->waitForSyncFdFence(syncFdFence, kShortNs, 100 * kWaitTimeoutNs));
+    EXPECT_EQ(4, waits);
+
+    setFakeWaitHook(nullptr);
+    signalFence(syncFdFence.fence);
+    destroyFence(boxedFence);
+}
+
 TEST_F(VkDecoderGlobalStateSyncFdFenceTest, FencesThatCannotBeResolvedAreNotWaitedOn) {
     auto syncFdFence = acquireSyncFdFence(Boxed<VkFence>());
     EXPECT_EQ(VK_NULL_HANDLE, syncFdFence.fence);

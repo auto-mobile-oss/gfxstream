@@ -101,6 +101,10 @@ static GlobalSyncThread* sGlobalSyncThread() {
 
 static const uint32_t kTimelineInterval = 1;
 static const uint64_t kDefaultTimeoutNsecs = 5ULL * 1000ULL * 1000ULL * 1000ULL;
+// For a fence the host is working on. The guest takes a signaled fence for a finished picture, and on a
+// software driver a large one takes longer than |kDefaultTimeoutNsecs|: signaled then, it is read half
+// drawn. Not forever, because each wait holds one of |kNumWorkerThreads|.
+static const uint64_t kSubmittedTimeoutNsecs = 60ULL * 1000ULL * 1000ULL * 1000ULL;
 
 SyncThread::SyncThread(bool hasGl)
     : gfxstream::base::Thread(gfxstream::base::ThreadFlags::MaskSignals, 512 * 1024),
@@ -450,10 +454,11 @@ int SyncThread::doSyncWaitVk(vk::Boxed<VkDevice> vkDevice, uint64_t syncId,
 
     auto decoder = vk::VkDecoderGlobalState::get();
     // Exactly one waitForSyncFdFence() for each acquired fence. A handle that did not
-    // resolve to a VkFence can be a sync exported by vkGetSemaphoreGOOGLE() instead.
-    auto result = decoder->waitForSyncFdFence(fence, kDefaultTimeoutNsecs);
+    // resolve to a VkFence can be a sync exported by vkGetSemaphoreGOOGLE() instead, whose
+    // fence is one of a submission that was made.
+    auto result = decoder->waitForSyncFdFence(fence, kDefaultTimeoutNsecs, kSubmittedTimeoutNsecs);
     if (fence.fence == VK_NULL_HANDLE) {
-        result = decoder->waitForExportedSemaphoreSync(vkDevice, syncId, kDefaultTimeoutNsecs);
+        result = decoder->waitForExportedSemaphoreSync(vkDevice, syncId, kSubmittedTimeoutNsecs);
     }
     if (result == VK_TIMEOUT) {
         DPRINT("SYNC_WAIT_VK timeout: vkFence=%p", fence.fence);

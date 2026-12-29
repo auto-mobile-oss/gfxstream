@@ -16888,8 +16888,8 @@ class VkDecoderGlobalState::Impl {
     VkResult waitForSyncFdFenceWithWaitState(
         VkDevice unboxed_device, VulkanDispatch* vk, VkFence fence,
         FenceInfo::WaitState& waitState,
-        const std::shared_ptr<AsyncDeviceWaitState>& deviceWaitState,
-        uint64_t timeout) EXCLUDES(mMutex) {
+        const std::shared_ptr<AsyncDeviceWaitState>& deviceWaitState, uint64_t timeout,
+        std::optional<uint64_t> submittedTimeout) EXCLUDES(mMutex) {
         if (isWaitStateDeviceLost(deviceWaitState) || waitState.isDeviceLost()) {
             return VK_ERROR_DEVICE_LOST;
         }
@@ -16908,9 +16908,10 @@ class VkDecoderGlobalState::Impl {
         const auto endTime = std::chrono::steady_clock::now();
         const uint64_t timePassed =
             std::chrono::duration_cast<std::chrono::nanoseconds>(endTime - startTime).count();
-        const uint64_t timeoutLeft =
-            (timeout == UINT64_MAX) ? UINT64_MAX
-                                    : ((timeout > timePassed) ? timeout - timePassed : 0);
+        const uint64_t timeoutLeft = submittedTimeout ? *submittedTimeout
+                                     : (timeout == UINT64_MAX)
+                                         ? UINT64_MAX
+                                         : ((timeout > timePassed) ? timeout - timePassed : 0);
 
         constexpr uint64_t kStepTimeoutNs = 50ULL * 1000ULL * 1000ULL;  // 50ms
         uint64_t remainingTimeoutNs = timeoutLeft;
@@ -16956,7 +16957,8 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
-    VkResult waitForSyncFdFence(const SyncFdFence& syncFdFence, uint64_t timeout) EXCLUDES(mMutex) {
+    VkResult waitForSyncFdFence(const SyncFdFence& syncFdFence, uint64_t timeout,
+                                std::optional<uint64_t> submittedTimeout) EXCLUDES(mMutex) {
         const VkFence fence = syncFdFence.fence;
         if (fence == VK_NULL_HANDLE) {
             return VK_SUCCESS;
@@ -16998,7 +17000,8 @@ class VkDecoderGlobalState::Impl {
         }
 
         VkResult result =
-            waitForSyncFdFenceWithWaitState(device, vk, fence, *waitState, deviceWaitState, timeout);
+            waitForSyncFdFenceWithWaitState(device, vk, fence, *waitState, deviceWaitState, timeout,
+                                            submittedTimeout);
         // Mark device lost while activeWaits > 0 still pins `device`, before
         // cancelAndDrainSyncFdFences() can finish vkDestroyDevice() and a new device can reuse the
         // raw handle. destroyDevice() and vkDestroyInstanceImpl() release mMutex before draining.
@@ -20781,8 +20784,9 @@ VkDecoderGlobalState::SyncFdFence VkDecoderGlobalState::acquireSyncFdFence(
     return mImpl->acquireSyncFdFence(boxed_fence);
 }
 
-VkResult VkDecoderGlobalState::waitForSyncFdFence(const SyncFdFence& fence, uint64_t timeout) {
-    return mImpl->waitForSyncFdFence(fence, timeout);
+VkResult VkDecoderGlobalState::waitForSyncFdFence(const SyncFdFence& fence, uint64_t timeout,
+                                                  std::optional<uint64_t> submittedTimeout) {
+    return mImpl->waitForSyncFdFence(fence, timeout, submittedTimeout);
 }
 
 VkResult VkDecoderGlobalState::waitForExportedSemaphoreSync(Boxed<VkDevice> boxed_device,

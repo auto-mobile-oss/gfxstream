@@ -1137,7 +1137,12 @@ class VkDecoderGlobalState {
     SyncFdFence acquireSyncFdFence(Boxed<VkFence> boxed_fence);
     // Must be called exactly once for each acquired fence. Returns VK_SUCCESS without waiting if
     // the fence could not be resolved, or if its device has been destroyed since.
-    VkResult waitForSyncFdFence(const SyncFdFence& fence, uint64_t timeout);
+    //
+    // `timeout` covers the whole wait. With `submittedTimeout` it covers only the wait for the
+    // submission, and a submitted fence gets `submittedTimeout` from then on: work the host has may
+    // take a software driver far longer than a guest needs to submit.
+    VkResult waitForSyncFdFence(const SyncFdFence& fence, uint64_t timeout,
+                                std::optional<uint64_t> submittedTimeout = std::nullopt);
 
     // Waits for a sync exported by vkGetSemaphoreGOOGLE(), named by the sync id the guest
     // passed to it. Returns VK_SUCCESS without waiting if the device has no such sync. A
