@@ -36,7 +36,7 @@ where MSYS2 has no GCC. The DLL links `-static`, so it imports only DLLs Windows
 checks the import table) and the archive needs no MinGW runtime beside it. Meson names it
 `libgfxstream_backend-0.dll`; the archive carries it as `lib64/libgfxstream_backend.dll`, the name
 simee's loader opens (`BACKEND` in `crates/emu-gfxstream`). `verify` reads the export table for the
-24 C names in `exports.txt`; the C++ names in `symbols-<os>.txt` are for Linux and macOS only. No
+31 C names in `exports.txt`; the C++ names in `symbols-<os>.txt` are for Linux and macOS only. No
 ThinLTO or export list here: the Windows DLL exports what upstream marks `VG_EXPORT`.
 
 Windows source patches: `egl_os_api_wgl.cpp` includes `<vector>` itself (libc++ on arm64 doesn't pull

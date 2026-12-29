@@ -17,6 +17,8 @@
 #include <dlfcn.h>
 
 #include <array>
+#include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 
 namespace {
@@ -129,6 +131,32 @@ TEST_F(GfxstreamBackendExportsTest, HidesInternalSymbols) {
         void* addr = dlsym(sHandle, symbol);
         EXPECT_EQ(addr, nullptr) << "Expected internal symbol '" << symbol
                                  << "' to be hidden from libgfxstream_backend dynamic exports";
+    }
+}
+
+// Every GL channel call answers for itself without a renderer or a channel.
+TEST_F(GfxstreamBackendExportsTest, GlChannelCallsNeedARendererAndAChannel) {
+    ASSERT_NE(sHandle, nullptr);
+    auto create = reinterpret_cast<void* (*)()>(dlsym(sHandle, "stream_renderer_gl_channel_create"));
+    auto write = reinterpret_cast<int (*)(void*, const void*, size_t)>(
+        dlsym(sHandle, "stream_renderer_gl_channel_write"));
+    auto read = reinterpret_cast<int64_t (*)(void*, void*, size_t, uint64_t)>(
+        dlsym(sHandle, "stream_renderer_gl_channel_read"));
+    auto process =
+        reinterpret_cast<int (*)(uint64_t, int)>(dlsym(sHandle, "stream_renderer_gl_process"));
+    ASSERT_TRUE(create && write && read && process);
+
+    EXPECT_EQ(create(), nullptr);
+    char byte = 0;
+    EXPECT_EQ(write(nullptr, &byte, 1), -EINVAL);
+    EXPECT_EQ(read(nullptr, &byte, 1, 0), -EINVAL);
+    EXPECT_EQ(process(1, 1), -ENODEV);
+    for (const char* name :
+         {"stream_renderer_gl_channel_wait_writable", "stream_renderer_gl_channel_stop",
+          "stream_renderer_gl_channel_destroy"}) {
+        auto call = reinterpret_cast<void (*)(void*)>(dlsym(sHandle, name));
+        ASSERT_NE(call, nullptr) << name;
+        call(nullptr);
     }
 }
 
