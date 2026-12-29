@@ -17,10 +17,15 @@ extern "C" {
 #include "gfxstream/virtio-gpu-gfxstream-renderer.h"
 }  // extern "C"
 
+#include <algorithm>
+#include <cerrno>
 #include <cinttypes>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "frame_buffer.h"
@@ -34,6 +39,7 @@ extern "C" {
 #ifdef CONFIG_AEMU
 #include "host-common/opengles.h"
 #endif
+#include "render-utils/RenderChannel.h"
 #include "render-utils/Renderer.h"
 #include "render-utils/RenderLib.h"
 #include "render_thread.h"
@@ -48,6 +54,8 @@ using namespace std::literals;
 using gfxstream::host::FrameBuffer;
 using gfxstream::host::LogLevel;
 using gfxstream::host::VirtioGpuFrontend;
+using gfxstream::RenderChannel;
+using gfxstream::RenderChannelPtr;
 using gfxstream::Renderer;
 using gfxstream::RendererPtr;
 
@@ -1001,6 +1009,99 @@ VG_EXPORT void gfxstream_backend_set_screen_mask(int width, int height,
 VG_EXPORT void gfxstream_backend_set_screen_background(int width, int height,
                                                        const uint8_t* rgbaData) {
     sFrontend()->setScreenBackground(width, height, rgbaData);
+}
+
+struct stream_renderer_gl_channel {
+    RenderChannelPtr channel;
+    // The reader's: a reply it has not taken all of yet, and where the rest starts.
+    RenderChannel::Buffer reply;
+    size_t taken = 0;
+};
+
+VG_EXPORT struct stream_renderer_gl_channel* stream_renderer_gl_channel_create(void) {
+    RendererPtr renderer = sFrontend()->getRenderer();
+    if (!renderer) {
+        GFXSTREAM_ERROR("Failed to create a GL channel: no renderer.");
+        return nullptr;
+    }
+    // Of no virtio-gpu context: the guest names its process in the stream (rcSetPuid).
+    RenderChannelPtr channel = renderer->createRenderChannel();
+    if (!channel) {
+        GFXSTREAM_ERROR("Failed to create a GL channel: the renderer is stopping.");
+        return nullptr;
+    }
+    auto* created = new stream_renderer_gl_channel;
+    created->channel = std::move(channel);
+    return created;
+}
+
+VG_EXPORT int stream_renderer_gl_channel_write(struct stream_renderer_gl_channel* channel,
+                                               const void* data, size_t size) {
+    if (!channel || (!data && size)) return -EINVAL;
+    if (!size) return 0;
+    RenderChannel::Buffer buffer;
+    buffer.resize_noinit(size);
+    std::memcpy(buffer.data(), data, size);
+    switch (channel->channel->tryWrite(std::move(buffer))) {
+        case RenderChannel::IoResult::Ok:
+            return 0;
+        case RenderChannel::IoResult::TryAgain:
+            return -EAGAIN;
+        default:
+            return -EPIPE;
+    }
+}
+
+VG_EXPORT void stream_renderer_gl_channel_wait_writable(
+    struct stream_renderer_gl_channel* channel) {
+    if (channel) channel->channel->waitUntilWritable();
+}
+
+VG_EXPORT int64_t stream_renderer_gl_channel_read(struct stream_renderer_gl_channel* channel,
+                                                  void* data, size_t size, uint64_t timeout_us) {
+    if (!channel || !data || !size) return -EINVAL;
+    if (channel->taken == channel->reply.size()) {
+        channel->reply.clear();
+        channel->taken = 0;
+        const uint64_t now = gfxstream::base::getUnixTimeUs();
+        const uint64_t deadline =
+            now + std::min(timeout_us, std::numeric_limits<uint64_t>::max() - now);
+        switch (channel->channel->readBefore(&channel->reply, deadline)) {
+            case RenderChannel::IoResult::Ok:
+                break;
+            case RenderChannel::IoResult::TryAgain:
+            case RenderChannel::IoResult::Timeout:
+                return 0;
+            default:
+                return -EPIPE;
+        }
+    }
+    const size_t count = std::min(size, channel->reply.size() - channel->taken);
+    std::memcpy(data, channel->reply.data() + channel->taken, count);
+    channel->taken += count;
+    return static_cast<int64_t>(count);
+}
+
+VG_EXPORT void stream_renderer_gl_channel_stop(struct stream_renderer_gl_channel* channel) {
+    if (channel) channel->channel->stop();
+}
+
+VG_EXPORT void stream_renderer_gl_channel_destroy(struct stream_renderer_gl_channel* channel) {
+    if (!channel) return;
+    // The renderer holds the channel too, until its render thread is done.
+    channel->channel->stop();
+    delete channel;
+}
+
+VG_EXPORT int stream_renderer_gl_process(uint64_t puid, int alive) {
+    FrameBuffer* fb = FrameBuffer::getFB();
+    if (!fb) return -ENODEV;
+    if (alive) {
+        fb->createGraphicsProcessResources(puid);
+    } else {
+        fb->signalGuestProcessDead(puid);
+    }
+    return 0;
 }
 
 static_assert(sizeof(struct stream_renderer_device_id) == 32,

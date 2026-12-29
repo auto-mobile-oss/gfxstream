@@ -214,6 +214,42 @@ typedef void (*stream_renderer_vulkan_app_callback)(
 VG_EXPORT int stream_renderer_enumerate_non_snapshottable_vulkan_apps(
     void* user_data, stream_renderer_vulkan_app_callback callback);
 
+// GLES connections for a VMM whose guest sends its GLES encoder's stream over a pipe of the VMM's
+// own (the goldfish "opengles" pipe) and not over virtio-gpu. Each connection has a render thread.
+//
+// Calls on one channel may come from any thread, except that only one thread reads at a time and
+// destroy is the last call. Callers must serialize create, and the process calls below, against
+// stream_renderer_init() and stream_renderer_teardown().
+struct stream_renderer_gl_channel;
+
+// A new connection, or null when the renderer is not initialized or is stopping.
+VG_EXPORT struct stream_renderer_gl_channel* stream_renderer_gl_channel_create(void);
+
+// Queues |size| guest bytes for the render thread, all or none. Never waits. Returns 0, -EAGAIN
+// when the queue is full, -EPIPE when the channel is stopped, or -EINVAL.
+VG_EXPORT int stream_renderer_gl_channel_write(struct stream_renderer_gl_channel* channel,
+                                               const void* data, size_t size);
+
+// Waits until the queue has room or the channel is stopped.
+VG_EXPORT void stream_renderer_gl_channel_wait_writable(struct stream_renderer_gl_channel* channel);
+
+// Copies at most |size| bytes of what the render thread sent the guest next, waiting for the first
+// of them for up to |timeout_us|. Returns how many, 0 on a timeout, -EPIPE when the channel is
+// stopped and has no more, or -EINVAL.
+VG_EXPORT int64_t stream_renderer_gl_channel_read(struct stream_renderer_gl_channel* channel,
+                                                  void* data, size_t size, uint64_t timeout_us);
+
+// Ends the connection: later writes fail, and a read or wait_writable that waits returns.
+VG_EXPORT void stream_renderer_gl_channel_stop(struct stream_renderer_gl_channel* channel);
+
+// Stops the channel and frees it. The render thread may end later.
+VG_EXPORT void stream_renderer_gl_channel_destroy(struct stream_renderer_gl_channel* channel);
+
+// A guest process that names itself |puid| in its GLES connections came (|alive| is nonzero), or
+// is gone and its objects are freed, which can wait for its render threads. Returns 0, or -ENODEV
+// when the renderer is not initialized.
+VG_EXPORT int stream_renderer_gl_process(uint64_t puid, int alive);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
