@@ -39,6 +39,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -13896,7 +13897,9 @@ class VkDecoderGlobalState::Impl {
     }
 
     template <typename VkSubmitInfoType>
-    void updateSubmitSyncObjectStatesLocked(uint32_t submitCount, const VkSubmitInfoType* pSubmits,
+    void updateSubmitSyncObjectStatesLocked(VkDevice device,
+                                            const std::unordered_set<HandleType>& rendered,
+                                            uint32_t submitCount, const VkSubmitInfoType* pSubmits,
                                             VkFence fence, VkFence usedFence,
                                             const std::weak_ptr<void>& queueFenceLifetime,
                                             const DeviceOpWaitable& queueCompletedWaitable)
@@ -13907,6 +13910,16 @@ class VkDecoderGlobalState::Impl {
                 usedFenceGeneration = submittedFenceInfo->generation;
             }
         }
+        for (HandleType colorBuffer : rendered) {
+            mColorBufferWrites[colorBuffer] = {device, queueCompletedWaitable};
+        }
+        // Color buffers come and go, so drop what has ended once there are many.
+        if (!rendered.empty() && mColorBufferWrites.size() > 256) {
+            for (auto it = mColorBufferWrites.begin(); it != mColorBufferWrites.end();) {
+                it = IsDone(it->second.submission) ? mColorBufferWrites.erase(it) : std::next(it);
+            }
+        }
+
         // Update latestUse for all wait/signal semaphores, to ensure that they
         // are never asynchronously destroyed before the queue submissions referencing
         // them have completed.
@@ -13952,6 +13965,8 @@ class VkDecoderGlobalState::Impl {
 
         std::unordered_set<HandleType> acquiredColorBuffers;
         std::unordered_set<HandleType> releasedColorBuffers;
+        // Guest-Vulkan-only mode: see waitForColorBufferWrites().
+        std::unordered_set<HandleType> renderedColorBuffers;
         VkDevice device = VK_NULL_HANDLE;
         uint32_t queueFamilyIndex = 0;
         std::shared_ptr<std::mutex> queueMutex;
@@ -14016,6 +14031,17 @@ class VkDecoderGlobalState::Impl {
                         releasedColorBuffers.merge(cmdBufferInfo->releasedColorBuffers);
                         for (const auto& ite : cmdBufferInfo->cbLayouts) {
                             m_vkEmulation->setColorBufferCurrentLayout(ite.first, ite.second);
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t i = 0; i < submitCount; i++) {
+                    for (int j = 0; j < getCommandBufferCount(pSubmits[i]); j++) {
+                        if (CommandBufferInfo* cmdBufferInfo = gfxstream::base::find(
+                                mCommandBufferInfo, getCommandBuffer(pSubmits[i], j))) {
+                            renderedColorBuffers.insert(
+                                cmdBufferInfo->releasedColorBuffers.begin(),
+                                cmdBufferInfo->releasedColorBuffers.end());
                         }
                     }
                 }
@@ -14152,7 +14178,8 @@ class VkDecoderGlobalState::Impl {
                         recordShadowedImageUseLocked(img, queueCompletedWaitable);
                     }
                 }
-                updateSubmitSyncObjectStatesLocked(submitCount, pSubmits, fence, usedFence,
+                updateSubmitSyncObjectStatesLocked(device, renderedColorBuffers, submitCount,
+                                                   pSubmits, fence, usedFence,
                                                    queueFenceLifetime, queueCompletedWaitable);
             } else {
                 PlannedShadowSubmit shadowPlan;
@@ -14181,7 +14208,8 @@ class VkDecoderGlobalState::Impl {
                         builder.OnQueueSubmittedWithFence(usedFence);
                     finalizeDispatchedShadowSubmitLocked(shadowPlan.state, submitCount, pSubmits,
                                                          queueCompletedWaitable);
-                    updateSubmitSyncObjectStatesLocked(submitCount, pSubmits, fence, usedFence,
+                    updateSubmitSyncObjectStatesLocked(device, renderedColorBuffers, submitCount,
+                                                       pSubmits, fence, usedFence,
                                                        queueFenceLifetime, queueCompletedWaitable);
                 } else {
                     // Non-shadowed fast path (or no shadowed images touched by this submit):
@@ -14210,7 +14238,8 @@ class VkDecoderGlobalState::Impl {
                     lock.lock();
                     commitCommandBufferLayoutsLocked(submitCount, pSubmits,
                                                      /*shadowLinearLayouts=*/nullptr);
-                    updateSubmitSyncObjectStatesLocked(submitCount, pSubmits, fence, usedFence,
+                    updateSubmitSyncObjectStatesLocked(device, renderedColorBuffers, submitCount,
+                                                       pSubmits, fence, usedFence,
                                                        queueFenceLifetime, queueCompletedWaitable);
                 }
             }
@@ -16956,6 +16985,44 @@ class VkDecoderGlobalState::Impl {
         }
     }
 
+    // A guest that only uses Vulkan shares a color buffer's memory with the renderer, and its
+    // submissions are otherwise not ordered against the renderer's reads of it: a guest that
+    // reads back what it just rendered without waiting on a fence would see unfinished pixels.
+    void waitForColorBufferWrites(HandleType colorBuffer) EXCLUDES(mMutex) {
+        ColorBufferWrite write;
+        DeviceOpTrackerPtr tracker;
+        ScopedAsyncDeviceOp asyncOp;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            auto* found = gfxstream::base::find(mColorBufferWrites, colorBuffer);
+            if (!found) return;
+            auto* deviceInfo = gfxstream::base::find(mDeviceInfo, found->device);
+            if (!deviceInfo) return;
+            write = *found;
+            tracker = deviceInfo->deviceOpTracker;
+            asyncOp = ScopedAsyncDeviceOp(deviceInfo->asyncWaitState);
+        }
+
+        // Only polling completes a waitable, so this polls instead of blocking on it. mMutex
+        // is not held: a device being destroyed marks itself closing and waits for `asyncOp`.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        auto pause = std::chrono::microseconds(50);
+        while (!IsDone(write.submission)) {
+            if (asyncOp.isClosing() || asyncOp.isDeviceLost()) return;
+            tracker->PollAndProcessGarbage();
+            if (IsDone(write.submission)) return;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                GFXSTREAM_ERROR(
+                    "Reading ColorBuffer:%u although a submission that renders to it has not "
+                    "ended after 5 seconds.",
+                    colorBuffer);
+                return;
+            }
+            std::this_thread::sleep_for(pause);
+            pause = std::min(pause * 2, std::chrono::microseconds(1000));
+        }
+    }
+
     VkResult waitForSyncFdFence(const SyncFdFence& syncFdFence, uint64_t timeout) EXCLUDES(mMutex) {
         const VkFence fence = syncFdFence.fence;
         if (fence == VK_NULL_HANDLE) {
@@ -18809,6 +18876,12 @@ class VkDecoderGlobalState::Impl {
     // Device objects
     std::unordered_map<VkBuffer, BufferInfo> mBufferInfo GUARDED_BY(mMutex);
     std::unordered_map<VkCommandBuffer, CommandBufferInfo> mCommandBufferInfo GUARDED_BY(mMutex);
+    // The last submission that renders to a color buffer, by color buffer.
+    struct ColorBufferWrite {
+        VkDevice device = VK_NULL_HANDLE;
+        DeviceOpWaitable submission;
+    };
+    std::unordered_map<HandleType, ColorBufferWrite> mColorBufferWrites GUARDED_BY(mMutex);
     std::unordered_map<VkCommandPool, CommandPoolInfo> mCommandPoolInfo GUARDED_BY(mMutex);
     std::unordered_map<VkDescriptorPool, DescriptorPoolInfo> mDescriptorPoolInfo GUARDED_BY(mMutex);
     std::unordered_map<VkDescriptorSet, DescriptorSetInfo> mDescriptorSetInfo GUARDED_BY(mMutex);
@@ -20779,6 +20852,10 @@ void VkDecoderGlobalState::on_DeviceLost() { mImpl->on_DeviceLost(); }
 VkDecoderGlobalState::SyncFdFence VkDecoderGlobalState::acquireSyncFdFence(
     Boxed<VkFence> boxed_fence) {
     return mImpl->acquireSyncFdFence(boxed_fence);
+}
+
+void VkDecoderGlobalState::waitForColorBufferWrites(uint32_t colorBuffer) {
+    mImpl->waitForColorBufferWrites(colorBuffer);
 }
 
 VkResult VkDecoderGlobalState::waitForSyncFdFence(const SyncFdFence& fence, uint64_t timeout) {

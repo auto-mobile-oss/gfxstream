@@ -7885,6 +7885,12 @@ class VkDecoderGlobalStateCmdBindDescriptorSetsTest : public ::testing::Test {
         deviceVk->vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult {
             return VK_SUCCESS;
         };
+        static std::atomic<VkResult> sSubmissionStatus{VK_SUCCESS};
+        sSubmissionStatus.store(VK_SUCCESS);
+        deviceVk->vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult {
+            return sSubmissionStatus.load();
+        };
+        deviceVk->vkCmdBeginRendering = [](VkCommandBuffer, const VkRenderingInfo*) {};
 
         // Helper to create a real ColorBuffer-backed VkImageView.
         auto createColorBufferImageView = [&](uint32_t cbHandle) -> VkImageView {
@@ -8200,7 +8206,24 @@ class VkDecoderGlobalStateCmdBindDescriptorSetsTest : public ::testing::Test {
         EXPECT_THAT(rebind.sets, ::testing::ElementsAre(computeSet));
         EXPECT_THAT(rebind.dynamicOffsets, ::testing::ElementsAre(dynamicOffset));
 
-        // 3. Submit command buffer to observe allDescriptorSets ColorBuffer tracking.
+        // 3. Submit command buffer to observe allDescriptorSets ColorBuffer tracking. It also
+        // renders to kGraphicsCb, and the submission is still running.
+        VkRenderingAttachmentInfo attachment = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = graphicsView,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        };
+        VkRenderingInfo renderingInfo = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &attachment,
+        };
+        if (guestVulkanOnly) {
+            state->on_vkCmdBeginRendering(&pool, kInvalidSnapshotApiCallHandle, boxedCmdBuf,
+                                          &renderingInfo);
+            sSubmissionStatus.store(VK_NOT_READY);
+        }
         globalState.clearInvalidatedColorBuffers();
         VkSubmitInfo submitInfo = {
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -8211,6 +8234,21 @@ class VkDecoderGlobalStateCmdBindDescriptorSetsTest : public ::testing::Test {
                                                       boxedQueue, 1, &submitInfo, VK_NULL_HANDLE));
         if (guestVulkanOnly) {
             EXPECT_THAT(globalState.invalidatedColorBuffers(), ::testing::IsEmpty());
+
+            // A color buffer nothing renders to is read at once.
+            state->waitForColorBufferWrites(kComputeCb);
+
+            // The one being rendered to waits until the submission ends.
+            std::atomic<bool> returned{false};
+            std::thread reader([state, &returned]() {
+                state->waitForColorBufferWrites(kGraphicsCb);
+                returned.store(true);
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            EXPECT_FALSE(returned.load());
+            sSubmissionStatus.store(VK_SUCCESS);
+            reader.join();
+            EXPECT_TRUE(returned.load());
         } else {
             EXPECT_THAT(globalState.invalidatedColorBuffers(),
                         ::testing::UnorderedElementsAre(kGraphicsCb, kComputeCb));

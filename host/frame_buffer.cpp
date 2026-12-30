@@ -6288,9 +6288,18 @@ bool FrameBuffer::readBuffer(HandleType p_buffer, uint64_t offset, uint64_t size
     return mImpl->readBuffer(p_buffer, offset, size, bytes);
 }
 
+// Before a color buffer is read for the guest or the VMM: the guest's rendering to it has to
+// have ended. Called without the framebuffer lock, so that nothing else waits with it.
+static void waitForColorBufferWrites(HandleType colorBuffer) {
+    if (auto* decoder = vk::VkDecoderGlobalState::tryGet()) {
+        decoder->waitForColorBufferWrites(colorBuffer);
+    }
+}
+
 bool FrameBuffer::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
                                   GfxstreamFormat pixelsFormat, void* pixels,
                                   uint64_t outPixelsSize) {
+    waitForColorBufferWrites(p_colorbuffer);
     return mImpl->readColorBuffer(p_colorbuffer, x, y, width, height, pixelsFormat, pixels,
                                   outPixelsSize);
 }
@@ -6298,12 +6307,14 @@ bool FrameBuffer::readColorBuffer(HandleType p_colorbuffer, int x, int y, int wi
 void FrameBuffer::readColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
                                             int height, GLenum pixelsFormat, GLenum pixelsType,
                                             void* pixels, uint64_t pixelsSize) {
+    waitForColorBufferWrites(colorbuffer);
     mImpl->readColorBufferDeprecated(colorbuffer, x, y, width, height, pixelsFormat, pixelsType,
                                      pixels, pixelsSize);
 }
 
 bool FrameBuffer::readColorBufferYUV(HandleType p_colorbuffer, int x, int y, int width, int height,
                                      void* pixels, uint32_t outPixelsSize) {
+    waitForColorBufferWrites(p_colorbuffer);
     return mImpl->readColorBufferYUV(p_colorbuffer, x, y, width, height, pixels, outPixelsSize);
 }
 
