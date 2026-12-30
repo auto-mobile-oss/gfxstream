@@ -1139,6 +1139,10 @@ class VkDecoderGlobalState {
     // the fence could not be resolved, or if its device has been destroyed since.
     VkResult waitForSyncFdFence(const SyncFdFence& fence, uint64_t timeout);
 
+    // Waits, at most 5 seconds, until the last guest submission that renders to the color
+    // buffer has ended. Tracked in guest-Vulkan-only mode; otherwise returns at once.
+    void waitForColorBufferWrites(uint32_t colorBuffer);
+
     // Waits for a sync exported by vkGetSemaphoreGOOGLE(), named by the sync id the guest
     // passed to it. Returns VK_SUCCESS without waiting if the device has no such sync. A
     // VkFence is never waited on here: see acquireSyncFdFence().
